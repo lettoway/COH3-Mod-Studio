@@ -1,0 +1,1147 @@
+-- Snares: the Snare weight type's own maths. A snare (an anti-tank grenade, a panzerfaust, a
+-- sticky or satchel charge, the snare share of a launcher or a static gun) is protection, not
+-- offence: an attack reads AntiTank alone, a unit deciding whether it is safe counts the friendly
+-- snare around it, and every other reader keeps the single number it read before snares had a
+-- type of their own (AntiTank plus Snare_CombinedShare of Snare). A vehicle reads the enemy's
+-- snare apart: through each source's own reach, as the anti-tank it is against that hull, and as
+-- the vehicle a group rush loses to it unless infantry goes in too. The economy adds a demand for
+-- snare squads on top of the ratings of the purchases that bring or arm one, and reads a team's
+-- anti-tank through EconomyAT: the old single number, or a new measure that counts TE's floor and
+-- the snare at shares of their own, which the recorder's shadow rating prices beside the old.
+--
+-- Its own file because aai_control.scar is at Lua's limit of file-locals: the call sites there
+-- write the fields of `read` rather than new locals. Pure functions of their arguments and the
+-- settings; `read` is the squad update in progress, cleared with the update data, and `econ`,
+-- `shadowEcon` and the two cell sums are scratch reused by their only callers.
+
+local min = math.min
+local max = math.max
+local sqrt = math.sqrt
+
+---@class AAI_Snare_Read
+---@field fsn number friendly snare near the unit: pin discount and munitions applied, by distance
+---@field maxArmor number Armor weight of the heaviest enemy vehicle near
+---@field fsnOff number anti-tank that friendly snare adds as protection (infantry, team weapons)
+---@field vfsn number a vehicle's standing protection from it, after the vehicle's own health
+---@field supRush number the rush superiority, which friendly snare does not enter
+---@field esn number enemy snare in the scan, through each source's standing reach
+---@field esnr number the same through the rush reach
+---@field esnm number remembered enemy snare, standing reach, beyond what the scan holds of it
+---@field esnmr number the same through the rush reach
+---@field light number lightness of the updated vehicle's own hull
+---@field atSt number the anti-tank the standing snare adds against it
+---@field atRu number the anti-tank the rush snare adds against it
+---@field k number the share of one vehicle the snares in rush reach can kill
+---@field c number how much of that our infantry going in answers
+---@field support integer our infantry near enough to go in with the vehicle
+---@field cohsn number the all-in's cohort after the snare term
+---@field stamp integer the squad update in progress, so `marks` needs no clearing
+---@field marks table<integer, number[]> per enemy squad the scan held: stamp, then its standing and
+---rush snare, or -1 for one in sight, whose record adds nothing
+---@field own boolean the updated unit is a vehicle with a DPS row (Own): the snare table is read for it
+---@field ownRow table? that row
+---@field ownHp number its hit points now
+---@field ownMax number its hit points whole
+---@field tn integer enemy squads the lethality read holds (Threat): those with a snare that can reach it
+---@field td number[] each one's distance
+---@field tr number[] its snare's reach
+---@field tx number[] where it stands
+---@field tz number[]
+---@field snn number the snares they believably have: each squad's likeliest, by belief and share
+---@field sndmg number the damage those snares do, the same way
+---@field snrate number their small arms against this hull, per second, by share
+---@field fn integer of the `tn`, those read for their small arms alone (VehicleControl_FireRingShare)
+---@field loss number what they take staying VehicleControl_SnareExposure: the snares and the small arms
+---@field room number what the vehicle can lose before VehicleControl_CommitMinHealth of its whole
+---@field lethal boolean loss at least room (Decide): it keeps out of their reach
+---@field edge number metres the updated vehicle stands outside the nearest ring it keeps (Decide),
+---negative inside it; NoEdge with none
+---@field outX number the way out of the rings it stands inside, each by its depth
+---@field outZ number
+---@field inX number the deepest ring's snare squad
+---@field inZ number
+
+AAI_Snare = {
+	__skipsave = true,
+	---@type AAI_Snare_Read
+	read = { fsn = 0.0, maxArmor = 0.0, fsnOff = 0.0, vfsn = 0.0, supRush = 0.0,
+		esn = 0.0, esnr = 0.0, esnm = 0.0, esnmr = 0.0, light = 1.0, atSt = 0.0, atRu = 0.0,
+		k = 0.0, c = 1.0, support = 0, cohsn = 0.0, stamp = 0, marks = {},
+		own = false, ownRow = nil, ownHp = 0.0, ownMax = 0.0, tn = 0, fn = 0, td = {}, tr = {}, tx = {}, tz = {},
+		snn = 0.0, sndmg = 0.0, snrate = 0.0, loss = 0.0, room = 0.0, lethal = false,
+		edge = 1e9, outX = 0.0, outZ = 0.0, inX = 0.0, inZ = 0.0 },
+	-- `read.edge` with no keep-out ring in the scan.
+	NoEdge = 1e9,
+	-- Per enemy player index and snare ability: 1 proven by what was seen, -1 ruled out, nil not yet
+	-- known (the arrival times stand in). Per squad id and snare ability: the game time a throw seen
+	-- keeps it spent until. Not saved: a load starts both over from sight.
+	---@type table<integer, table<string, integer>>
+	known = {},
+	---@type table<integer, table<string, number>>
+	spent = {},
+	---@type table<integer, number[]> per team, the totals as the economy reads them
+	econ = { {}, {} },
+	---@type {per: number?, ownFloor: boolean?}? the variant the recorder's shadow rating is taking;
+	---nil outside it, which is always while the recorder is off
+	shadow = nil,
+	-- The shadow's variants, each on the new measure: Economy_ATPerEnemyArmor at 0.65, 1.5 and 3.0,
+	-- and the shipped one with the enemy's floor at our own Economy_ATFloorShare.
+	variants = { { per = 0.65 }, { per = 1.5 }, { per = 3.0 }, { ownFloor = true } },
+	---@type table<integer, number[]> per team, the totals the shadow rates by
+	shadowEcon = { {}, {} },
+	-- Snare around a military point, summed with its other cell data: enemy side, then own.
+	cellSnareE = 0.0,
+	cellSnareF = 0.0,
+	---@type table<string, true> the SnareAbilities array as a set, for the cast row
+	isAbility = {},
+	---@type table<string, number> a blueprint's snare reach, resolved on its first snare
+	ranges = {},
+	---@type table<string, string[]> the SnareUnlocks array by its purchase's blueprint
+	unlocks = {},
+	---@type table<AAI_C_PurchaseSetting, string[]|false> per purchase, the snare squads it brings;
+	---false for none. Keyed by the purchase, not its blueprint's name: a battlegroup's call-in
+	---ability and the tree upgrade that unlocks it can share one.
+	brings = setmetatable({}, { __mode = "k" }),
+}
+
+for i = 1, #AAI_D_Settings.SnareAbilities do
+	AAI_Snare.isAbility[AAI_D_Settings.SnareAbilities[i]] = true
+end
+for i = 1, #AAI_D_Settings.SnareUnlocks do
+	local u = AAI_D_Settings.SnareUnlocks[i]
+	AAI_Snare.unlocks[u[1]] = u
+end
+
+---Clear the record of the squad update in progress; called with the rest of the update data.
+function AAI_Snare.ResetRead()
+	local r = AAI_Snare.read
+	r.fsn, r.maxArmor, r.fsnOff, r.vfsn, r.supRush = 0.0, 0.0, 0.0, 0.0, 0.0
+	r.esn, r.esnr, r.esnm, r.esnmr, r.light, r.atSt, r.atRu = 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0
+	r.k, r.c, r.support, r.cohsn = 0.0, 1.0, 0, 0.0
+	r.own, r.ownRow, r.ownHp, r.ownMax, r.tn, r.fn = false, nil, 0.0, 0.0, 0, 0
+	r.snn, r.sndmg, r.snrate, r.loss, r.room, r.lethal = 0.0, 0.0, 0.0, 0.0, 0.0, false
+	r.edge, r.outX, r.outZ, r.inX, r.inZ = AAI_Snare.NoEdge, 0.0, 0.0, 0.0, 0.0
+	r.stamp = r.stamp + 1
+end
+
+---Anti-tank as the one number a reader took before snares had their own type: AntiTank plus
+---Snare_CombinedShare of Snare. A weight table from a save made before the type reads 0 for it.
+---@param w table<AAI_D_WeightType, number>?
+---@return number
+function AAI_Snare.ATOf(w)
+	if not w then return 0.0 end
+	return (w[AAI_D_WeightType.AntiTank] or 0.0)
+		+ AAI_D_Settings.Snare_CombinedShare * (w[AAI_D_WeightType.Snare] or 0.0)
+end
+
+---The same fold for two numbers already read.
+---@param at number
+---@param snare number
+---@return number
+function AAI_Snare.Combined(at, snare)
+	return at + AAI_D_Settings.Snare_CombinedShare * snare
+end
+
+---How much a snare is worth against a hull of this Armor weight: more against thin armour,
+---less against thick, within LightMin..LightMax. With no vehicle to weigh (armour 0) it is 1.
+---@param armor number
+---@return number
+function AAI_Snare.Lightness(armor)
+	if not armor or armor <= 0.0 then return 1.0 end
+	local P = AAI_Personality
+	local l = (P.VehicleControl_SnareArmorRef / armor) ^ P.VehicleControl_SnareArmorExp
+	if l < P.VehicleControl_SnareLightMin then return P.VehicleControl_SnareLightMin end
+	if l > P.VehicleControl_SnareLightMax then return P.VehicleControl_SnareLightMax end
+	return l
+end
+
+---The share of its snare a squad can still throw with the munitions its owner holds: a weight,
+---full from Snare_MunitionsFull.
+---@param player Player
+---@return number 0..1
+function AAI_Snare.MunitionShare(player)
+	local full = AAI_D_Settings.Snare_MunitionsFull
+	if full <= 0.0 then return 1.0 end
+	local share = Player_GetResource(player, RT_Munition) / full
+	if share >= 1.0 then return 1.0 end
+	if share <= 0.0 then return 0.0 end
+	return share
+end
+
+---Friendly snare as protection: the anti-tank it adds against the heaviest enemy vehicle near.
+---@param snare number friendly snare near, already weighted by distance and munitions
+---@param maxArmor number Armor weight of the heaviest enemy vehicle near
+---@return number
+function AAI_Snare.Protection(snare, maxArmor)
+	if snare <= 0.0 then return 0.0 end
+	return AAI_D_Settings.Snare_CombinedShare * AAI_Snare.Lightness(maxArmor) * snare
+end
+
+---The armour the anti-tank near leaves unanswered. One read for everything that asks whether armour is
+---answered: a squad's danger (AssessDanger), the armour a route is charged for, a line's push (AAI_POI.Assess).
+---@param armor number enemy Armor weight
+---@param antiTank number friendly anti-tank, snare protection included where the reader counts it
+---@return number
+function AAI_Snare.ArmorLeft(armor, antiTank)
+	local left = armor - antiTank * AAI_D_Settings.Armor_AnswerOffset
+	if left < 0.0 then return 0.0 end
+	return left
+end
+
+---A vehicle's anti-tank superiority: the enemy's anti-tank against ours, each read against the
+---armour on the field. One formula for both reads -- standing (friendly snare counted as
+---protection) and rush (without it).
+---@param eAT number enemy anti-tank
+---@param eArmor number enemy armour
+---@param fAT number friendly anti-tank
+---@param fArmor number friendly armour
+---@return number
+function AAI_Snare.ATSuperiority(eAT, eArmor, fAT, fArmor)
+	return max(-eArmor * 0.005, eAT * (1.0 + eArmor * 0.005) * 0.135
+		- (fAT * (1.0 + min(fArmor, eArmor) * 0.01)) ^ 1.1 * 0.055)
+end
+
+---A military point's anti-tank as a vehicle weighs it: the AntiTank grid plus the combined share
+---of the Snare one. A point from a save made before the type has no snare field.
+---@param mp AAI_C_MilitaryPoint
+---@param t integer 1 or 2, indexed as `threatAT` is
+---@return number
+function AAI_Snare.PointAT(mp, t)
+	local s = mp.threatSnare
+	return mp.threatAT[t] + AAI_D_Settings.Snare_CombinedShare * (s and s[t] or 0.0)
+end
+
+---The floor part of a team's AntiTank total (AAI_D_Settings.ATFloorPart), 0 where there is none.
+---@param team integer
+---@return number
+function AAI_Snare.TeamFloor(team)
+	local f = AAI_D_Var.TeamATFloor
+	return f and f[team] or 0.0
+end
+
+---The anti-tank measure the economy rates by: the shadow pass's, else Economy_ATMeasure.
+---@return string "old" or "new"
+function AAI_Snare.Measure()
+	if AAI_Snare.shadow then return "new" end
+	return AAI_Personality.Economy_ATMeasure
+end
+
+---Economy_ATPerEnemyArmor, or the shadow pass's value for it.
+---@return number
+function AAI_Snare.ATPerEnemyArmor()
+	local s = AAI_Snare.shadow
+	return s and s.per or AAI_Personality.Economy_ATPerEnemyArmor
+end
+
+---A team's anti-tank as the economy reads it. "old": AntiTank plus Snare_CombinedShare of Snare.
+---"new": AntiTank without its floor part, the floor at Economy_ATFloorShare and the snare at
+---Economy_SnareATShare -- or, read as the enemy's, at Economy_ATFloorShareEnemy and
+---Economy_SnareEnemyATShare.
+---@param team integer
+---@param measure string? "old" or "new"; nil for the measure in force (AAI_Snare.Measure)
+---@param enemy boolean? read as the enemy's: what our vehicle purchases fear
+---@return number
+function AAI_Snare.EconomyAT(team, measure, enemy)
+	local w = AAI_D_Var.TeamTotalWeights[team]
+	if (measure or AAI_Snare.Measure()) ~= "new" then return AAI_Snare.ATOf(w) end
+	local P = AAI_Personality
+	local floor = AAI_Snare.TeamFloor(team)
+	local at = w and w[AAI_D_WeightType.AntiTank] or 0.0
+	local snare = w and w[AAI_D_WeightType.Snare] or 0.0
+	local floorShare, snareShare
+	if enemy then
+		local s = AAI_Snare.shadow
+		floorShare = s and s.ownFloor and P.Economy_ATFloorShare or P.Economy_ATFloorShareEnemy
+		snareShare = P.Economy_SnareEnemyATShare
+	else
+		floorShare, snareShare = P.Economy_ATFloorShare, P.Economy_SnareATShare
+	end
+	return (at - floor) + floorShare * floor + snareShare * snare
+end
+
+---A team's totals as the economy rates by them: AntiTank replaced by EconomyAT.
+---@param team integer
+---@param enemy boolean? the enemy team's, read as what our vehicles fear
+---@param measure string? nil for the measure in force
+---@param out number[]? filled and returned; else a scratch table per team, rewritten on every call
+---@return number[]
+function AAI_Snare.EconomyWeights(team, enemy, measure, out)
+	local src = AAI_D_Var.TeamTotalWeights[team]
+	out = out or AAI_Snare.econ[team]
+	for t = 1, AAI_D_WeightType.Count do out[t] = src[t] or 0.0 end
+	out[AAI_D_WeightType.AntiTank] = AAI_Snare.EconomyAT(team, measure, enemy)
+	return out
+end
+
+---A Snare declaration's value for this player: for its squad when one is given, else for the player
+---alone, where a condition on the squad reads 0. `assume` names an upgrade to read as had.
+---@param setting any a SquadSettings value: a number, an upgrade table, a condition, or false
+---@param squad Squad?
+---@param player Player
+---@param assume string?
+---@return number
+local function snareOf(setting, squad, player, assume)
+	local kind = type(setting)
+	if kind == "number" then return setting end
+	if kind == "function" then return setting(squad, player, assume) end
+	if kind ~= "table" then return 0.0 end
+	local result = setting[1]
+	for i = 2, #setting, 3 do
+		local upg = setting[i]
+		local had = assume ~= nil and BP_GetName(upg) == assume
+		if not had then
+			if setting[i + 1] then
+				had = Player_HasUpgrade(player, upg)
+			elseif squad then
+				had = TEUtils.Squad_HasOrProducingUpgrade(squad, upg)
+			end
+		end
+		if had then result = result + setting[i + 2] end
+	end
+	return result
+end
+
+---The Snare a squad of this blueprint would carry for this player now, from its declaration; a
+---launcher's share needs the squad itself and is not in it.
+---@param bpName string
+---@param player Player
+---@param assume string? an upgrade read as had
+---@return number
+function AAI_Snare.BlueprintSnare(bpName, player, assume)
+	local setting = AAI_D_Settings.SquadSettings[bpName]
+	if not setting then return 0.0 end
+	return snareOf(setting[AAI_D_WeightType.Snare], nil, player, assume)
+end
+
+---Whether the demand counts a squad of this blueprint: it declares a snare and is no emplacement.
+---@param bpName string
+---@return boolean
+local function snareSquad(bpName)
+	local s = AAI_D_Settings.SquadSettings[bpName]
+	return s ~= nil and s[AAI_D_WeightType.Snare] and not s[AAI_D_WeightType.Emplacement] and true or false
+end
+
+---The squads the demand counts that a purchase brings: a squad's own blueprint, or a call-in
+---ability's countPBG squads. Kept per purchase.
+---@param purchase AAI_C_PurchaseSetting
+---@param name string its blueprint's name
+---@return string[]|false
+local function broughtSquads(purchase, name)
+	local out = AAI_Snare.brings[purchase]
+	if out ~= nil then return out end
+	out = false
+	local kind = BP_GetType(purchase.pbg)
+	if kind == PBGTYPE_Squad then
+		if snareSquad(name) then out = { name } end
+	elseif kind ~= PBGTYPE_Upgrade and kind ~= PBGTYPE_Entity and purchase.countPBG then
+		local list = purchase.countPBG
+		for i = 1, #list do
+			local bp = BP_GetName(list[i])
+			if snareSquad(bp) then
+				out = out or {}
+				out[#out + 1] = bp
+			end
+		end
+	end
+	AAI_Snare.brings[purchase] = out
+	return out
+end
+
+---What a purchase is worth to the snare demand, in snare squads: 1 for a squad, or a call-in's, that
+---carries snare now; for a research or player ability that switches snares on, the player's squads it
+---arms (from none to some), at most Economy_SnareUnlockMaxWorth; for a squad upgrade that switches
+---its squad's snare on, 1; otherwise 0.
+---@param purchase AAI_C_PurchaseSetting
+---@param player Player
+---@return number worth
+---@return boolean unlock whether it is an unlock (a SnareUnlocks entry: a research, a player ability or
+---a squad upgrade) rather than a squad or a call-in
+function AAI_Snare.PurchaseWorth(purchase, player)
+	local name = BP_GetName(purchase.pbg)
+	local u = AAI_Snare.unlocks[name]
+	if u then
+		local key = u[2]
+		local info = purchase.lastSquadInfo
+		if info then
+			local squad = info.squad
+			if not squad then return 0.0, true end
+			local setting = AAI_D_Settings.SquadSettings[info.bpName or BP_GetName(Squad_GetBlueprint(squad))]
+			local decl = setting and setting[AAI_D_WeightType.Snare]
+			if decl and snareOf(decl, squad, player) <= 0.0 and snareOf(decl, squad, player, key) > 0.0 then
+				return min(1.0, AAI_Personality.Economy_SnareUnlockMaxWorth), true
+			end
+			return 0.0, true
+		end
+		local counts = AAI_D_Var.SBPCountCur and AAI_D_Var.SBPCountCur[World_GetPlayerIndex(player)]
+		if not counts then return 0.0, true end
+		local n = 0.0
+		for i = 3, #u do
+			local bp = u[i]
+			local c = counts[bp] or 0
+			if c > 0 and AAI_Snare.BlueprintSnare(bp, player) <= 0.0
+					and AAI_Snare.BlueprintSnare(bp, player, key) > 0.0 then
+				n = n + c
+			end
+		end
+		return min(n, AAI_Personality.Economy_SnareUnlockMaxWorth), true
+	end
+	local brings = broughtSquads(purchase, name)
+	if not brings then return 0.0, false end
+	for i = 1, #brings do
+		if AAI_Snare.BlueprintSnare(brings[i], player) > 0.0 then return 1.0, false end
+	end
+	return 0.0, false
+end
+
+-- Every squad blueprint the demand counts, in name order, so the sum over them is the same on
+-- every machine.
+AAI_Snare.snareSquads = {}
+for name in pairs(AAI_D_Settings.SquadSettings) do
+	if type(name) == "string" and snareSquad(name) then AAI_Snare.snareSquads[#AAI_Snare.snareSquads + 1] = name end
+end
+table.sort(AAI_Snare.snareSquads)
+
+---The snare squads a player holds, each counted by its snare against a full squad's, at most one:
+---the squads that throw, not an emplacement or a launcher's share.
+---@param index integer the player's index
+---@param player Player
+---@return number
+local function snareSquadsHeld(index, player)
+	local counts = AAI_D_Var.SBPCountCur and AAI_D_Var.SBPCountCur[index]
+	if not counts then return 0.0 end
+	local sw = AAI_D_Settings.Snare_SquadWeight
+	local list = AAI_Snare.snareSquads
+	local n = 0.0
+	for i = 1, #list do
+		local c = counts[list[i]]
+		if c and c > 0 then
+			n = n + c * min(1.0, AAI_Snare.BlueprintSnare(list[i], player) / sw)
+		end
+	end
+	return n
+end
+
+---The snare demand before its maximum, 0..1: ramp x gap^Economy_SnareDemandExp. The gap closes at
+---Economy_SnareSquadsWanted (per race) as `have` grows: the player's own snare squads plus
+---Economy_SnareTeamShare of its allies' mean, or its own alone. The ramp goes from
+---Economy_SnareDemandBase to 1 as the enemy team's Armor weight reaches Economy_SnareDemandArmorFull.
+---@param player Player
+---@param ownOnly boolean? `have` counts the player's own snare squads alone
+---@return number demand
+---@return number have
+---@return number mean the allies' mean snare squads
+---@return number armor the enemy team's Armor weight the ramp read
+function AAI_Snare.UnitDemand(player, ownOnly)
+	local P = AAI_Personality
+	local W = AAI_D_WeightType
+	local index = World_GetPlayerIndex(player)
+	local team = TEUtils.TeamIndex(player)
+	local own = snareSquadsHeld(index, player)
+	local allies, n = 0.0, 0
+	for i = 1, World_GetPlayerCount() do
+		local ally = World_GetPlayerAt(i)
+		if i ~= index and TEUtils.TeamIndex(ally) == team then
+			allies = allies + snareSquadsHeld(i, ally)
+			n = n + 1
+		end
+	end
+	local mean = n > 0 and allies / n or 0.0
+	local have = own
+	if not ownOnly then have = own + P.Economy_SnareTeamShare * mean end
+	local wanted = P.Economy_SnareSquadsWanted
+	local zero = wanted[BP_GetName(Player_GetRace(player))] or wanted.default
+	local gap = zero > 0.0 and max(0.0, 1.0 - have / zero) or 0.0
+	local enemy = AAI_D_Var.TeamTotalWeights[TEUtils.EnemyTeamIndex(team)]
+	local armor = enemy and enemy[W.Armor] or 0.0
+	local base, full = P.Economy_SnareDemandBase, P.Economy_SnareDemandArmorFull
+	local ramp = base + (1.0 - base) * (full > 0.0 and min(1.0, armor / full) or 1.0)
+	return ramp * gap ^ P.Economy_SnareDemandExp, have, mean, armor
+end
+
+---What a purchase's rating gains per snare squad it is worth: Economy_SnareDemandMax x UnitDemand, or
+---for an unlock Economy_SnareUnlockDemandMax x UnitDemand of the player's own snare squads alone.
+---@param player Player
+---@param unlock boolean? the purchase is an unlock (PurchaseWorth's second value)
+---@return number
+function AAI_Snare.Demand(player, unlock)
+	local P = AAI_Personality
+	local most = unlock and P.Economy_SnareUnlockDemandMax or P.Economy_SnareDemandMax
+	if most <= 0.0 then return 0.0 end
+	return most * AAI_Snare.UnitDemand(player, unlock)
+end
+
+-- One task decision's reading of the squad's own team (AAI_Snare.SpreadPrepare): its other squads
+-- carrying a snare, and its team weapons with whether one of those squads stands guard by each.
+local spreadSX, spreadSZ, spreadSW, spreadSN = {}, {}, {}, 0
+local spreadTX, spreadTZ, spreadTG, spreadTN = {}, {}, {}, 0
+
+---Gather, for one task decision, the positions of the team's other squads that carry a snare and of
+---its team weapons, a team weapon counting as guarded with such a squad within
+---Tasking_SnareGuardRadius. Nothing is gathered for a squad that carries none.
+---@param squadInfo AAI_SquadInfo
+---@param teamIndex integer
+---@return number snare the squad's own Snare weight, 0 when it carries none
+function AAI_Snare.SpreadPrepare(squadInfo, teamIndex)
+	local W = AAI_D_WeightType
+	local weights = AAI_D_Var.SquadWeightsCur
+	local own = weights and weights[squadInfo.squadID]
+	local snare = own and own[W.Snare] or 0.0
+	if snare <= 0.0 then return 0.0 end
+	spreadSN, spreadTN = 0, 0
+	for i = 1, World_GetPlayerCount() do
+		local player = World_GetPlayerAt(i)
+		if TEUtils.TeamIndex(player) == teamIndex then
+			local sg = Player_GetSquads(player)
+			for j = 1, SGroup_CountSpawned(sg) do
+				local squad = SGroup_GetSpawnedSquadAt(sg, j)
+				local id = Squad_GetID(squad)
+				if id ~= squadInfo.squadID and not Squad_IsRetreating(squad) then
+					local w = weights[id]
+					local s = w and w[W.Snare] or 0.0
+					local pos = nil
+					if s > 0.0 then
+						pos = Squad_GetPosition(squad)
+						spreadSN = spreadSN + 1
+						spreadSX[spreadSN], spreadSZ[spreadSN], spreadSW[spreadSN] = pos.x, pos.z, s
+					end
+					if Squad_HasTeamWeapon(squad) then
+						pos = pos or Squad_GetPosition(squad)
+						spreadTN = spreadTN + 1
+						spreadTX[spreadTN], spreadTZ[spreadTN] = pos.x, pos.z
+					end
+				end
+			end
+		end
+	end
+	local guardSq = AAI_Personality.Tasking_SnareGuardRadius ^ 2
+	for k = 1, spreadTN do
+		local guarded = false
+		for j = 1, spreadSN do
+			local dx, dz = spreadTX[k] - spreadSX[j], spreadTZ[k] - spreadSZ[j]
+			if dx * dx + dz * dz <= guardSq then
+				guarded = true
+				break
+			end
+		end
+		spreadTG[k] = guarded
+	end
+	return snare
+end
+
+---What a point offers a squad carrying a snare, as a share of the task draw's band (after
+---SpreadPrepare): Tasking_SnareSpread x (1 - cover) x (1 - armour) + Tasking_SnareGuard x guard.
+---cover is the other snare squads' Snare within Tasking_SnareCoverRadius, fading with distance, over
+---one full squad's (Snare_SquadWeight); armour the enemy armour the team believes near the point
+---(AAI_POI.WeightNear, sighting-gated) over Tasking_SnareArmorFull; guard an unguarded team weapon
+---within the radius, fading with distance.
+---@param pos Position the point's
+---@param teamIndex integer
+---@return number share
+---@return number cover
+---@return number armour
+---@return number guard
+function AAI_Snare.SpreadNeed(pos, teamIndex)
+	local P = AAI_Personality
+	local radius = P.Tasking_SnareCoverRadius
+	local x, z = pos.x, pos.z
+	local near = 0.0
+	for j = 1, spreadSN do
+		local dx, dz = spreadSX[j] - x, spreadSZ[j] - z
+		local d = sqrt(dx * dx + dz * dz)
+		if d < radius then near = near + spreadSW[j] * (1.0 - d / radius) end
+	end
+	local cover = min(1.0, near / AAI_D_Settings.Snare_SquadWeight)
+	local full = P.Tasking_SnareArmorFull
+	local armour = 0.0
+	if full > 0.0 and P.Tasking_SnareSpread > 0.0 then
+		armour = min(1.0, AAI_POI.WeightNear(pos, TEUtils.EnemyTeamIndex(teamIndex), radius,
+			AAI_D_WeightType.Armor) / full)
+	end
+	local guard = 0.0
+	for k = 1, spreadTN do
+		if not spreadTG[k] then
+			local dx, dz = spreadTX[k] - x, spreadTZ[k] - z
+			local d = sqrt(dx * dx + dz * dz)
+			if d < radius then guard = max(guard, 1.0 - d / radius) end
+		end
+	end
+	return P.Tasking_SnareSpread * (1.0 - cover) * (1.0 - armour) + P.Tasking_SnareGuard * guard,
+		cover, armour, guard
+end
+
+---A snare source's reach, metres: the blueprint's own `SnareRange` entry; for a squad without one,
+---the longest of its launchers' ranges (the `WeaponAntiTank` keys of the same table, a swappable weapon read as
+---its launcher, `WeaponSwapAT`); else
+---`Snare_Range`. Resolved on the blueprint's first snare and kept.
+---@param squad Squad? whose launchers to read; nil for an entity
+---@param bpName string
+---@return number
+function AAI_Snare.RangeOf(squad, bpName)
+	local ranges = AAI_Snare.ranges
+	local r = ranges[bpName]
+	if r then return r end
+	local S = AAI_D_Settings
+	r = S.SnareRange[bpName]
+	if not r and squad then
+		for i = 0, Squad_AliveCount(squad) - 1 do
+			local e = Squad_EntityAt(squad, i)
+			for j = 0, Entity_GetWeaponHardpointCount(e) - 1 do
+				local wbp = Entity_GetWeaponBlueprint(e, j)
+				if wbp then
+					local name = BP_GetName(wbp)
+					if not S.WeaponAntiTank[name] then name = S.WeaponSwapAT[name] or name end
+					local lr = S.WeaponAntiTank[name] and S.SnareRange[name]
+					if lr and (not r or lr > r) then r = lr end
+				end
+			end
+		end
+	end
+	r = r or S.Snare_Range
+	ranges[bpName] = r
+	return r
+end
+
+---How much of a snare source counts at this distance from a vehicle. One that walks closes in: in
+---full to its range plus `closing`, then fading to nothing over VehicleControl_SnareFade. One that
+---cannot (an entity, an emplacement, a gun set up) holds to its own range for either read and fades
+---over VehicleControl_SnareStaticFade.
+---@param dist number
+---@param range number the source's own reach (RangeOf)
+---@param static boolean
+---@param closing number VehicleControl_SnareStandReach or VehicleControl_SnareRushReach
+---@return number 0..1
+function AAI_Snare.ReachShare(dist, range, static, closing)
+	local P = AAI_Personality
+	local full, fade
+	if static then
+		full, fade = range, P.VehicleControl_SnareStaticFade
+	else
+		full, fade = range + closing, P.VehicleControl_SnareFade
+	end
+	if dist <= full then return 1.0 end
+	if fade <= 0.0 then return 0.0 end
+	local s = 1.0 - (dist - full) / fade
+	return s > 0.0 and s or 0.0
+end
+
+---One enemy snare source in the updated vehicle's scan, into both sums. A squad is marked so the
+---remembered read counts it once (Remembered).
+---@param id integer? the squad's id; nil for an entity, which no record holds
+---@param snare number its snare after pins, health and how much of it the scan can see
+---@param dist number
+---@param range number
+---@param static boolean
+---@param seen boolean in the player's sight now
+function AAI_Snare.Sight(id, snare, dist, range, static, seen)
+	local P = AAI_Personality
+	local r = AAI_Snare.read
+	local st = snare * AAI_Snare.ReachShare(dist, range, static, P.VehicleControl_SnareStandReach)
+	local ru = snare * AAI_Snare.ReachShare(dist, range, static, P.VehicleControl_SnareRushReach)
+	r.esn, r.esnr = r.esn + st, r.esnr + ru
+	if id then
+		local m = r.marks[id]
+		if not m then
+			m = { 0, 0.0, 0.0 }
+			r.marks[id] = m
+		end
+		if seen then
+			m[1], m[2], m[3] = r.stamp, -1.0, -1.0
+		else
+			m[1], m[2], m[3] = r.stamp, st, ru
+		end
+	end
+end
+
+---A remembered enemy snare source, both reaches, counted once with the scan: each squad at the
+---larger of what the scan and its record give (the believed floor's max, taken per squad), and one
+---in sight from sight alone -- its record would only put back the pins and health the scan took off.
+---@param id integer
+---@param snare number its snare times the trust in its record
+---@param dist number from where it was last seen
+---@param range number
+---@param static boolean
+---@param r AAI_Snare_Read? the update whose scan it joins; nil counts it whole
+---@return number standing
+---@return number rush
+function AAI_Snare.Remembered(id, snare, dist, range, static, r)
+	local m = r and r.marks[id]
+	if m and m[1] ~= r.stamp then m = nil end
+	if m and m[2] < 0.0 then return 0.0, 0.0 end
+	local P = AAI_Personality
+	local st = snare * AAI_Snare.ReachShare(dist, range, static, P.VehicleControl_SnareStandReach)
+	local ru = snare * AAI_Snare.ReachShare(dist, range, static, P.VehicleControl_SnareRushReach)
+	if m then
+		st, ru = max(0.0, st - m[2]), max(0.0, ru - m[3])
+	end
+	return st, ru
+end
+
+--#region What the enemy can throw: the snare table (AAI_SnareData) read through what has been seen
+
+-- Literal text ('up:x', '!st:y', 'sq:z', 'vet:1') -> its parts, parsed once.
+---@type table<string, {kind: string, name: string, present: boolean, rank: number?, bp: any}>
+local snareLits = {}
+-- Blueprint name -> the snare abilities its sight proves (`ab` used, `sq` a squad, `en` a structure)
+-- or rules out (`xab`, `xsq`). Built once from the table.
+local snareWitness = nil
+-- Scratch sides for the small-arms read (AAI_DPS.Damage), reused so a scan allocates nothing.
+local snareAtt = { row = nil, state = 0, vet = 0, strength = 1.0 }
+local snareTgt = { row = nil }
+
+---@param text string
+local function snareLit(text)
+	local l = snareLits[text]
+	if l then return l end
+	local present = text:sub(1, 1) ~= '!'
+	local kind, name = (present and text or text:sub(2)):match('^(%a+):(.+)$')
+	l = { kind = kind, name = name, present = present, rank = kind == 'vet' and tonumber(name) or nil,
+		bp = kind == 'sq' and BP_UpgradeExists(name) and BP_GetUpgradeBlueprint(name) or nil }
+	snareLits[text] = l
+	return l
+end
+
+local function witnessIndex()
+	if snareWitness then return snareWitness end
+	snareWitness = { ab = {}, sq = {}, en = {}, xab = {}, xsq = {} }
+	local abilities = AAI_SnareData and AAI_SnareData.abilities
+	if not abilities then return snareWitness end
+	local names = {}
+	for name in pairs(abilities) do names[#names + 1] = name end
+	table.sort(names)
+	local fields = { { 'wab', 'ab' }, { 'wsq', 'sq' }, { 'wen', 'en' }, { 'xab', 'xab' }, { 'xsq', 'xsq' } }
+	for i = 1, #names do
+		local a = abilities[names[i]]
+		for f = 1, #fields do
+			local list, into = a[fields[f][1]], snareWitness[fields[f][2]]
+			for j = 1, list and #list or 0 do
+				local by = into[list[j]]
+				if not by then
+					by = {}
+					into[list[j]] = by
+				end
+				by[#by + 1] = names[i]
+			end
+		end
+	end
+	return snareWitness
+end
+
+---@param playerIndex integer
+---@param list string[]?
+---@param value integer 1 proven, -1 ruled out; a proof is never overturned
+local function snareMark(playerIndex, list, value)
+	if not list then return end
+	local k = AAI_Snare.known[playerIndex]
+	if not k then
+		k = {}
+		AAI_Snare.known[playerIndex] = k
+	end
+	for i = 1, #list do
+		if k[list[i]] ~= 1 then k[list[i]] = value end
+	end
+end
+
+---Whether an AI on the other side of `owner` sees the squad or the entity.
+---@param owner Player
+---@param squad Squad?
+---@param entity Entity?
+local function seenAcross(owner, squad, entity)
+	local team = TEUtils.TeamIndex(owner)
+	for i = 1, World_GetPlayerCount() do
+		if AAI_Players[i] and AAI_EnabledPlayers[i] then
+			local watcher = World_GetPlayerAt(i)
+			if TEUtils.TeamIndex(watcher) ~= team
+					and (squad and AAI_D.CanSeeSquad(watcher, squad) or entity and AAI_D.CanSeeEntity(watcher, entity)) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+---An ability used by a squad: a snare, or a witness to one, when the other side sees it used. A snare's
+---own throw also spends it for its recharge.
+---@param squad Squad
+---@param name string the ability's blueprint name
+function AAI_Snare.Cast(squad, name)
+	local data = AAI_SnareData
+	if not data then return end
+	local ix = witnessIndex()
+	local own, by, anti = data.abilities[name], ix.ab[name], ix.xab[name]
+	if not (own or by or anti) then return end
+	local owner = Squad_GetPlayerOwner(squad)
+	if not seenAcross(owner, squad, nil) then return end
+	local p = World_GetPlayerIndex(owner)
+	snareMark(p, by, 1)
+	snareMark(p, anti, -1)
+	if own and own.recharge then
+		local id = Squad_GetID(squad)
+		local s = AAI_Snare.spent[id]
+		if not s then
+			s = {}
+			AAI_Snare.spent[id] = s
+		end
+		s[name] = World_GetGameTime() + own.recharge
+	end
+end
+
+---A squad of `playerIndex` the other side sees (AAI_D_UpdateSquad's seenByTeam).
+---@param bpName string
+---@param playerIndex integer
+function AAI_Snare.SeeSquad(bpName, playerIndex)
+	if not AAI_SnareData then return end
+	local ix = witnessIndex()
+	snareMark(playerIndex, ix.sq[bpName], 1)
+	snareMark(playerIndex, ix.xsq[bpName], -1)
+end
+
+---A structure of `owner` (the data layer's entity step), counted once the other side has seen it.
+---@param entity Entity
+---@param bpName string
+---@param owner Player
+function AAI_Snare.SeeEntity(entity, bpName, owner)
+	if not AAI_SnareData then return end
+	local by = witnessIndex().en[bpName]
+	if by and seenAcross(owner, nil, entity) then
+		snareMark(World_GetPlayerIndex(owner), by, 1)
+	end
+end
+
+---The share of players who have a research or a structure by `now` (game seconds), as
+---AAI_D_Settings.SnareArrival expects it: none before its first minute, rising to its share by its second.
+---@param name string
+---@param now number
+---@return number 0..1
+function AAI_Snare.Prior(name, now)
+	local arrival = AAI_D_Settings.SnareArrival
+	local r = arrival[name] or arrival.default
+	local m = now / 60.0
+	if m <= r[1] then return 0.0 end
+	if m >= r[2] then return r[3] end
+	return r[3] * (m - r[1]) / (r[2] - r[1])
+end
+
+---How sure the AI is that this enemy squad can throw this snare now, 0..1: its race's alternatives,
+---each the product of its facts -- the player's settled by what was seen of the player or else by
+---their arrival time, the squad's read off the squad -- and none while a throw seen is recharging.
+---A squad showing an upgrade an alternative names was bought past that upgrade's own gate, so the
+---alternative's player facts hold for it.
+---@param squad Squad
+---@param playerIndex integer
+---@param race string
+---@param name string the snare ability
+---@param now number
+---@return number
+function AAI_Snare.Available(squad, playerIndex, race, name, now)
+	local a = AAI_SnareData and AAI_SnareData.abilities[name]
+	local req = a and a.req[race]
+	if not req then return 0.0 end
+	local spent = AAI_Snare.spent[Squad_GetID(squad)]
+	if spent and (spent[name] or 0.0) > now then return 0.0 end
+	local knownByPlayer = AAI_Snare.known[playerIndex]
+	local known = knownByPlayer and knownByPlayer[name]
+	if known == -1 then return 0.0 end
+	local best = 0.0
+	for i = 1, #req do
+		local alt = req[i]
+		local shown = known == 1
+		for j = 1, #alt do
+			local l = snareLit(alt[j])
+			if not shown and l.kind == 'sq' and l.present and l.bp and Squad_HasUpgrade(squad, l.bp) then shown = true end
+		end
+		local p = 1.0
+		for j = 1, #alt do
+			local l = snareLit(alt[j])
+			local v = 1.0
+			if l.kind == 'up' or l.kind == 'st' then
+				if not shown then
+					v = AAI_Snare.Prior(l.name, now)
+					if not l.present then v = 1.0 - v end
+				end
+			elseif l.kind == 'sq' then
+				v = ((l.bp ~= nil and Squad_HasUpgrade(squad, l.bp)) == l.present) and 1.0 or 0.0
+			elseif l.kind == 'vet' then
+				v = Squad_GetVeterancyRank(squad) >= (l.rank or 1) and 1.0 or 0.0
+			end
+			p = p * v
+			if p <= 0.0 then break end
+		end
+		if p > best then best = p end
+	end
+	return best
+end
+
+---The updated vehicle, for the lethality read: its DPS row and hit points. A vehicle with no row gets
+---no read, and the all-in falls back to the weights.
+---@param squad Squad
+---@param bpName string
+function AAI_Snare.Own(squad, bpName)
+	local r = AAI_Snare.read
+	if not AAI_SnareData then return end
+	r.ownRow = AAI_DPS.Row(bpName)
+	r.own = r.ownRow ~= nil
+	r.ownHp, r.ownMax = Squad_GetHealth(squad), Squad_GetHealthMax(squad)
+end
+
+---An enemy squad's likeliest snare: the one whose damage times how surely the squad has it (AAI_Snare.Available)
+---is the largest, that product, the share and its reach. 0, 0, 0 for a squad that carries none.
+---@param squad Squad
+---@param bpName string
+---@param now number
+---@return number dmg
+---@return number p
+---@return number reach
+function AAI_Snare.Likeliest(squad, bpName, now)
+	local data = AAI_SnareData
+	local list = data.squads[bpName]
+	local bestDmg, bestP, reach = 0.0, 0.0, 0.0
+	if list then
+		local owner = Squad_GetPlayerOwner(squad)
+		local playerIndex, race = World_GetPlayerIndex(owner), Player_GetRaceName(owner)
+		for i = 1, #list do
+			local a = data.abilities[list[i]]
+			if a then
+				local p = AAI_Snare.Available(squad, playerIndex, race, list[i], now)
+				local dmg = (a.dmg or AAI_D_Settings.Snare_DefaultDamage) * p
+				if dmg > bestDmg then bestDmg, bestP, reach = dmg, p, a.reach or AAI_D_Settings.Snare_Range end
+			end
+		end
+	end
+	return bestDmg, bestP, reach
+end
+
+---One enemy squad in the updated vehicle's scan, into the lethality read: its likeliest snare, when it
+---can reach the hull within VehicleControl_SnareRushReach of that snare's own reach, and its small arms
+---against the hull. A squad on foot with no snare in reach -- a rifle squad without its grenade, a machine
+---gun -- comes in for its small arms alone, at VehicleControl_FireRingShare, when it can reach the hull
+---within the rush reach of its weapons: read at the range the vehicle would fight it from, and ringed
+---at its weapons' reach. `share` is how much of it is there to act: sight, pins, suppression.
+---@param squad Squad
+---@param bpName string
+---@param dist number
+---@param share number
+---@param sx number
+---@param sz number
+---@param now number
+function AAI_Snare.Threat(squad, bpName, dist, share, sx, sz, now)
+	local r = AAI_Snare.read
+	if not r.own or share <= 0.0 then return end
+	local P = AAI_Personality
+	local bestDmg, bestP, reach = AAI_Snare.Likeliest(squad, bpName, now)
+	local snareIn = bestDmg > 0.0 and dist <= reach + P.VehicleControl_SnareRushReach
+	local row = AAI_DPS.Row(bpName)
+	local fireShare = P.VehicleControl_FireRingShare
+	local fireIn = not snareIn and row ~= nil and fireShare > 0.0 and (row.rmax or 0.0) > 0.0
+		and dist <= row.rmax + P.VehicleControl_SnareRushReach
+		and not TEUtils.IsSquadVehicle(squad) and not AAI_C.IsATGun(squad)
+	if not snareIn and not fireIn then return end
+	local n = r.tn + 1
+	r.tn = n
+	r.td[n], r.tr[n], r.tx[n], r.tz[n] = dist, snareIn and reach or (row and row.rmax or 0.0), sx, sz
+	if snareIn then
+		r.snn = r.snn + bestP * share
+		r.sndmg = r.sndmg + bestDmg * share
+	else
+		r.fn = r.fn + 1
+	end
+	if row then
+		snareAtt.row, snareAtt.vet = row, Squad_GetVeterancyRank(squad)
+		snareAtt.strength = row.n > 0 and min(1.0, Squad_AliveCount(squad) / row.n) or 1.0
+		snareTgt.row = r.ownRow
+		local d, k = dist, share
+		if not snareIn then
+			local own = r.ownRow.rmax
+			if own and own < d then d = own end
+			k = share * fireShare
+		end
+		r.snrate = r.snrate + AAI_DPS.Damage(snareAtt, snareTgt, d) * k
+	end
+end
+
+---The lethality verdict for a light vehicle, and the rings it keeps when the snare squads in reach,
+---with their small arms over VehicleControl_SnareExposure, can take it below
+---VehicleControl_CommitMinHealth of its whole: each one's reach plus `standoff`.
+---@param vx number the vehicle
+---@param vz number
+---@param standoff number
+function AAI_Snare.Decide(vx, vz, standoff)
+	local r = AAI_Snare.read
+	if r.tn == 0 then return end
+	local P = AAI_Personality
+	r.loss = r.sndmg + r.snrate * P.VehicleControl_SnareExposure
+	r.room = r.ownHp - P.VehicleControl_CommitMinHealth * r.ownMax
+	r.lethal = r.loss >= r.room
+	if not r.lethal then return end
+	for i = 1, r.tn do
+		local dist = r.td[i]
+		local edge = dist - r.tr[i] - standoff
+		if edge < r.edge then r.edge, r.inX, r.inZ = edge, r.tx[i], r.tz[i] end
+		if edge < 0.0 and dist > 1e-6 then
+			local w = -edge / dist
+			r.outX, r.outZ = r.outX + (vx - r.tx[i]) * w, r.outZ + (vz - r.tz[i]) * w
+		end
+	end
+end
+
+---The rings a tank destroyer keeps round every squad the lethality read recorded, whether or not they can
+---break it: each one's reach plus `standoff`, and no less than `floor` -- the infantry it cannot hurt, out of
+---their reach, and out of their sight while `floor` is their sight. Read as Decide's are (`read.edge`).
+---@param vx number the vehicle
+---@param vz number
+---@param standoff number
+---@param floor number
+function AAI_Snare.Rings(vx, vz, standoff, floor)
+	local r = AAI_Snare.read
+	for i = 1, r.tn do
+		local dist = r.td[i]
+		local edge = dist - max(r.tr[i] + standoff, floor)
+		if edge < r.edge then r.edge, r.inX, r.inZ = edge, r.tx[i], r.tz[i] end
+		if edge < 0.0 and dist > 1e-6 then
+			local w = -edge / dist
+			r.outX, r.outZ = r.outX + (vx - r.tx[i]) * w, r.outZ + (vz - r.tz[i]) * w
+		end
+	end
+end
+
+---Whether a point lies inside a ring round a squad the lethality read recorded: within its reach plus `standoff`.
+---@param x number
+---@param z number
+---@param standoff number
+---@return boolean
+function AAI_Snare.InRing(x, z, standoff)
+	local r = AAI_Snare.read
+	for i = 1, r.tn do
+		local rr = r.tr[i] + standoff
+		local dx, dz = x - r.tx[i], z - r.tz[i]
+		if dx * dx + dz * dz < rr * rr then return true end
+	end
+	return false
+end
+
+---The snares in reach as the all-in counts them: how many, and how many it takes to kill this vehicle --
+---its hit points less what their small arms take over VehicleControl_SnareExposure, at their mean
+---damage. Where the table is not read, the weights: Snare_SquadWeight a squad, KillsNeeded on the Armor
+---weight.
+---@param snare number enemy snare weight in rush reach, for the fallback
+---@param armor number the vehicle's own Armor weight, for the fallback
+---@return number snares
+---@return number needed
+function AAI_Snare.KillCounts(snare, armor)
+	local r = AAI_Snare.read
+	if r.own then
+		local mean = r.snn > 0.0 and r.sndmg / r.snn or AAI_D_Settings.Snare_DefaultDamage
+		local hp = r.ownHp - r.snrate * AAI_Personality.VehicleControl_SnareExposure
+		return r.snn, max(0.0, hp / mean)
+	end
+	return snare / AAI_D_Settings.Snare_SquadWeight, AAI_Snare.KillsNeeded(armor)
+end
+
+--#endregion
+
+---Snare squads it takes to kill a hull of this Armor weight.
+---@param armor number
+---@return number
+function AAI_Snare.KillsNeeded(armor)
+	local P = AAI_Personality
+	return max(P.VehicleControl_SnareKillsMin, (armor or 0.0) / P.VehicleControl_SnareArmorPerKill)
+end
+
+---Enemy snare as the anti-tank it is against a hull: by how thin the hull is, and up to
+---VehicleControl_SnareMassBoost more as the snare near adds up to the squads that kill it.
+---@param snare number summed enemy snare, in Snare weight
+---@param armor number the reading vehicle's own Armor weight
+---@return number
+function AAI_Snare.ATEquivalent(snare, armor)
+	if snare <= 0.0 then return 0.0 end
+	local n = snare / AAI_D_Settings.Snare_SquadWeight
+	local extra = 0.0
+	if n > 1.0 then
+		extra = min(1.0, (n - 1.0) / max(1e-6, AAI_Snare.KillsNeeded(armor) - 1.0))
+	end
+	return snare * AAI_Snare.Lightness(armor) * (1.0 + AAI_Personality.VehicleControl_SnareMassBoost * extra)
+end
+
+---A vehicle's enemy anti-tank, standing and for a rush: the real anti-tank read so far plus the
+---anti-tank equivalent of the enemy snare in each reach, sighted and remembered, through the
+---vehicle setting's weighting. The working goes into `read` for the recorder.
+---@param at number enemy AntiTank: the sighted read or the believed floor
+---@param memStand number remembered snare the scan did not hold, standing reach
+---@param memRush number the same, rush reach
+---@param armor number the vehicle's own Armor weight
+---@param mult number vcSetting.enemyAntiTankValueMult
+---@param exp number vcSetting.enemyAntiTankValueExp
+---@return number standing
+---@return number rush
+function AAI_Snare.VehicleAT(at, memStand, memRush, armor, mult, exp)
+	local r = AAI_Snare.read
+	r.esnm, r.esnmr = memStand, memRush
+	r.light = AAI_Snare.Lightness(armor)
+	r.atSt = AAI_Snare.ATEquivalent(r.esn + memStand, armor)
+	r.atRu = AAI_Snare.ATEquivalent(r.esnr + memRush, armor)
+	return max(0.0, (at + r.atSt) * mult) ^ exp, max(0.0, (at + r.atRu) * mult) ^ exp
+end
+
+---The share of one vehicle the snares in rush reach can kill: none until they are half a snare short
+---of the kill, all of it from the kill on.
+---@param snares number the snares in rush reach (KillCounts)
+---@param needed number the snares that kill this vehicle
+---@return number 0..1
+function AAI_Snare.KillShare(snares, needed)
+	local k = snares - (needed - 0.5)
+	if k <= 0.0 then return 0.0 end
+	return k < 1.0 and k or 1.0
+end
+
+---A group rush's cohort after the snare term: the vehicle the snares in rush reach can kill is lost
+---whatever the group's size, unless our infantry goes in to answer the snare squads, one for one.
+---@param cohort integer vehicles that would go in together
+---@param snares number the snares in rush reach (KillCounts)
+---@param needed number the snares that kill this vehicle
+---@param support integer our infantry going in with it (SupportNear)
+---@return number effective
+---@return number K the share of one vehicle the snares kill
+---@return number C the share of the snare squads our infantry answers
+function AAI_Snare.EffectiveCohort(cohort, snares, needed, support)
+	local k = AAI_Snare.KillShare(snares, needed)
+	local c = 1.0
+	if snares > 0.0 then c = min(1.0, (support or 0) / snares) end
+	return cohort * (1.0 - k * (1.0 - c)), k, c
+end
+
+---The all-in: a rush taken against a hard read on the numbers going in.
+---@param effective number EffectiveCohort
+---@return boolean
+function AAI_Snare.AllIn(effective)
+	return effective > AAI_Personality.Theatre_DiveAllInCohort - 1
+end
+
+---Our infantry that would go in with a vehicle: within VehicleControl_SnareSupportRadius, and not
+---a vehicle, a team weapon, an emplacement, retreating or pinned.
+---@param sg SGroup the friendly scan
+---@param pos Position the vehicle
+---@return integer
+function AAI_Snare.SupportNear(sg, pos)
+	local radius = AAI_Personality.VehicleControl_SnareSupportRadius
+	local r2 = radius * radius
+	local n = 0
+	for i = 1, SGroup_CountSpawned(sg) do
+		local s = SGroup_GetSpawnedSquadAt(sg, i)
+		if World_DistanceSquaredPointToPoint(pos, Squad_GetPosition(s)) <= r2
+				and not TEUtils.IsSquadVehicle(s) and not Squad_HasTeamWeapon(s)
+				and not TEUtils.IsSquadStatic(s) and not Squad_IsRetreating(s) and not Squad_IsPinned(s) then
+			n = n + 1
+		end
+	end
+	return n
+end
+
+---An enemy infantry squad's anti-tank as the poke band weighs it against this hull: a poke keeps
+---its distance, so snare counts at VehicleControl_SnareBandShare of its worth against the hull.
+---@param w table<AAI_D_WeightType, number>?
+---@param armor number the poking vehicle's own Armor weight
+---@return number
+function AAI_Snare.BandAT(w, armor)
+	if not w then return 0.0 end
+	return (w[AAI_D_WeightType.AntiTank] or 0.0) + (w[AAI_D_WeightType.Snare] or 0.0)
+		* AAI_Snare.Lightness(armor) * AAI_Personality.VehicleControl_SnareBandShare
+end

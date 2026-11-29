@@ -1,0 +1,90 @@
+---@diagnostic disable: lowercase-global
+
+---@class otable<K, V>: {[K]: V}
+---@field ___keys any[]
+---@field ___keyIndices table
+---@field ___values table
+---@field ___count integer
+
+---@param t otable
+---@param fieldName any
+local function __index(t, fieldName)
+	return t.___values[fieldName]
+end
+
+---@param t otable
+---@param fieldName any
+---@param value any
+local function __newindex(t, fieldName, value)
+	local keyIndex = t.___keyIndices[fieldName]
+	if value == nil then
+		if keyIndex ~= nil then
+			for i=keyIndex,t.___count-1 do
+				local key = t.___keys[i+1]
+				t.___keys[i] = key
+				t.___keyIndices[key] = i
+			end
+			t.___keys[t.___count] = nil
+			t.___count = t.___count - 1
+			t.___keyIndices[fieldName] = nil
+			t.___values[fieldName] = nil
+		end
+	elseif keyIndex ~= nil then
+		t.___values[fieldName] = value
+	else
+		keyIndex = #t.___keys+1
+		t.___keys[keyIndex] = fieldName
+		t.___keyIndices[fieldName] = keyIndex
+		t.___values[fieldName] = value
+		t.___count = t.___count + 1
+	end
+end
+
+---@param t otable
+---@return integer
+local function __len(t)
+	return t.___count
+end
+
+local metatable_v = {
+	__index = __index,
+	__newindex = __newindex,
+	__len = __len,
+}
+
+---@return otable
+function otable_new()
+	return setmetatable({
+		___keys = {},
+		___keyIndices = {},
+		___values = {},
+		___count = 0,
+	}, metatable_v)
+end
+
+---@param t otable
+---@return fun(): any, any
+function otable_pairs(t)
+	local i = t.___count + 1
+	return function()
+		i = i - 1
+		if i > 0 then
+			local key = t.___keys[i]
+			return key, t.___values[key]
+		end
+	end
+end
+
+---@param t otable
+---@param index integer
+---@return any
+function otable_at(t, index)
+	return t.___values[t.___keys[index]]
+end
+
+---@param t otable
+---@param index integer
+---@return any
+function otable_keyAt(t, index)
+	return t.___keys[index]
+end

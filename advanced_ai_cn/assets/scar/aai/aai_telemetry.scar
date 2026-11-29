@@ -1,0 +1,537 @@
+
+-- Temporary instrumentation for the attention/stress tuning pass. Everything lives here so the
+-- permanent files carry only four one-line hooks, and reverting is this file plus those lines.
+
+AAI_Telemetry = false                     -- measurement build; flip to disable without unhooking
+-- What is logged when the master is on. The two systems grow at different rates and
+-- quietening one should not mean losing the other.
+AAI_Telemetry_Breakthrough = true
+AAI_Telemetry_POI = true
+AAI_Telemetry_Interval = 5.0             -- seconds between flushes
+-- The per-player stress and avoidance rows: over half the telemetry by volume, and only the
+-- attention model wanted them.
+AAI_Telemetry_Attention = false
+
+local sformat = string.format
+local tconcat = table.concat
+local max = math.max
+local floor = math.floor
+
+-- Upper edge of each bucket; the last bucket is everything above the last edge.
+local STRESS_EDGES = {0.02, 0.05, 0.1, 0.2, 0.3, 0.4, 0.6, 0.8, 1.0, 1.5, 2.0, 3.0}
+local GAP_EDGES = {0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 20.0}
+
+---@param edges number[]
+---@param v number
+---@return integer
+local function bucket(edges, v)
+	for i=1,#edges do
+		if v <= edges[i] then return i end
+	end
+	return #edges + 1
+end
+
+local function newHist(edges)
+	local h = {}
+	for i=1,#edges+1 do h[i] = 0 end
+	return h
+end
+
+---@class AAI_Tel_Player
+local function newPlayer()
+	return {
+		samples = 0, heldSum = 0.0, avoidSum = 0.0, stressSum = 0.0, allowSum = 0.0,
+		cappedPasses = 0,
+		units = 0, calm = 0, combat = 0, assault = 0, nearRetreat = 0,
+		safetySum = 0.0, safetyN = 0, safetyWorst = -1e30,
+		contactGapHist = newHist(GAP_EDGES),
+		share = 0.0,
+		squadServed = 0, entityServed = 0,
+		outSum = 0.0, outN = 0, outMax = 0.0,
+		stressHist = newHist(STRESS_EDGES),
+		gapHist = newHist(GAP_EDGES),
+	}
+end
+
+local tel = {
+	passTime = -1.0,
+	lastFlush = -1.0,
+	passes = 0,
+	earlyOuts = 0,
+	rateN = 0, measuredSum = 0.0, rateSum = 0.0, sqCostSum = 0.0,
+	serves = 0,
+	cohortGroups = 0, cohortMembers = 0,
+	poiN = 0, poiUnits = 0, poiPruned = 0, poiContra = 0, poiCost = 0.0,
+	-- [kind][team]: 1 concentration, 2 blob
+	poi = { { {}, {} }, { {}, {} } },
+	-- [team] -> breakthrough outcome counters plus the last push that actually fired
+	bt = { {}, {} },
+	thrSum = 0.0,
+	players = {},
+	lastServed = {},                     -- squadID -> game time it was last updated
+	lastBand = {},                       -- squadID -> band at its last scan, for gap attribution
+	avoid = {},                          -- "innerR x duration" -> avoidance roll stats
+	seen = {},                           -- squadIDs scanned since the last flush
+	headerDone = false,
+}
+
+local function player(i)
+	local p = tel.players[i]
+	if not p then
+		p = newPlayer()
+		tel.players[i] = p
+	end
+	return p
+end
+
+local function histString(h)
+	local parts = {}
+	for i=1,#h do parts[i] = h[i] end
+	return tconcat(parts, ",")
+end
+
+local function edgeString(edges)
+	local parts = {}
+	for i=1,#edges do parts[i] = sformat("%g", edges[i]) end
+	return tconcat(parts, ",")
+end
+
+local function flush(time)
+	if not tel.headerDone then
+		tel.headerDone = true
+		print(sformat("[aitel]\thead\tinterval=%g\tcapacity=%.3f\tidleneglect=%.3f\tstress_edges=%s\tgap_edges=%s",
+			AAI_Telemetry_Interval, AAI_AttentionCapacity or 1.0, AAI_IdleNeglect or 1.0,
+			edgeString(STRESS_EDGES), edgeString(GAP_EDGES)))
+	end
+
+	local passes = max(1, tel.passes)
+	local squadTotal, entityTotal = 0, 0
+	-- The attention model these rows measure has been settled for a while, and they are
+	-- over half the telemetry by volume. Accumulated either way -- only the printing stops.
+	for i, p in pairs(tel.players) do
+		local n = max(1, p.samples)
+		if AAI_Telemetry_Attention then
+		squadTotal = squadTotal + p.squadServed
+		entityTotal = entityTotal + p.entityServed
+		print(sformat(
+			"[aitel]\tp=%d\tt=%.1f\tdiff=%d\tunits=%d\tcalm=%d\tcomb=%d\tasl=%d"
+			.."\theld=%.3f\tavoid=%.3f\tstress=%.3f\tallow=%.3f\tsrv=%.3f\tent=%.3f"
+			.."\tcapped=%.2f\tshare=%.3f\tout=%.2f\tmxout=%.2f"
+			.."\tnr=%d\tsafety=%.2f\tsafetyworst=%.2f\tsh=%s\tgh=%s\tcgh=%s",
+			i, time, AAI_C.GetDifficulty(i), p.units, p.calm, p.combat, p.assault,
+			p.heldSum/n, p.avoidSum/n, p.stressSum/n, p.allowSum/n,
+			p.squadServed/passes, p.entityServed/passes,
+			p.cappedPasses/n, p.share,
+			p.outSum/max(1, p.outN), p.outMax,
+			p.nearRetreat, p.safetySum/max(1, p.safetyN),
+			p.safetyN > 0 and p.safetyWorst or 0.0,
+			histString(p.stressHist), histString(p.gapHist), histString(p.contactGapHist)))
+		end
+		tel.players[i] = newPlayer()
+	end
+
+	for key, a in pairs(tel.avoid) do
+		if AAI_Telemetry_Attention then
+		print(sformat("[aitel]\tavoid\tt=%.1f\tpreset=%s\tdiff=%d\tatt=%d"
+			.."\tmiss=%d\tchance=%.1f\tdelay=%.2f",
+			time, key, a.diff, a.att, a.miss, a.chanceSum/max(1, a.att),
+			a.delaySum/max(1, a.delayN)))
+		end
+	end
+	tel.avoid = {}
+
+	local opportunities = max(1, tel.serves + tel.earlyOuts)
+	local rn = max(1, tel.rateN)
+	print(sformat("[aitel]\tglob\tt=%.1f\tpasses=%d\tearlyout=%.3f\tthr=%.2f\tsq=%.3f\tent=%.3f"
+		.."\tmeas=%.3f\trate=%.3f\tsqcost=%.4f\tcohgrp=%.3f\tcohsq=%.3f",
+		time, tel.passes, tel.earlyOuts/opportunities, tel.thrSum/passes,
+		squadTotal/passes, entityTotal/passes,
+		tel.measuredSum/rn, tel.rateSum/rn, tel.sqCostSum/rn,
+		tel.cohortGroups/passes, tel.cohortMembers/passes))
+
+	for team = 1, 2 do
+		local t = tel.bt[team]
+		-- hpos is a share of the whole line: inPosition counts every member, holdMem only the
+		-- ranks that hold, so dividing by the latter reads above 1. No comments in the argument
+		-- list -- a comma in one breaks the format checkers.
+		if (t.n or 0) > 0 and AAI_Telemetry_Breakthrough then
+			local rn = max(1, t.relN or 0)
+			local un = max(1, t.unansN or 0)
+			print(sformat("[aitel]\tbt\tt=%.1f\tteam=%d\tseen=%d\tfired=%d\tstress=%d\tnogroups=%d\tnoteam=%d\tnohq=%d\topened=%d\tfilling=%d\tdissolved=%d\tunderstaffed=%d\tpushing=%d\tsmall=%d\tbridge=%d\tnoforce=%d\tarmor=%d\todds=%d\tholding=%d\tengaged=%d\twithdrew=%d\tlines=%.2f\tdef=%.2f\tatk=%.2f\tscr=%.2f\trel=%.2f\tthr=%.2f\tunans=%.2f\tmem=%.1f\tfbase=%.1f\tfbmin=%.1f\teff=%.1f\tconf=%.2f\tpop=%.3f\tpopmin=%.3f\thheld=%.2f\thpos=%.2f\thmem=%.1f\tsize=%.1f\treplace=%.2f\tdrel=%.2f\tdrelmin=%.2f",
+				time, team, t.n or 0, t.fired or 0, t.stress or 0, t.nogroups or 0,
+				t.noteam or 0, t.nohq or 0, t.opened or 0, t.filling or 0, t.dissolved or 0, t.understaffed or 0, t.pushing or 0,
+				t.small or 0, t.bridge or 0, t.noforce or 0, t.armor or 0, t.odds or 0,
+				t.holding or 0, t.engaged or 0, t.withdrew or 0,
+				(t.lineSum or 0)/max(1, t.lineN or 0), (t.defSum or 0)/max(1, t.lineN or 0),
+				(t.atkSum or 0)/max(1, t.lineN or 0), (t.scrSum or 0)/max(1, t.lineN or 0),
+				(t.relSum or 0.0)/rn, (t.thrSum or 0.0)/rn, (t.unansSum or 0.0)/un,
+				(t.memSum or 0.0)/max(1, t.memN or 0),
+				(t.fbSum or 0.0)/rn, t.fbMin or 0.0, (t.effSum or 0.0)/rn,
+				(t.confSum or 0.0)/rn, (t.popSum or 0.0)/rn, t.popMin or 0.0,
+				(t.holdHeld or 0)/max(1, t.holdMem or 0),
+				(t.holdPos or 0)/max(1, t.sizeSum or 0),
+				(t.holdMem or 0)/max(1, t.holdN or 0),
+				(t.sizeSum or 0)/max(1, t.holdN or 0),
+				(t.holdPlaced or 0)/max(1, t.holdN or 0),
+				(t.drelSum or 0.0)/max(1, t.drelN or 0), t.drelMin or 0.0))
+			if t.fill then
+				local parts = {}
+				for reason, count in pairs(t.fill) do
+					if reason ~= "seen" then
+						parts[#parts + 1] = sformat("%s=%d", reason, count)
+					end
+				end
+				table.sort(parts)
+				print(sformat("[aitel]\tbtfill\tt=%.1f\tteam=%d\tcandidates=%d\tjoined=%d\t%s",
+					time, team, t.fillCand or 0, t.fillJoined or 0, table.concat(parts, "\t")))
+			end
+			if t.fRel then
+				print(sformat("[aitel]\tbtfire\tt=%.1f\tteam=%d\trel=%.2f\tthr=%.2f\teff=%.1f\tunans=%.1f\tbase=%.1f\tat=%.1f\tconc=%.2f\tallin=%d\tsquads=%d\tdist=%.0f\tgmass=%.1f\tgconf=%.2f",
+					time, team, t.fRel, t.fThr, t.fEff, t.fUnans, t.fBase, t.fAT, t.fConc,
+					t.fAllIn, t.fSquads, t.fDist, t.fGroupMass, t.fGroupConf))
+			end
+		end
+		tel.bt[team] = {}
+	end
+	local poiN = max(1, tel.poiN)
+	local kindName = { "conc", "blob" }
+	for kind = 1, 2 do
+		for team = 1, 2 do
+			local p = tel.poi[kind][team]
+			local gn = max(1, p.n or 0)
+			print(sformat("[aitel]\tpoi\tt=%.1f\tkind=%s\tteam=%d\tgroups=%.2f\tmembers=%.1f\tbelieved=%.1f\tmaxbel=%.1f\tseen=%.1f\tconf=%.2f\tradius=%.1f\tspeed=%.2f\tunits=%.0f\tpruned=%.1f\tcontra=%.1f\tcost=%.3f",
+				time, kindName[kind], team, (p.n or 0)/poiN, (p.members or 0)/gn,
+				(p.believed or 0.0)/gn, p.maxBelieved or 0.0, (p.seen or 0.0)/gn,
+				(p.conf or 0.0)/gn, (p.radius or 0.0)/gn, (p.speed or 0.0)/gn,
+				tel.poiUnits/poiN, tel.poiPruned/poiN, tel.poiContra/poiN, tel.poiCost/poiN))
+			tel.poi[kind][team] = {}
+		end
+	end
+	tel.poiN, tel.poiUnits, tel.poiPruned, tel.poiContra, tel.poiCost = 0, 0, 0, 0, 0.0
+
+	-- Drop squads that have not been scanned since the last flush, so dead ids do not accumulate.
+	local kept, keptBand = {}, {}
+	for id in pairs(tel.seen) do
+		kept[id] = tel.lastServed[id]
+		keptBand[id] = tel.lastBand[id]
+	end
+	tel.lastServed, tel.lastBand = kept, keptBand
+	tel.seen = {}
+
+	tel.passes, tel.earlyOuts, tel.serves, tel.thrSum = 0, 0, 0, 0.0
+	tel.cohortGroups, tel.cohortMembers = 0, 0
+	tel.rateN, tel.measuredSum, tel.rateSum, tel.sqCostSum = 0, 0.0, 0.0, 0.0
+	tel.lastFlush = time
+end
+
+---One live squad on the priority queue pass, with the outstanding gap the serve hook cannot
+---see: a squad never served would otherwise never appear at all.
+---@param playerIndex integer
+---@param squadID SquadID
+---@param squadInfo AAI_SquadInfo
+---@param time number
+function AAI_Tel_Squad(playerIndex, squadID, squadInfo, time)
+	local p = player(playerIndex)
+	if time ~= p.squadPassTime then
+		p.squadPassTime = time
+		p.calm, p.combat, p.assault, p.nearRetreat = 0, 0, 0, 0
+	end
+	local activity = squadInfo.stressActivity
+	local band
+	-- Assaulting and NearRetreat share a value, so re-run the branch that wins outright.
+	if squadInfo.lastClosestEnemyDistance < squadInfo.nearbyRadius
+			and squadInfo.lastSafetyEval > AAI_Personality.Stress_NearRetreatSafetyEval then
+		band = 4; p.nearRetreat = p.nearRetreat + 1
+	elseif activity > AAI_Personality.Stress_ActivityInCombat then
+		band = 3; p.assault = p.assault + 1
+	elseif activity > AAI_Personality.Stress_ActivityCalm then
+		band = 2; p.combat = p.combat + 1
+	else
+		band = 1; p.calm = p.calm + 1
+	end
+	tel.lastBand[squadID] = band
+	if band > 1 then
+		local safety = squadInfo.lastSafetyEval or 0.0
+		p.safetySum = p.safetySum + safety
+		p.safetyN = p.safetyN + 1
+		if safety > p.safetyWorst then p.safetyWorst = safety end
+	end
+
+	tel.seen[squadID] = true
+	local last = tel.lastServed[squadID]
+	if not last then
+		tel.lastServed[squadID] = time
+	else
+		local out = time - last
+		p.outSum = p.outSum + out
+		p.outN = p.outN + 1
+		if out > p.outMax then p.outMax = out end
+	end
+end
+
+---One player, once per priority queue pass, after its stress and allowance are known.
+---@param playerIndex integer
+---@param units integer
+---@param held number
+---@param avoid number
+---@param stress number
+---@param allowance number
+---@param carry number Credit left over from the previous pass, before this pass topped it up
+---@param share number
+---@param time number
+function AAI_Tel_Player(playerIndex, units, held, avoid, stress, allowance, carry, share, time)
+	if time ~= tel.passTime then
+		tel.passTime = time
+		if tel.lastFlush < 0.0 then
+			tel.lastFlush = time
+		elseif time - tel.lastFlush >= AAI_Telemetry_Interval then
+			flush(time)
+		end
+		tel.passes = tel.passes + 1
+		tel.thrSum = tel.thrSum + (AAI_UpdateThreshold or 0.0)
+	end
+
+	local p = player(playerIndex)
+	p.samples = p.samples + 1
+	p.heldSum = p.heldSum + held
+	p.avoidSum = p.avoidSum + avoid
+	p.stressSum = p.stressSum + stress
+	p.allowSum = p.allowSum + allowance
+	if carry < 1.0 then p.cappedPasses = p.cappedPasses + 1 end
+	p.units = units
+	p.share = share
+	local b = bucket(STRESS_EDGES, stress)
+	p.stressHist[b] = p.stressHist[b] + 1
+end
+
+---The uncapped rate the budget delivers, and what the allowance may follow of it.
+---@param measured number
+---@param rate number
+---@param squadCost number
+function AAI_Tel_Rate(measured, rate, squadCost)
+	tel.rateN = tel.rateN + 1
+	tel.measuredSum = tel.measuredSum + measured
+	tel.rateSum = tel.rateSum + rate
+	tel.sqCostSum = tel.sqCostSum + squadCost
+end
+
+---How many lines a team is running, and of what kind. One call per team per pass.
+---@param teamIndex integer
+---@param lines integer
+---@param defensive integer
+---@param offensive integer
+---@param screens integer
+function AAI_Tel_FormationCount(teamIndex, lines, defensive, offensive, screens)
+	local t = tel.bt[teamIndex]
+	if not t then return end
+	t.lineN = (t.lineN or 0) + 1
+	t.lineSum = (t.lineSum or 0) + lines
+	t.defSum = (t.defSum or 0) + defensive
+	t.atkSum = (t.atkSum or 0) + offensive
+	t.scrSum = (t.scrSum or 0) + screens
+end
+
+---Why the line is not filling: once per refused candidate with the clause that refused it,
+---and once per pass with "seen" and the totals.
+---@param teamIndex integer
+---@param reason string
+---@param candidates? integer
+---@param joined? integer
+function AAI_Tel_FormationFill(teamIndex, reason, candidates, joined)
+	local t = tel.bt[teamIndex]
+	if not t then return end
+	t.fill = t.fill or {}
+	t.fill[reason] = (t.fill[reason] or 0) + 1
+	if candidates then
+		t.fillCand = (t.fillCand or 0) + candidates
+		t.fillJoined = (t.fillJoined or 0) + (joined or 0)
+	end
+end
+
+---How much of a standing line is really standing.
+---@param teamIndex integer
+---@param members integer
+---@param held integer members still holding the positioning lock
+---@param inPosition integer members standing where they were last sent
+---@param placed? integer members re-issued an order this pass
+---@param size? integer the whole line, not just the ranks that are meant to hold -- hmem is
+---capped at 2*HeldRanks+1 by definition and stopped reporting line size when that narrowed
+function AAI_Tel_FormationHold(teamIndex, members, held, inPosition, placed, size)
+	local t = tel.bt[teamIndex]
+	if not t or members <= 0 then return end
+	t.sizeSum = (t.sizeSum or 0) + (size or members)
+	t.holdPlaced = (t.holdPlaced or 0) + (placed or 0)
+	t.holdN = (t.holdN or 0) + 1
+	t.holdMem = (t.holdMem or 0) + members
+	t.holdHeld = (t.holdHeld or 0) + held
+	t.holdPos = (t.holdPos or 0) + inPosition
+end
+
+---One breakthrough decision. Every path through AAI_C.Breakthrough reports, so the readout
+---says both whether the system runs at all and what it is throwing away.
+---@param teamIndex integer
+---@param outcome string one of stress, nogroups, small, bridge, noforce, armor, odds, fired
+---@param relation? number our strength over theirs, once composition is applied
+---@param threshold? number what it had to beat
+---@param verdict? AAI_POI_Verdict
+---@param force? AAI_POI_Force
+---@param group? AAI_POI_Group
+---@param squadCount? integer
+---@param moveDist? number
+---@param groupCount? integer groups the decision had to pick from
+---@param heaviest? number the heaviest group's believed mass
+---@param popcap? number the team's mean population percentage
+function AAI_Tel_Breakthrough(teamIndex, outcome, relation, threshold, verdict, force,
+		group, squadCount, moveDist, groupCount, heaviest, popcap)
+	local t = tel.bt[teamIndex]
+	if not t then return end
+	t[outcome] = (t[outcome] or 0) + 1
+	t.n = (t.n or 0) + 1
+	-- How far off the rejections were, so a wall of them reads differently from a near miss.
+	-- Kept apart from the gate's own average, which they would otherwise dilute.
+	if relation and relation > 0.0 and (threshold or 0.0) <= 0.0 then
+		t.drelSum = (t.drelSum or 0.0) + relation
+		t.drelN = (t.drelN or 0) + 1
+		if not t.drelMin or relation < t.drelMin then t.drelMin = relation end
+	end
+	if relation and threshold and threshold > 0.0 then
+		t.relSum = (t.relSum or 0.0) + relation
+		t.thrSum = (t.thrSum or 0.0) + threshold
+		t.relN = (t.relN or 0) + 1
+		-- The ratio on its own cannot be checked against the formula that set the threshold,
+		-- and reading one off the other produced a threshold above its own ceiling once.
+		if force then
+			t.fbSum = (t.fbSum or 0.0) + force.base
+			if force.base < (t.fbMin or 1e30) then t.fbMin = force.base end
+		end
+		if verdict then t.effSum = (t.effSum or 0.0) + verdict.effective end
+		if group then t.confSum = (t.confSum or 0.0) + group.confidence end
+		if popcap then
+			t.popSum = (t.popSum or 0.0) + popcap
+			if popcap < (t.popMin or 1e30) then t.popMin = popcap end
+		end
+	end
+	-- What the decision actually had in front of it, rather than what the POI rows imply.
+	if groupCount then
+		t.gcSum = (t.gcSum or 0.0) + groupCount
+		t.gcN = (t.gcN or 0) + 1
+		if (heaviest or 0.0) > (t.gcHeavy or 0.0) then t.gcHeavy = heaviest end
+	end
+	if squadCount and squadCount > 0 then
+		t.memSum = (t.memSum or 0.0) + squadCount
+		t.memN = (t.memN or 0) + 1
+		if squadCount > (t.memMax or 0) then t.memMax = squadCount end
+	end
+	if verdict then
+		t.unansSum = (t.unansSum or 0.0) + verdict.armorUnanswered
+		t.unansN = (t.unansN or 0) + 1
+	end
+	if outcome == "fired" and verdict and force and group then
+		t.fRel, t.fThr = relation, threshold
+		t.fEff, t.fUnans = verdict.effective, verdict.armorUnanswered
+		t.fAllIn = verdict.allIn and 1 or 0
+		t.fBase, t.fAT, t.fConc = force.base, force.antiTank, force.concentration
+		t.fSquads, t.fDist = squadCount or 0, moveDist or 0.0
+		t.fGroupMass, t.fGroupConf = group.believed, group.confidence
+	end
+end
+---Groups clustered out of the remembered units, and what the read cost.
+---@param v table AAI_POI_Var
+---@param units integer remembered units after pruning
+function AAI_Tel_POI(v, units)
+	tel.poiN = tel.poiN + 1
+	tel.poiUnits = tel.poiUnits + units
+	tel.poiPruned = tel.poiPruned + (v.Pruned or 0)
+	tel.poiContra = tel.poiContra + (v.Contradicted or 0)
+	tel.poiCost = tel.poiCost + (v.LastCost or 0.0)
+	for kind = 1, 2 do
+		for team = 1, 2 do
+			local list = kind == 1 and v.ObservedConcentrations[team] or v.Blobs[team]
+			local p = tel.poi[kind][team]
+			p.n = (p.n or 0) + #list
+			for k = 1, #list do
+				local g = list[k]
+				local speed = math.sqrt(g.vx * g.vx + g.vz * g.vz)
+				p.members  = (p.members or 0) + g.members
+				p.believed = (p.believed or 0.0) + g.believed
+				p.seen     = (p.seen or 0.0) + g.seen
+				p.conf     = (p.conf or 0.0) + g.confidence
+				p.radius   = (p.radius or 0.0) + g.radius
+				p.speed    = (p.speed or 0.0) + speed
+				if g.believed > (p.maxBelieved or 0.0) then p.maxBelieved = g.believed end
+			end
+		end
+	end
+end
+
+---Squads pulled along by one update's cohort sweep.
+---@param memberCount integer
+function AAI_Tel_Cohort(memberCount)
+	if memberCount < 1 then return end
+	tel.cohortGroups = tel.cohortGroups + 1
+	tel.cohortMembers = tel.cohortMembers + memberCount
+end
+
+---One update actually served.
+---@param playerIndex integer
+---@param isSquad boolean
+---@param unitID integer
+---@param time number
+function AAI_Tel_Served(playerIndex, isSquad, unitID, time)
+	tel.serves = tel.serves + 1
+	local p = player(playerIndex)
+	if not isSquad then
+		p.entityServed = p.entityServed + 1
+		return
+	end
+	p.squadServed = p.squadServed + 1
+	local last = tel.lastServed[unitID]
+	if last then
+		local b = bucket(GAP_EDGES, time - last)
+		p.gapHist[b] = p.gapHist[b] + 1
+		if (tel.lastBand[unitID] or 1) > 1 then
+			p.contactGapHist[b] = p.contactGapHist[b] + 1
+		end
+	end
+	tel.lastServed[unitID] = time
+end
+
+---@param setting AAI_AvoidanceSetting
+---@return table
+local function avoidEntry(setting)
+	-- Presets have no name; inner radius and duration together identify all but one pair.
+	local key = sformat("%gx%g", setting.radius, setting.duration or 0.0)
+	local a = tel.avoid[key]
+	if not a then
+		a = { att = 0, miss = 0, chanceSum = 0.0, delaySum = 0.0, delayN = 0, diff = 0 }
+		tel.avoid[key] = a
+	end
+	return a
+end
+
+---One avoidance roll: whether the AI noticed this ability at all.
+---@param setting AAI_AvoidanceSetting
+---@param difficulty integer
+---@param chanceToMiss number
+---@param hasntMissed boolean
+function AAI_Tel_Avoid(setting, difficulty, chanceToMiss, hasntMissed)
+	local a = avoidEntry(setting)
+	a.att = a.att + 1
+	a.diff = difficulty
+	a.chanceSum = a.chanceSum + chanceToMiss
+	if not hasntMissed then a.miss = a.miss + 1 end
+end
+
+---The reaction delay actually rolled, for the abilities it did notice.
+---@param setting AAI_AvoidanceSetting
+---@param delay number
+function AAI_Tel_AvoidDelay(setting, delay)
+	local a = avoidEntry(setting)
+	a.delaySum = a.delaySum + delay
+	a.delayN = a.delayN + 1
+end
+
+---A tick that ended because no player had a selectable unit it could still pay for.
+function AAI_Tel_EarlyOut()
+	tel.earlyOuts = tel.earlyOuts + 1
+end

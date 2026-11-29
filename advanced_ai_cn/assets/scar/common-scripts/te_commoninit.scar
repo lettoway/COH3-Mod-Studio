@@ -1,0 +1,7 @@
+import("winconditions/mode_victorypoint.scar")
+
+import("team.scar")
+import("modifiers.scar")
+import("squad.scar")
+
+import("common-scripts/te_importer.scar")

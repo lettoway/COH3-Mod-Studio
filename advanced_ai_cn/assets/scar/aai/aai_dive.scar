@@ -1,0 +1,1584 @@
+-- The dive read: what a team's vehicles standing together would trade against the enemy group in front of them, three
+-- ways by AAI_Trade.ReadMany with the same units each time -- the group, and the team's other units near that enemy:
+-- holding where they stand; the safe dive, the vehicles driving in to their reach together, a hurt one backing out; and
+-- the all-in, the infantry walking in beside them. While the recorder runs, a `dvr` row at each read, and once its
+-- horizon has run a `dvro` row with what followed (AAI_Dive.Log). The safe dive acts on it (AAI_Dive.Update): a group
+-- dives when its trade is positive and above holding, each vehicle an AAI_PounceAction, and backs out the way it came
+-- when a read of it turns.
+
+AAI_Dive = { __skipsave = true }
+
+local max, min, sqrt, cos, sin, atan, exp, floor = math.max, math.min, math.sqrt, math.cos, math.sin, math.atan, math.exp,
+	math.floor
+local ssub, tsort, tremove, tconcat, sformat = string.sub, table.sort, table.remove, table.concat, string.format
+local eps = 1e-6
+-- What a pass is charged against the scheduler's budget, and gathering a group's read (its reads themselves are
+-- AAI_Trade.ReadCost).
+local PASS_COST = 0.005
+local READ_COST = 0.05
+-- The fire on a route is shots of about this much damage each: the variance of its sum (AAI_Trade.DeadChance).
+local TRANSIT_SHOT = 120.0
+-- A raid's route is read every this many metres of it.
+local ROUTE_STEP = 10.0
+-- A fault guard, not a rule: a raid look still under way this long after it began is dropped (passes are about 2 s
+-- apart, so a look of a dozen groups ends in under 30 s).
+local RAID_LOOK_STALE = 60.0
+-- The bearings either side of the straight one a member weighs round a target in cover (`memberOf`).
+local FLANKS = { math.pi / 6, -math.pi / 6, math.pi / 3, -math.pi / 3, math.pi / 2, -math.pi / 2 }
+
+-- Recorder state, empty again after a load: per team the time of its next pass, and the reads waiting for what followed.
+local nextPass = {}
+---@type table[]
+local pending = {}
+local scratch = {}
+
+---Squad ids as the recorder's comma list.
+---@param units table[] read units (`id`), from `from` to `to`
+---@param from integer
+---@param to integer
+---@return string?
+local function idList(units, from, to)
+	local out = {}
+	for i = from, to do
+		local id = units[i] and units[i].id
+		if id then out[#out + 1] = sformat("%d", id) end
+	end
+	return #out > 0 and tconcat(out, ",") or nil
+end
+
+---Whether a squad of the team is there to take part: alive, not retreating, not riding.
+---@param si AAI_SquadInfo
+---@param teamIndex integer
+---@return boolean
+local function present(si, teamIndex)
+	local s = si.squad
+	return Squad_IsValid(si.squadID) and Squad_Count(s) > 0 and not Squad_IsRetreating(s) and (si.ridingID or 0) == 0
+		and TEUtils.TeamIndex(Squad_GetPlayerOwner(s)) == teamIndex
+end
+
+---The team's vehicles the pounce could drive (AAI_Pounce.Drives) and `accept` takes, when given, in groups of those
+---within VehicleGroup_Radius of the first of each (in squad id order).
+---@param teamIndex integer
+---@param accept (fun(si: AAI_SquadInfo): boolean)?
+---@return AAI_SquadInfo[][]
+local function groups(teamIndex, accept)
+	local vs = {}
+	AAI_C.ForEachSquadInfo(function(si)
+		if present(si, teamIndex) and AAI_Pounce.Drives(si) and (not accept or accept(si)) then vs[#vs + 1] = si end
+	end)
+	tsort(vs, function(a, b) return a.squadID < b.squadID end)
+	local r2 = AAI_Personality.VehicleGroup_Radius ^ 2
+	local taken, out = {}, {}
+	for i = 1, #vs do
+		if not taken[i] then
+			taken[i] = true
+			local g = { vs[i] }
+			local p = Squad_GetPosition(vs[i].squad)
+			for j = i + 1, #vs do
+				if not taken[j] then
+					local q = Squad_GetPosition(vs[j].squad)
+					if (q.x - p.x) ^ 2 + (q.z - p.z) ^ 2 <= r2 then
+						taken[j] = true
+						g[#g + 1] = vs[j]
+					end
+				end
+			end
+			out[#out + 1] = g
+		end
+	end
+	return out
+end
+
+---The enemy squad a group reads against: the nearest to its centre that the team sees within Trade_JoinReach of it, not
+---retreating.
+---@param player Player
+---@param g AAI_SquadInfo[]
+---@return Squad?
+---@return number d from the group's centre
+local function anchorOf(player, g)
+	if #g == 0 then return nil, 0.0 end
+	local cx, cz = 0.0, 0.0
+	for i = 1, #g do
+		local p = Squad_GetPosition(g[i].squad)
+		cx, cz = cx + p.x, cz + p.z
+	end
+	cx, cz = cx / #g, cz / #g
+	local sg = SGroup_CreateIfNotFound("aai_dive_anchor")
+	World_GetSquadsNearPoint(player, sg, World_Pos(cx, World_GetHeightAt(cx, cz), cz), AAI_Personality.Trade_JoinReach,
+		OT_Enemy)
+	local best, bestD, bestID = nil, 0.0, 0
+	for i = 1, SGroup_CountSpawned(sg) do
+		local e = SGroup_GetSpawnedSquadAt(sg, i)
+		if Squad_Count(e) > 0 and not Squad_IsRetreating(e) and Player_CanSeeSquad(player, e, false) then
+			local q = Squad_GetPosition(e)
+			local d = sqrt((q.x - cx) ^ 2 + (q.z - cz) ^ 2)
+			local id = Squad_GetID(e)
+			if not best or d < bestD or (d == bestD and id < bestID) then best, bestD, bestID = e, d, id end
+		end
+	end
+	return best, bestD
+end
+
+---The anti-tank guns the team remembers within `reach` of (x, z) out of sight (the danger list), at their confidence
+---and with their arcs, onto `out`.
+---@param teamIndex integer
+---@param player Player
+---@param x number
+---@param z number
+---@param reach number
+---@param now number
+---@param out table[]
+---@return integer guns added
+local function fogGuns(teamIndex, player, x, z, reach, now, out)
+	local P = AAI_Personality
+	local fog = 0
+	local list = AAI_Tasking_Var.danger and AAI_Tasking_Var.danger[teamIndex]
+	if not list then return 0 end
+	local t2 = reach ^ 2
+	for key, e in otable_pairs(list) do
+		if e.kind == "atgun" and (e.till or 0.0) >= now and not e.packed and e.bp and (e.x - x) ^ 2 + (e.z - z) ^ 2 <= t2 then
+			local seenNow = false
+			if ssub(key, 1, 1) == "s" then
+				local id = tonumber(ssub(key, 2))
+				seenNow = id ~= nil and Squad_IsValid(id) and Player_CanSeeSquad(player, Squad_FromID(id), false)
+			end
+			local row = not seenNow and AAI_DPS.Row(e.bp)
+			if row then
+				fog = fog + 1
+				out[#out + 1] = { side = { row = row, hp = row.hp, cover = 0, moving = false, vet = 0, strength = 1.0, state = 0 },
+					x = e.x, z = e.z, share = e.conf or 1.0,
+					arc = e.hx and { hx = e.hx, hz = e.hz, cos = cos(e.ha or P.Danger_ATGunHalfAngle) } or nil }
+			end
+		end
+	end
+	return fog
+end
+
+---The enemy group around the anchor for a read: the anchor first, then every squad the team sees within
+---DiveRead_BodyRadius of it -- the members' targets, standing to fight, a team weapon with its arc; then the rest it sees
+---within Trade_ThreatReach of it, those that can move with their speed; then the anti-tank guns it remembers there out
+---of sight (the danger list), at their confidence and with their arcs. Nil when the anchor has no row to read.
+---@param teamIndex integer
+---@param player Player
+---@param anchor Squad
+---@param now number
+---@return table[]? enemies
+---@return integer body the first this many are the targets
+---@return integer fog
+local function enemiesOf(teamIndex, player, anchor, now)
+	local P = AAI_Personality
+	local abp = BP_GetName(Squad_GetBlueprint(anchor))
+	local A = AAI_Trade.Unit(anchor, abp, false, now)
+	if not A then return nil, 0, 0 end
+	if Squad_HasTeamWeapon(anchor) then A.arc = AAI_Trade.GunArc(anchor, abp) end
+	local aid = A.id
+	local sg = SGroup_CreateIfNotFound("aai_dive_enemy")
+	World_GetSquadsNearPoint(player, sg, Squad_GetPosition(anchor), P.Trade_ThreatReach, OT_Enemy)
+	local seen = {}
+	for i = 1, SGroup_CountSpawned(sg) do
+		local e = SGroup_GetSpawnedSquadAt(sg, i)
+		if Squad_GetID(e) ~= aid and Squad_Count(e) > 0 and not Squad_IsRetreating(e) and Player_CanSeeSquad(player, e, false) then
+			seen[#seen + 1] = e
+		end
+	end
+	tsort(seen, function(a, b) return Squad_GetID(a) < Squad_GetID(b) end)
+	local enemies, rest = { A }, {}
+	local r2 = P.DiveRead_BodyRadius ^ 2
+	for i = 1, #seen do
+		local e = seen[i]
+		local bp = BP_GetName(Squad_GetBlueprint(e))
+		local u = AAI_Trade.Unit(e, bp, false, now)
+		if u then
+			if Squad_HasTeamWeapon(e) then u.arc = AAI_Trade.GunArc(e, bp) end
+			if (u.x - A.x) ^ 2 + (u.z - A.z) ^ 2 <= r2 then
+				enemies[#enemies + 1] = u
+			else
+				if not (Squad_HasTeamWeapon(e) or TEUtils.IsSquadStatic(e)) then u.speed = AAI_POI.SquadSpeed(e) end
+				rest[#rest + 1] = u
+			end
+		end
+	end
+	local nb = #enemies
+	for i = 1, #rest do enemies[nb + i] = rest[i] end
+	return enemies, nb, fogGuns(teamIndex, player, A.x, A.z, P.Trade_ThreatReach, now, enemies)
+end
+
+---The team's units within DiveRead_SupportReach of the anchor that no group holds: infantry, team weapons and the
+---vehicles the pounce would not drive, in squad id order.
+---@param teamIndex integer
+---@param A table the anchor's unit
+---@return AAI_SquadInfo[]
+local function supportOf(teamIndex, A)
+	local r2 = AAI_Personality.DiveRead_SupportReach ^ 2
+	local out = {}
+	AAI_C.ForEachSquadInfo(function(si)
+		if present(si, teamIndex) and not AAI_Pounce.Drives(si) then
+			local p = Squad_GetPosition(si.squad)
+			if (p.x - A.x) ^ 2 + (p.z - A.z) ^ 2 <= r2 then out[#out + 1] = si end
+		end
+	end)
+	tsort(out, function(a, b) return a.squadID < b.squadID end)
+	return out
+end
+
+---Whether a side hurts target T firing from (x, z): on the plate it shows there, from its hull.
+---@param att AAI_DPS_Side
+---@param T table a read's unit
+---@param x number
+---@param z number
+---@return boolean
+local function hurts(att, T, x, z)
+	local side = T.side
+	if T.ent then side = AAI_DPS.PlateSide(T.side, T.ent, T.name, T.x, T.z, T.hx, T.hz, x, z, scratch) end
+	local d = sqrt((x - T.x) ^ 2 + (z - T.z) ^ 2) - (side.plateReach or T.radius or 0.0)
+	return AAI_DPS.Damage(att, side, max(1.0, d)) > eps
+end
+
+---What a member's spot at (x, z) is worth against target T over the horizon H once it is there at `t`: what it deals T
+---there -- T's cover by the share it shelters it from there (AAI_Trade.CoverFrom) -- at what a hitpoint of T is worth,
+---less what the enemy within its reach deals it there, facing T, at what a hitpoint of it is worth. Nil past the horizon.
+---@param u table the member
+---@param T table its target
+---@param enemies table[]
+---@param x number
+---@param z number
+---@param t number
+---@param H number
+---@return number?
+local function spotWorth(u, T, enemies, x, z, t, H)
+	if t >= H then return nil end
+	local side = AAI_Trade.CoverFrom(T, x, z, {})
+	local d = sqrt((x - T.x) ^ 2 + (z - T.z) ^ 2)
+	local dealt = AAI_DPS.Damage(u.side, side, max(1.0, d))
+	local hx, hz = d > eps and (T.x - x) / d or 0.0, d > eps and (T.z - z) / d or 1.0
+	local taken = 0.0
+	for k = 1, #enemies do
+		local e = enemies[k]
+		local de = sqrt((x - e.x) ^ 2 + (z - e.z) ^ 2)
+		if de <= (e.side.row.rmax or 0.0) then
+			local ms = u.side
+			if u.ent then ms = AAI_DPS.PlateSide(u.side, u.ent, u.name, x, z, hx, hz, e.x, e.z, scratch) end
+			taken = taken + AAI_DPS.Damage(e.side, ms, max(1.0, de - (ms.plateReach or u.radius or 0.0))) * (e.share or 1.0)
+		end
+	end
+	return (dealt * AAI_Trade.PerHp(T) - taken * AAI_Trade.PerHp(u)) * (H - t)
+end
+
+---One of ours for a read: from where it stands, or with `move` from its spot at nine tenths of its reach from the hull
+---of the target it gets to soonest among those it can hurt from there, once it has driven or walked there within
+---DiveRead_Horizon -- where it stands when it already reaches one -- and closing on the rest at its `speed` once there.
+---A team weapon, a static or a vehicle the pounce would not drive always from where it stands. It backs out at its
+---class's in-combat exit (AAI_Pounce.Exit). `tj` is the target its spot was read against, `own` its own drive's time.
+---@param si AAI_SquadInfo
+---@param enemies table[]
+---@param nA integer the targets among them
+---@param move boolean
+---@param now number
+---@param from { x: number, z: number }? where it starts instead of where it stands (a raid's last point of its way in)
+---@return table?
+local function memberOf(si, enemies, nA, move, now, from)
+	local s = si.squad
+	local u = AAI_Trade.Unit(s, si.bpName, true, now)
+	if not u then return nil end
+	if from then u.x, u.z = from.x, from.z end
+	u.sx, u.sz, u.arrive, u.exit, u.hp0 = u.x, u.z, 0.0, AAI_Pounce.Exit(si), Squad_GetHealth(s)
+	if not move or Squad_HasTeamWeapon(s) or TEUtils.IsSquadStatic(s)
+			or (TEUtils.IsSquadVehicle(s) and not AAI_Pounce.Drives(si)) then
+		return u
+	end
+	local rmax = u.side.row.rmax or 0.0
+	if rmax <= 0.0 then return u end
+	u.held = true
+	local speed, H = max(0.5, AAI_POI.SquadSpeed(s)), AAI_Personality.DiveRead_Horizon
+	u.speed = speed
+	local stand = AAI_Trade.FightDistance(rmax, 0.0)
+	local bestT, bx, bz, bj = nil, u.x, u.z, nil
+	for j = 1, nA do
+		local T = enemies[j]
+		local hull = 0.0
+		if T.ent then
+			local _, _, _, _, h = AAI_DPS.Plate(T.ent, T.name, T.x, T.z, T.hx, T.hz, u.x, u.z)
+			hull = h or T.radius or 0.0
+		end
+		local dx, dz = u.x - T.x, u.z - T.z
+		local d = sqrt(dx * dx + dz * dz)
+		local x, z, t = u.x, u.z, 0.0
+		if d > stand + hull and d > eps then
+			local reach = AAI_Trade.FightDistance(rmax, T.mob) + hull
+			x, z, t = T.x + dx / d * reach, T.z + dz / d * reach, (d - reach) / speed
+		end
+		if t < H and (not bestT or t < bestT) and hurts(u.side, T, x, z) then bestT, bx, bz, bj = t, x, z, j end
+	end
+	u.tj = bj
+	-- A target in light or heavy cover: the bearings round it at its fight distance, the spot worth most taken.
+	local T = bj and enemies[bj]
+	local cv = T and T.side.cover or 0
+	if T and not T.ent and cv >= 1 and cv <= 2 and AAI_CoverMap.BoxFacing(T.x, T.z, bx, bz) then
+		local r = AAI_Trade.FightDistance(rmax, T.mob)
+		local b0 = atan(u.z - T.z, u.x - T.x)
+		local best = spotWorth(u, T, enemies, bx, bz, bestT or 0.0, H)
+		for k = 1, #FLANKS do
+			local a = b0 + FLANKS[k]
+			local x, z = T.x + r * cos(a), T.z + r * sin(a)
+			local q = World_GetNearestInteractablePoint(World_Pos(x, 0.0, z))
+			if (q.x - x) ^ 2 + (q.z - z) ^ 2 < 4.0 and not AAI_CoverMap.Blocked(x, z) then
+				local t = sqrt((u.x - x) ^ 2 + (u.z - z) ^ 2) / speed
+				local w = spotWorth(u, T, enemies, x, z, t, H)
+				if w and (not best or w > best) then best, bx, bz, bestT, u.flank = w, x, z, t, true end
+			end
+		end
+	end
+	if bestT and bestT > 0.0 then u.x, u.z, u.arrive = bx, bz, bestT end
+	u.own = u.arrive
+	return u
+end
+
+---A read's units: the group's vehicles, then its support, each moving in as told (`memberOf`) -- of the support only
+---`walkers` when given; every one that moves arriving with the last of them, as a formation move brings them in.
+---@param g AAI_SquadInfo[]
+---@param support AAI_SquadInfo[]
+---@param enemies table[]
+---@param nA integer
+---@param moveVeh boolean
+---@param moveInf boolean
+---@param now number
+---@param walkers table<SquadID, boolean>?
+---@return table[] members
+---@return integer vehicles the first this many
+---@return number at the movers' arrival, 0 with none
+local function membersOf(g, support, enemies, nA, moveVeh, moveInf, now, walkers, from)
+	local M = {}
+	for i = 1, #g do
+		local u = memberOf(g[i], enemies, nA, moveVeh, now, from)
+		if u then M[#M + 1] = u end
+	end
+	local nv = #M
+	for i = 1, #support do
+		local walks = moveInf and (not walkers or walkers[support[i].squadID] == true)
+		local u = memberOf(support[i], enemies, nA, walks, now)
+		if u then M[#M + 1] = u end
+	end
+	local at = 0.0
+	for i = 1, #M do at = max(at, M[i].arrive) end
+	for i = 1, #M do
+		if M[i].arrive > 0.0 then M[i].arrive = at end
+	end
+	return M, nv, at
+end
+
+---A read's totals: the targets' kill chances and damage dealt, the members' death chances and damage taken.
+---@param r table AAI_Trade.ReadMany's
+---@param nA integer
+---@param nM integer
+---@return number kills
+---@return number deaths
+---@return number dealt
+---@return number taken
+local function sums(r, nA, nM)
+	local k, l, dl, dt = 0.0, 0.0, 0.0, 0.0
+	for j = 1, nA do k, dl = k + r.pk[j], dl + r.dealt[j] end
+	for i = 1, nM do l, dt = l + r.pd[i], dt + r.dmg[i] end
+	return k, l, dl, dt
+end
+
+---How close each waiting read's vehicles have come to where its anchor stood, sampled each pass.
+local function track()
+	for j = 1, #pending do
+		local e = pending[j]
+		for i = 1, #e.vids do
+			local id = e.vids[i]
+			if Squad_IsValid(id) and Squad_Count(Squad_FromID(id)) > 0 then
+				local p = Squad_GetPosition(Squad_FromID(id))
+				local d = sqrt((p.x - e.ax) ^ 2 + (p.z - e.az) ^ 2)
+				if d < e.vmin[i] then e.vmin[i] = d end
+			end
+		end
+	end
+end
+
+---Of the squads `ids` (with their health `hp0` at the read): how many are gone, and the health they have lost.
+---@param ids integer[]
+---@param hp0 number[]
+---@return integer dead
+---@return number lost
+local function losses(ids, hp0)
+	local dead, lost = 0, 0.0
+	for i = 1, #ids do
+		local id = ids[i]
+		if Squad_IsValid(id) and Squad_Count(Squad_FromID(id)) > 0 then
+			lost = lost + max(0.0, hp0[i] - Squad_GetHealth(Squad_FromID(id)))
+		else
+			dead, lost = dead + 1, lost + hp0[i]
+		end
+	end
+	return dead, lost
+end
+
+---What followed each read whose horizon has run: a `dvro` row.
+---@param now number
+local function settle(now)
+	for j = #pending, 1, -1 do
+		local e = pending[j]
+		if now >= e.till then
+			local kills, blost = losses(e.bids, e.bhp)
+			local md, mlost = losses(e.vids, e.vhp)
+			local sd, slost = losses(e.sids, e.shp)
+			local d0, dmin = 0.0, 0.0
+			for i = 1, #e.vids do d0, dmin = d0 + e.vd0[i], dmin + e.vmin[i] end
+			local nv = max(1, #e.vids)
+			AAI_CombatLog_Trade("dvro", "team", e.team, "anchor", e.anchor, "t0", e.t0, "nb", #e.bids, "kills", kills,
+				"blost", blost, "n", #e.vids, "md", md, "mlost", mlost, "ns", #e.sids, "sd", sd, "slost", slost,
+				"d0", d0 / nv, "dmin", dmin / nv, "pick", e.pick)
+			tremove(pending, j)
+		end
+	end
+end
+
+---A group's read against `anchor` and the enemy group there (`enemiesOf`), its units -- the group's vehicles and
+---`support`, or the team's units near the anchor (`supportOf`) when nil -- three ways over DiveRead_Horizon
+---(AAI_Trade.ReadMany, each member backing out at its exit): holding where they stand (`rh`); the safe dive, the
+---vehicles driving in (`memberOf`) and arriving together (`rs`); and, with support, the all-in, its infantry walking in
+---with them (`ra`, not read with `noAllin`; only `walkers` of it when given); with each read's totals (`sums`), the
+---best one's name (`pick`), the safe dive's and the all-in's members (`safe`, `allin`, the vehicles first) and what it
+---all is charged (`cost`). Nil when the anchor has no row.
+---@param teamIndex integer
+---@param player Player
+---@param g AAI_SquadInfo[]
+---@param anchor Squad
+---@param ad number its distance from the group's centre
+---@param now number
+---@param support AAI_SquadInfo[]?
+---@param noAllin boolean?
+---@param walkers table<SquadID, boolean>?
+---@param from { x: number, z: number }?
+---@param pre { enemies: table[], nA: integer, fog: integer }? the anchor's `enemiesOf`, already gathered this call
+---@return table?
+local function read(teamIndex, player, g, anchor, ad, now, support, noAllin, walkers, from, pre)
+	local enemies, nA, fog
+	if pre then
+		enemies, nA, fog = pre.enemies, pre.nA, pre.fog
+	else
+		enemies, nA, fog = enemiesOf(teamIndex, player, anchor, now)
+	end
+	if not enemies then return nil end
+	local H = AAI_Personality.DiveRead_Horizon
+	local A = enemies[1]
+	support = support or supportOf(teamIndex, A)
+	local hold, nv = membersOf(g, support, enemies, nA, false, false, now, nil, from)
+	local safe, _, at = membersOf(g, support, enemies, nA, true, false, now, nil, from)
+	local r = { anchor = anchor, aid = A.id, ad = ad, enemies = enemies, nA = nA, fog = fog, members = hold, nv = nv, at = at,
+		safe = safe }
+	r.rh = AAI_Trade.ReadMany({ members = hold, enemies = enemies, aim = nA, horizon = H, exits = true })
+	r.rs = AAI_Trade.ReadMany({ members = safe, enemies = enemies, aim = nA, horizon = H, exits = true })
+	if #support > 0 and not noAllin then
+		local allin, _, ata = membersOf(g, support, enemies, nA, true, true, now, walkers)
+		r.ra, r.ata, r.allin = AAI_Trade.ReadMany({ members = allin, enemies = enemies, aim = nA, horizon = H, exits = true }),
+			ata, allin
+	end
+	r.cost = (pre and 0.0 or READ_COST) + AAI_Trade.ReadCost(r.rh) + AAI_Trade.ReadCost(r.rs) + (r.ra and AAI_Trade.ReadCost(r.ra) or 0.0)
+	r.kh, r.lh, r.dlh, r.dth = sums(r.rh, nA, #hold)
+	r.ks, r.ls, r.dls, r.dts = sums(r.rs, nA, #hold)
+	if r.ra then r.ka, r.la, r.dla, r.dta = sums(r.ra, nA, #hold) end
+	local pick, best = "hold", r.rh.ev
+	if r.rs.ev > best then pick, best = "safe", r.rs.ev end
+	if r.ra and r.ra.ev > best then pick = "allin" end
+	r.pick = pick
+	r.bpr, r.mpr = 0.0, 0.0
+	for j = 1, nA do r.bpr = r.bpr + (enemies[j].price or 0.0) end
+	for i = 1, #hold do r.mpr = r.mpr + (hold[i].price or 0.0) end
+	return r
+end
+
+---A group's dive read against the enemy in front of it (`anchorOf`, then `read`): for a fixture's group, `support` its
+---own. Nil with no enemy in sight there.
+---@param teamIndex integer
+---@param player Player
+---@param g AAI_SquadInfo[]
+---@param now number
+---@param support AAI_SquadInfo[]?
+---@return table?
+function AAI_Dive.ReadGroup(teamIndex, player, g, now, support)
+	local anchor, ad = anchorOf(player, g)
+	if not anchor then return nil end
+	return read(teamIndex, player, g, anchor, ad, now, support)
+end
+
+---Every DiveRead_LogInterval while the recorder runs: what followed the team's earlier reads (`dvro`), then a read
+---(`read`) of each group of its vehicles (`groups`) with an enemy in front of it (`anchorOf`) that has no read waiting,
+---into a `dvr` row. Nothing here gives an order.
+---@param teamIndex integer
+---@param now number
+---@return number cost
+function AAI_Dive.Log(teamIndex, now)
+	if not AAI_CombatLog then return 0.0 end
+	if now < (nextPass[teamIndex] or 0.0) then return 0.0 end
+	local P = AAI_Personality
+	nextPass[teamIndex] = now + P.DiveRead_LogInterval
+	track()
+	settle(now)
+	local player = AAI_FirstPlayers and AAI_FirstPlayers[teamIndex]
+	if not player then return PASS_COST end
+	local waiting = {}
+	for j = 1, #pending do
+		if pending[j].team == teamIndex then waiting[pending[j].anchor] = true end
+	end
+	local cost = PASS_COST
+	local gs = groups(teamIndex)
+	for gi = 1, #gs do
+		local g = gs[gi]
+		local anchor, ad = anchorOf(player, g)
+		local r = nil
+		if anchor and not waiting[Squad_GetID(anchor)] then
+			r = read(teamIndex, player, g, anchor, ad, now)
+			cost = cost + (r and r.cost or READ_COST)
+		end
+		if anchor and r then
+			local enemies, nA, nv, hold, A = r.enemies, r.nA, r.nv, r.members, r.enemies[1]
+			AAI_CombatLog_Trade("dvr", "team", teamIndex, "anchor", r.aid, "abp", BP_GetName(Squad_GetBlueprint(anchor)),
+				"ad", r.ad, "n", nv, "ns", #hold - nv, "nb", nA, "nt", #enemies - nA - r.fog, "nf", r.fog, "bpr", r.bpr,
+				"mpr", r.mpr, "at", r.at, "ata", r.ata, "evh", r.rh.ev, "kh", r.kh, "lh", r.lh, "dlh", r.dlh, "dth", r.dth,
+				"evs", r.rs.ev, "ks", r.ks, "ls", r.ls, "dls", r.dls, "dts", r.dts,
+				"eva", r.ra and r.ra.ev, "ka", r.ka, "la", r.la, "dla", r.dla, "dta", r.dta, "pick", r.pick,
+				"vids", idList(hold, 1, nv), "sids", idList(hold, nv + 1, #hold), "bids", idList(enemies, 1, nA),
+				"rids", idList(enemies, nA + 1, #enemies - r.fog))
+			local e = { team = teamIndex, anchor = r.aid, t0 = now, till = now + P.DiveRead_Horizon, ax = A.x, az = A.z,
+				pick = r.pick, bids = {}, bhp = {}, vids = {}, vhp = {}, vd0 = {}, vmin = {}, sids = {}, shp = {} }
+			for j = 1, nA do
+				local id = enemies[j].id
+				e.bids[j], e.bhp[j] = id, Squad_GetHealth(Squad_FromID(id))
+			end
+			for i = 1, #hold do
+				local m = hold[i]
+				if i <= nv then
+					local d = sqrt((m.x - A.x) ^ 2 + (m.z - A.z) ^ 2)
+					local k = #e.vids + 1
+					e.vids[k], e.vhp[k], e.vd0[k], e.vmin[k] = m.id, m.hp0, d, d
+				else
+					local k = #e.sids + 1
+					e.sids[k], e.shp[k] = m.id, m.hp0
+				end
+			end
+			pending[#pending + 1] = e
+			waiting[r.aid] = true
+		end
+	end
+	return cost
+end
+
+--#region Safe dive
+
+-- The dives under way, gone with a load as their members' actions are, and per team the time of its next look.
+---@type table[]
+local plans = {}
+local planSeq = 0
+local nextLook = {}
+-- A fault guard, not a rule: a plan whose members stopped reporting is closed this long after its time.
+local STALE = 10.0
+-- The start of an all-in's vehicle standing until its line's push comes near enough (`pace`).
+local WAITING = math.huge
+-- A member another system's lock took (a dodge, an ability) keeps its seat on its plan this long (`resume`).
+local RESUME = 15.0
+-- A raid going on from where it stands to its next target (defined with the raid look).
+local chain
+
+---Whether a vehicle stands in a group of its team's: another the pounce would drive within VehicleGroup_Radius of it,
+---alive, not retreating or riding, whatever that one is doing. Its dives are then its group's (AAI_Dive.Update), not
+---its own theatre verdict's (AAI_C.AssessDanger, AAI_C.SpreadDiveVerdict); none is with SafeDive_Enabled off.
+---@param si AAI_SquadInfo
+---@return boolean
+function AAI_Dive.Grouped(si)
+	local P = AAI_Personality
+	if not P.SafeDive_Enabled or not AAI_Pounce.Drives(si) or not Squad_IsValid(si.squadID) then return false end
+	local squad = si.squad
+	if Squad_Count(squad) == 0 then return false end
+	local team = TEUtils.TeamIndex(Squad_GetPlayerOwner(squad))
+	local p = Squad_GetPosition(squad)
+	local r2 = P.VehicleGroup_Radius ^ 2
+	local found = false
+	AAI_C.ForEachSquadInfo(function(o)
+		if not found and o.squadID ~= si.squadID and present(o, team) and AAI_Pounce.Drives(o) then
+			local q = Squad_GetPosition(o.squad)
+			if (q.x - p.x) ^ 2 + (q.z - p.z) ^ 2 <= r2 then found = true end
+		end
+	end)
+	return found
+end
+
+---Whether a vehicle is free to dive now: one the pounce would drive, and free to (AAI_Pounce.Free).
+---@param si AAI_SquadInfo
+---@param now number
+---@return boolean
+local function free(si, now)
+	return AAI_Pounce.Drives(si) and AAI_Pounce.Free(si, now)
+end
+
+---@param planID integer
+---@return table? plan
+---@return integer index
+local function planOf(planID)
+	for j = 1, #plans do
+		if plans[j].id == planID then return plans[j], j end
+	end
+	return nil, 0
+end
+
+---A plan's end -- an all-in whose push never came takes its ask off the line -- and a `dvpo` row while the recorder
+---runs: what it was, why it ended, its reads, every target it had and how many of them died and the health they lost,
+---its members lost and theirs, and why each let go.
+---@param j integer
+local function closePlan(j)
+	local pl = plans[j]
+	tremove(plans, j)
+	if pl.lineRef and not pl.push then pl.lineRef.allInUntil = nil end
+	if not AAI_CombatLog then return end
+	local kills, blost = losses(pl.oids, pl.ohp)
+	local mids, mhp, whys = {}, {}, {}
+	local resumed = 0
+	for i = 1, #pl.members do
+		local m = pl.members[i]
+		mids[i], mhp[i], whys[i] = m.id, m.hp0, m.why or "-"
+		resumed = resumed + (m.resumed or 0)
+	end
+	local md, mlost = losses(mids, mhp)
+	AAI_CombatLog_Trade("dvpo", "team", pl.team, "plan", pl.id, "kind", pl.kind, "t0", pl.t0, "why", pl.why or "-",
+		"dur", World_GetGameTime() - pl.t0, "reads", pl.reads, "pushed", pl.push and 1 or 0, "n", #pl.members, "md", md,
+		"mlost", mlost, "nb", #pl.oids, "kills", kills, "blost", blost, "whys", tconcat(whys, ","),
+		"mids", tconcat(mids, ","), "res", resumed)
+end
+
+---A member's part ended (AAI_PounceAction:Deactivate): kept on its plan, and the plan closed once no member holds. One
+---another system's lock took (`lock:`) keeps its seat while the plan goes on, to take its part again (`resume`).
+---@param planID integer
+---@param squadID SquadID
+---@param why string
+function AAI_Dive.MemberEnded(planID, squadID, why)
+	local pl, j = planOf(planID)
+	if not pl then return end
+	local open = 0
+	for i = 1, #pl.members do
+		local m = pl.members[i]
+		if m.id == squadID and not m.why then
+			if ssub(why, 1, 5) == "lock:" and not pl.why then
+				m.lost, m.lostWhy = World_GetGameTime(), why
+			else
+				m.why = why
+			end
+		end
+		if not m.why then open = open + 1 end
+	end
+	if open == 0 then
+		pl.why = pl.why or why
+		closePlan(j)
+	end
+end
+
+---A member first seen firing after its order (AAI_PounceAction:Update): when, kept on its plan.
+---@param planID integer
+---@param squadID SquadID
+---@param at number
+function AAI_Dive.Arrived(planID, squadID, at)
+	local pl = planOf(planID)
+	if not pl then return end
+	for i = 1, #pl.members do
+		local m = pl.members[i]
+		if m.id == squadID then m.arriveAt = m.arriveAt or at end
+	end
+end
+
+---A member's next target (AAI_PounceAction:Retarget): of its plan's targets alive and in its team's sight, the one it
+---gains most from -- its damage from as near as its reach lets it, within Pounce_Leash of closing from the spot it was
+---sent to fire from (where it stands when it has none), at what a hitpoint of it is worth. Nil when none is left that
+---it can hurt.
+---@param planID integer
+---@param si AAI_SquadInfo
+---@return SquadID?
+function AAI_Dive.NextTarget(planID, si)
+	local pl = planOf(planID)
+	if not pl then return nil end
+	local now = World_GetGameTime()
+	local squad = si.squad
+	local me = AAI_Trade.Unit(squad, si.bpName, true, now)
+	if not me then return nil end
+	local player = Squad_GetPlayerOwner(squad)
+	local reach = AAI_Trade.FightDistance(me.side.row.rmax or 0.0, 0.0)
+	local leash = AAI_Personality.Pounce_Leash
+	local act = si.activeAction
+	local fx, fz = act and act.sx or me.x, act and act.sz or me.z
+	local best, bestS = nil, 0.0
+	for j = 1, #pl.tids do
+		local id = pl.tids[j]
+		if Squad_IsValid(id) then
+			local q = Squad_FromID(id)
+			if Squad_Count(q) > 0 and Player_CanSeeSquad(player, q, false) then
+				local T = AAI_Trade.Unit(q, BP_GetName(Squad_GetBlueprint(q)), false, now)
+				if T then
+					local side = T.side
+					if T.ent then side = AAI_DPS.PlateSide(T.side, T.ent, T.name, T.x, T.z, T.hx, T.hz, fx, fz, scratch) end
+					local d = sqrt((fx - T.x) ^ 2 + (fz - T.z) ^ 2) - (side.plateReach or T.radius or 0.0)
+					if d <= reach + leash then
+						local sc = AAI_DPS.Damage(me.side, side, max(1.0, min(d, reach))) * (T.price or 0.0) / max(1.0, T.side.hp)
+						if sc > bestS then best, bestS = id, sc end
+					end
+				end
+			end
+		end
+	end
+	return best
+end
+
+---A plan's read noted for `unseenFire`: when, and each member's health then, its read unit and the damage a second the
+---read gave it.
+---@param pl table
+---@param r table
+---@param now number
+local function noteRead(pl, r, now)
+	pl.readAt = now
+	local H = AAI_Personality.DiveRead_Horizon
+	for i = 1, #pl.members do
+		local m = pl.members[i]
+		m.hpRead, m.unit, m.rate = nil, nil, nil
+		for k = 1, r.nv do
+			local u = r.safe and r.safe[k]
+			if u and u.id == m.id and Squad_IsValid(m.id) then
+				m.hpRead, m.unit, m.rate = Squad_GetHealth(Squad_FromID(m.id)), u, (r.rs.dmg[k] or 0.0) / H
+			end
+		end
+	end
+end
+
+---What a raid's members lost since its last read (`noteRead`) beyond what that read gave them -- on its way in, beyond
+---nothing -- that loss kept up for DiveRead_Horizon at the rate it came, priced as a read prices a loss: fire its read
+---does not see, anti-tank in the fog. The health is noted again for the next call.
+---@param pl table
+---@param now number
+---@param enRoute boolean
+---@return number lost health beyond the read
+---@return number cost
+local function unseenFire(pl, now, enRoute)
+	local dt = now - (pl.readAt or now)
+	pl.readAt = now
+	local H = AAI_Personality.DiveRead_Horizon
+	local lost, cost = 0.0, 0.0
+	for i = 1, #pl.members do
+		local m = pl.members[i]
+		local u = m.unit
+		if u and m.hpRead and not m.why and not m.lost and Squad_IsValid(m.id) then
+			local hp = Squad_GetHealth(Squad_FromID(m.id))
+			local over = (m.hpRead - hp) - (enRoute and 0.0 or (m.rate or 0.0)) * dt
+			m.hpRead = hp
+			if over > 0.0 and dt > eps then
+				lost = lost + over
+				local dmg = over * H / dt
+				local pd = AAI_Trade.DeadChance(u, dmg, dmg * TRANSIT_SHOT)
+				cost = cost + pd * (u.price or 0.0) + (1.0 - pd) * min(u.side.hp, dmg) * AAI_Trade.PerHp(u)
+			end
+		end
+	end
+	return lost, cost
+end
+
+---A plan's targets now: the enemy group of a read, each new one kept with its health for the plan's outcome.
+---@param pl table
+---@param r table
+local function takeTargets(pl, r)
+	local tids = {}
+	for k = 1, r.nA do
+		local id = r.enemies[k].id
+		tids[k] = id
+		if not pl.seen[id] then
+			pl.seen[id] = true
+			pl.oids[#pl.oids + 1] = id
+			pl.ohp[#pl.ohp + 1] = Squad_GetHealth(Squad_FromID(id))
+		end
+	end
+	pl.tids = tids
+end
+
+---A vehicle of a read joining plan `pl`: an AAI_PounceAction on the target its spot was read against, from its spot,
+---after `wait` seconds (WAITING: until `pace` lets it go).
+---@param pl table
+---@param m table the read's member
+---@param si AAI_SquadInfo
+---@param wait number
+---@param now number
+local function join(pl, m, si, wait, now)
+	local mover = m.arrive > 0.0
+	local here = Squad_GetPosition(si.squad)
+	local rec = { id = m.id, hp0 = Squad_GetHealth(si.squad), mover = mover }
+	pl.members[#pl.members + 1] = rec
+	rec.act = AAI_PounceAction:newActive(pl.tids[m.tj], now + wait, pl.endTime, mover, here, pl.id,
+		World_Pos(m.x, here.y, m.z), AAI_Dive, pl.route, pl.out)
+	rec.act:Do(si, false)
+end
+
+---A waiting member let go: its order out now.
+---@param m table the plan's member
+---@param si AAI_SquadInfo
+---@param now number
+local function go(m, si, now)
+	m.act.startAt = now
+	if si.activeAction == m.act then m.act:Order(si) end
+end
+
+---The line a dive's all-in would go in with: of the lines its support's squads on foot stand in (AAI_C.LineOf) -- not
+---one forming at a rally, which nothing pushes before its detachment sends it -- the one with the most of them (the
+---lower id between two), and those of its members among the support, who walk in.
+---@param teamIndex integer
+---@param support AAI_SquadInfo[]
+---@return AAI_C_Formation? line
+---@return table<SquadID, boolean>? walkers
+---@return integer n
+local function lineFor(teamIndex, support)
+	local count, lines = {}, {}
+	for i = 1, #support do
+		local si = support[i]
+		if not TEUtils.IsSquadVehicle(si.squad) then
+			local f = AAI_C.LineOf(teamIndex, si.squadID)
+			if f and f.id and not f.rally then
+				if not count[f.id] then
+					count[f.id] = 0
+					lines[#lines + 1] = f
+				end
+				count[f.id] = count[f.id] + 1
+			end
+		end
+	end
+	local best = nil
+	for i = 1, #lines do
+		local f = lines[i]
+		if not best or count[f.id] > count[best.id] or (count[f.id] == count[best.id] and f.id < best.id) then best = f end
+	end
+	if not best then return nil, nil, 0 end
+	local walkers = {}
+	for i = 1, #support do
+		if best.members[support[i].squadID] ~= nil then walkers[support[i].squadID] = true end
+	end
+	return best, walkers, count[best.id]
+end
+
+---A group's dive under way: every vehicle of the read with a target joining (`join`). A safe dive's each wait out the
+---gap between its own drive and the last one's, so that all arrive together. An all-in asks `line` to push now
+---(`allInUntil`, AllInDive_AskSeconds: past its bar, committed) and its vehicles stand until its push comes near
+---enough (`pace`). A `dvp` row while the recorder runs.
+---@param teamIndex integer
+---@param r table the read (`read`)
+---@param now number
+---@param line AAI_C_Formation? the all-in's line
+---@param walkers table<SquadID, boolean>? its members walking in
+local function startPlan(teamIndex, r, now, line, walkers, raid)
+	local P = AAI_Personality
+	planSeq = planSeq + 1
+	local allIn = line ~= nil
+	local pl = { id = planSeq, team = teamIndex, t0 = now, endTime = now + P.DiveRead_Horizon,
+		rereadAt = now + P.SafeDive_Reread, anchor = r.aid, tids = {}, oids = {}, ohp = {}, seen = {}, members = {},
+		reads = 1, kind = raid and "raid" or (allIn and "allin" or "safe") }
+	if raid then
+		pl.route, pl.out, pl.endTime = raid.route, raid.out, now + raid.t0 + P.DiveRead_Horizon
+		pl.home, pl.chain, pl.rev = raid.home, raid.chain, raid.ev
+	end
+	if line then
+		pl.line, pl.lineRef, pl.walkers = line.id, line, walkers
+		pl.askUntil = now + P.AllInDive_AskSeconds
+		pl.endTime = pl.askUntil + P.DiveRead_Horizon
+		pl.fallback = r.rs.ev > max(r.rh.ev, 0.0)
+		line.allInUntil = pl.askUntil
+	end
+	takeTargets(pl, r)
+	plans[#plans + 1] = pl
+	local M = allIn and r.allin or r.safe
+	for i = 1, r.nv do
+		local m = M[i]
+		local si = m.tj and AAI_C.GetSquadInfo(m.id)
+		if si and free(si, now) then
+			join(pl, m, si, allIn and WAITING or ((not raid and m.arrive > 0.0) and max(0.0, r.at - (m.own or m.arrive)) or 0.0),
+				now)
+		end
+	end
+	if #pl.members == 0 then
+		local _, j = planOf(pl.id)
+		if j > 0 then tremove(plans, j) end
+		if line then line.allInUntil = nil end
+		return
+	end
+	if raid then noteRead(pl, r, now) end
+	if AAI_CombatLog then
+		local ni, nfl = 0, 0
+		for _, sq in ipairs(r.allin or {}) do
+			if walkers and walkers[sq.id] then ni = ni + 1 end
+		end
+		local Mv = allIn and r.allin or r.safe
+		for i = 1, r.nv do
+			if Mv[i] and Mv[i].flank then nfl = nfl + 1 end
+		end
+		AAI_CombatLog_Trade("dvp", "team", teamIndex, "plan", pl.id, "kind", pl.kind, "anchor", r.aid, "nfl", nfl,
+			"abp", BP_GetName(Squad_GetBlueprint(r.anchor)), "n", #pl.members, "nb", r.nA, "nt", #r.enemies - r.nA - r.fog,
+			"nf", r.fog, "at", r.at, "evh", r.rh.ev, "evs", r.rs.ev, "ks", r.ks, "ls", r.ls, "dls", r.dls, "dts", r.dts,
+			"eva", r.ra and r.ra.ev, "ka", r.ka, "la", r.la, "ata", r.ata, "line", pl.line, "ni", allIn and ni or nil,
+			"rev", raid and raid.ev, "fin", raid and raid.fin, "fout", raid and raid.fout, "rt0", raid and raid.t0,
+			"rlen", raid and raid.len, "pres", raid and raid.present, "chain", raid and raid.chain,
+			"prev", raid and raid.prev)
+	end
+end
+
+---A line's push under way (aai_c_formationPush): an all-in waiting on it -- the line, or one of the wave going in
+---with it -- times its vehicles to the walk from here (`pace`). A `dvpp` row while the recorder runs.
+---@param teamIndex integer
+---@param formation AAI_C_Formation
+---@param wave AAI_C_Formation[]?
+---@param ids SquadID[] the push's infantry
+---@param enemyPos Position its target
+---@param now number
+function AAI_Dive.PushOn(teamIndex, formation, wave, ids, enemyPos, now)
+	for j = 1, #plans do
+		local pl = plans[j]
+		if pl.team == teamIndex and pl.kind == "allin" and not pl.push then
+			local hit = pl.line == formation.id
+			if wave then
+				for k = 1, #wave do
+					if wave[k].id == pl.line then hit = true end
+				end
+			end
+			if hit then
+				pl.push = { ids = ids, x = enemyPos.x, z = enemyPos.z, at = now }
+				if AAI_CombatLog then
+					AAI_CombatLog_Trade("dvpp", "team", teamIndex, "plan", pl.id, "line", pl.line, "wait", now - pl.t0,
+						"n", #ids)
+				end
+			end
+		end
+	end
+end
+
+---An all-in's vehicles let go as its line's push comes on: each once the walk left to the push's nearest infantry --
+---to nine tenths of its reach of the push's target, at its speed -- is no longer than its own drive to its spot, so
+---that both come into reach together; every one at once when no infantry is left walking. With no push by its ask's
+---end, a safe dive when that read had paid, else its vehicles let go ("nopush"). A `dvpg` row for each one let go.
+---@param pl table
+---@param now number
+local function pace(pl, now)
+	if pl.kind ~= "allin" then return end
+	local waiting = {}
+	for i = 1, #pl.members do
+		local m = pl.members[i]
+		if not m.why and m.act and m.act.startAt == WAITING then waiting[#waiting + 1] = m end
+	end
+	if #waiting == 0 then return end
+	local push = pl.push
+	if not push then
+		if now < pl.askUntil then return end
+		if pl.lineRef then pl.lineRef.allInUntil = nil end
+		if not pl.fallback then pl.why = "nopush" end
+		for i = 1, #waiting do
+			local m = waiting[i]
+			local si = AAI_C.GetSquadInfo(m.id)
+			if si and si.activeAction == m.act then
+				if pl.fallback then go(m, si, now) else m.act:End(si, "nopush", false) end
+			end
+		end
+		if pl.fallback then pl.kind = "safe" end
+		return
+	end
+	local front = nil
+	for i = 1, #push.ids do
+		local id = push.ids[i]
+		if Squad_IsValid(id) and Squad_Count(Squad_FromID(id)) > 0 then
+			local q = Squad_FromID(id)
+			local si = AAI_C.GetSquadInfo(id)
+			local row = si and AAI_DPS.Row(si.bpName)
+			local p = Squad_GetPosition(q)
+			local d = sqrt((p.x - push.x) ^ 2 + (p.z - push.z) ^ 2) - AAI_Trade.FightDistance(row and row.rmax or 0.0, 0.0)
+			local t = max(0.0, d) / max(0.5, AAI_POI.SquadSpeed(q))
+			if not front or t < front then front = t end
+		end
+	end
+	for i = 1, #waiting do
+		local m = waiting[i]
+		local si = AAI_C.GetSquadInfo(m.id)
+		if si and si.activeAction == m.act then
+			local a = m.act
+			local p = Squad_GetPosition(si.squad)
+			local own = sqrt((p.x - a.sx) ^ 2 + (p.z - a.sz) ^ 2) / max(0.5, AAI_POI.SquadSpeed(si.squad))
+			if not front or own >= front then
+				go(m, si, now)
+				if AAI_CombatLog then
+					AAI_CombatLog_Trade("dvpg", "team", pl.team, "plan", pl.id, "sq", m.id, "own", own, "front", front,
+						"since", now - push.at)
+				end
+			end
+		end
+	end
+end
+
+---A member another system's lock took (`MemberEnded`): once it is free to dive again (its cooldown aside) its part
+---again, the way it was going -- the same target, a raid's from the point of its way in it had come to, an all-in's still
+---waiting if it was. Let go for good when a trip home or a retreat took it, after RESUME seconds, or once its plan is
+---over, a raid's then taking its way home.
+---@param pl table
+---@param m table the plan's member
+---@param now number
+local function resume(pl, m, now)
+	local si = AAI_C.GetSquadInfo(m.id)
+	if not si or now - m.lost > RESUME or si.vehicleRetreatTimer > now or Squad_IsRetreating(si.squad) then
+		m.why, m.lost = m.lostWhy, nil
+		return
+	end
+	local cooldown = si.pounceCooldown
+	si.pounceCooldown = nil
+	local back = free(si, now)
+	si.pounceCooldown = cooldown
+	if not back then return end
+	local old = m.act
+	if pl.why then
+		if old.route then old:Leave(si) end
+		m.why, m.lost = m.lostWhy, nil
+		return
+	end
+	local here = Squad_GetPosition(si.squad)
+	local act = AAI_PounceAction:newActive(old.tid, old.startAt == WAITING and WAITING or now, pl.endTime, old.mover,
+		here, pl.id, World_Pos(old.sx, here.y, old.sz), AAI_Dive, pl.route, pl.out)
+	act.leg, act.enRoute, act.x0, act.z0 = old.leg, old.enRoute, old.x0, old.z0
+	m.act, m.lost, m.lostWhy = act, nil, nil
+	m.resumed = (m.resumed or 0) + 1
+	act:Do(si, false)
+end
+
+---A plan brought up to date -- a member gone is "dead", and the plan is closed once none holds (or STALE after its
+---time) -- an all-in's vehicles let go as its push comes on (`pace`), and every SafeDive_Reread read again from where
+---its vehicles are, the free ones within VehicleGroup_Radius of them joining: while its trade -- the all-in's with its
+---line walking in, else the safe dive's -- is positive it goes on for another DiveRead_Horizon on the enemy group there
+---now, those joining at once (an all-in's let go by `pace` as its first ones are); when it is not, each vehicle backs
+---out the way it came ("turned"), a raid's once no next raid from there pays (`chain`). A member another lock took
+---takes its part again once it is free (`resume`). A `dvpr` row at each read while the recorder runs.
+---@param j integer
+---@param now number
+---@return number cost
+local function rereadPlan(j, now)
+	local P = AAI_Personality
+	local pl = plans[j]
+	local open, ended, holding = {}, nil, 0
+	for i = 1, #pl.members do
+		local m = pl.members[i]
+		if not m.why and not (Squad_IsValid(m.id) and Squad_Count(Squad_FromID(m.id)) > 0) then m.why, ended = "dead", "dead" end
+		if not m.why and m.lost then
+			resume(pl, m, now)
+			ended = m.why or ended
+		end
+		if not m.why then
+			open[#open + 1] = m
+			if not m.lost then holding = holding + 1 end
+		end
+	end
+	if #open == 0 or now >= pl.endTime + STALE then
+		for i = 1, #open do open[i].why = "stale" end
+		pl.why = pl.why or (#open == 0 and (ended or "dead") or "stale")
+		closePlan(j)
+		return 0.0
+	end
+	-- Over, and keeping only the seats of members another lock took.
+	if pl.why and holding == 0 then return 0.0 end
+	pace(pl, now)
+	if plans[j] ~= pl then return 0.0 end
+	if now < pl.rereadAt then return 0.0 end
+	pl.rereadAt = now + P.SafeDive_Reread
+	-- A raid: on its way in its read is the one it went on -- once its target is gone it goes on to the next that pays
+	-- (`chain`) or turns, and it turns back once the fire it meets beyond what its ways read costs more than it pays;
+	-- there, that fire is charged against its trade (`unseenFire`).
+	local unx, ucost = 0.0, 0.0
+	if pl.kind == "raid" then
+		local enRoute = false
+		for i = 1, #open do
+			if open[i].act and open[i].act.enRoute then enRoute = true end
+		end
+		unx, ucost = unseenFire(pl, now, enRoute)
+		if enRoute then
+			local tgt = pl.anchor and Squad_IsValid(pl.anchor) and Squad_FromID(pl.anchor)
+			local gone = not tgt or Squad_Count(tgt) == 0 or Squad_IsRetreating(tgt)
+			local c = 0.0
+			if gone then
+				local went
+				went, c = chain(j, pl, open, now, ucost)
+				if went then return PASS_COST + c end
+			end
+			if gone or ucost > (pl.rev or 0.0) then
+				local why = gone and "gone" or "shot"
+				pl.why = why
+				for i = 1, #open do
+					local m = open[i]
+					local si = AAI_C.GetSquadInfo(m.id)
+					if si and si.activeAction == m.act then m.act:End(si, why, false) end
+				end
+			end
+			return PASS_COST + c
+		end
+	end
+	local player = AAI_FirstPlayers and AAI_FirstPlayers[pl.team]
+	if not player then return 0.0 end
+	local g, inPlan, cx, cz = {}, {}, 0.0, 0.0
+	for i = 1, #pl.members do
+		local m = pl.members[i]
+		local si = not m.why and AAI_C.GetSquadInfo(m.id)
+		if si then
+			g[#g + 1] = si
+			inPlan[si.squadID] = true
+			local p = Squad_GetPosition(si.squad)
+			cx, cz = cx + p.x, cz + p.z
+		end
+	end
+	if #g == 0 then return 0.0 end
+	cx, cz = cx / #g, cz / #g
+	local own = #g
+	local r2 = P.VehicleGroup_Radius ^ 2
+	local joiners = {}
+	AAI_C.ForEachSquadInfo(function(si)
+		if not inPlan[si.squadID] and present(si, pl.team) and free(si, now) then
+			local p = Squad_GetPosition(si.squad)
+			if (p.x - cx) ^ 2 + (p.z - cz) ^ 2 <= r2 then joiners[#joiners + 1] = si end
+		end
+	end)
+	tsort(joiners, function(a, b) return a.squadID < b.squadID end)
+	for i = 1, #joiners do g[#g + 1] = joiners[i] end
+	local anchor, ad = Squad_IsValid(pl.anchor) and Squad_FromID(pl.anchor) or nil, 0.0
+	if not (anchor and Squad_Count(anchor) > 0 and not Squad_IsRetreating(anchor) and Player_CanSeeSquad(player, anchor, false)) then
+		anchor, ad = anchorOf(player, g)
+	end
+	local allIn = pl.kind == "allin"
+	local walkers = pl.walkers
+	if allIn and pl.push then
+		walkers = {}
+		for i = 1, #pl.push.ids do walkers[pl.push.ids[i]] = true end
+	end
+	local r = anchor and read(pl.team, player, g, anchor, ad, now, nil, not allIn, walkers) or nil
+	pl.reads = pl.reads + 1
+	local trade = r and (allIn and r.ra and r.ra.ev or r.rs.ev) - ucost or nil
+	local go_ = trade ~= nil and trade > 0.0
+	if AAI_CombatLog then
+		AAI_CombatLog_Trade("dvpr", "team", pl.team, "plan", pl.id, "kind", pl.kind, "n", own, "nj", #joiners,
+			"evh", r and r.rh.ev, "evs", r and r.rs.ev, "eva", r and r.ra and r.ra.ev, "go", go_ and 1 or 0,
+			"anchor", r and r.aid, "nb", r and r.nA, "nt", r and (#r.enemies - r.nA - r.fog), "nf", r and r.fog,
+			"at", r and r.at, "dts", r and r.dts, "dth", r and r.dth, "unx", unx, "ucost", ucost)
+	end
+	local cost = r and r.cost or READ_COST
+	if not go_ or not r then
+		if pl.kind == "raid" then
+			local went, c = chain(j, pl, open, now, ucost)
+			cost = cost + c
+			if went then return cost end
+		end
+		-- "clear": nothing left there to read, told apart from a turn on what the read found.
+		local why = r and "turned" or "clear"
+		pl.why = why
+		for i = 1, #open do
+			local m = open[i]
+			local si = AAI_C.GetSquadInfo(m.id)
+			if si and si.activeAction == m.act then m.act:End(si, why, false) end
+		end
+		return cost
+	end
+	pl.endTime, pl.anchor = now + P.DiveRead_Horizon, r.aid
+	takeTargets(pl, r)
+	if pl.kind == "raid" then noteRead(pl, r, now) end
+	for i = 1, #open do
+		local m = open[i]
+		local si = AAI_C.GetSquadInfo(m.id)
+		if si and si.activeAction == m.act then
+			m.act.endTime = pl.endTime
+			si.pounceUntil = pl.endTime
+		end
+	end
+	local M = allIn and r.allin or r.safe
+	local wait = allIn and WAITING or 0.0
+	for i = 1, r.nv do
+		local m = M and M[i]
+		local si = m and m.tj and not inPlan[m.id] and AAI_C.GetSquadInfo(m.id)
+		if si and free(si, now) then join(pl, m, si, wait, now) end
+	end
+	return cost
+end
+
+---What a vehicle takes a second at (x, z), driving along (hx, hz), from `threats` (read units): each within its
+---reach, a gun only within its arc, on the plate the vehicle shows it, at its confidence (`share`).
+---@param u table
+---@param threats table[]
+---@param x number
+---@param z number
+---@param hx number
+---@param hz number
+---@return number
+local function fireAt(u, threats, x, z, hx, hz)
+	local f = 0.0
+	for k = 1, #threats do
+		local s = threats[k]
+		local dx, dz = x - s.x, z - s.z
+		local d = sqrt(dx * dx + dz * dz)
+		if d <= (s.side.row.rmax or 0.0) + (u.radius or 0.0)
+				and not (s.arc and d > eps and (dx * s.arc.hx + dz * s.arc.hz) / d < s.arc.cos) then
+			local side = u.side
+			if u.ent then side = AAI_DPS.PlateSide(u.side, u.ent, u.name, x, z, hx, hz, s.x, s.z, scratch) end
+			f = f + AAI_DPS.Damage(s.side, side, max(1.0, d - (side.plateReach or u.radius or 0.0))) * (s.share or 1.0)
+		end
+	end
+	return f
+end
+
+---The damage a vehicle `u` takes driving the route `pts` at `speed` from `threats` (`fireAt` every ROUTE_STEP metres,
+---by the seconds it spends there).
+---@param u table
+---@param threats table[]
+---@param pts { x: number, z: number }[]
+---@param speed number
+---@return number
+function AAI_Dive.RouteFire(u, threats, pts, speed)
+	local total = 0.0
+	for i = 2, #pts do
+		local a, b = pts[i - 1], pts[i]
+		local dx, dz = b.x - a.x, b.z - a.z
+		local L = sqrt(dx * dx + dz * dz)
+		if L > eps then
+			local n = max(1, floor(L / ROUTE_STEP + 0.5))
+			for k = 1, n do
+				local f = (k - 0.5) / n
+				total = total + fireAt(u, threats, a.x + dx * f, a.z + dz * f, dx / L, dz / L) * (L / n) / speed
+			end
+		end
+	end
+	return total
+end
+
+---A route's points: (ax, az), its nodes, (bx, bz).
+---@param path TE_PathfindNode[]
+---@return { x: number, z: number }[]
+local function routePts(path, ax, az, bx, bz)
+	local pts = { { x = ax, z = az } }
+	for i = 1, #path do
+		local pos = path[i].data and path[i].data.pos
+		if pos then pts[#pts + 1] = { x = pos.x, z = pos.z } end
+	end
+	pts[#pts + 1] = { x = bx, z = bz }
+	return pts
+end
+
+---The way in to its last point `reach` or more from (tx, tz), ending where it first comes to `reach`; its metres.
+---@param pts { x: number, z: number }[]
+---@return { x: number, z: number }[] way
+---@return number metres
+local function approach(pts, tx, tz, reach)
+	local way, len = { pts[1] }, 0.0
+	for i = 2, #pts do
+		local a, b = pts[i - 1], pts[i]
+		local db = sqrt((b.x - tx) ^ 2 + (b.z - tz) ^ 2)
+		local L = sqrt((b.x - a.x) ^ 2 + (b.z - a.z) ^ 2)
+		if db >= reach then
+			way[#way + 1] = b
+			len = len + L
+		else
+			-- Where the leg comes within `reach`: on it, by the distances at its ends.
+			local da = sqrt((a.x - tx) ^ 2 + (a.z - tz) ^ 2)
+			local f = da > db and (da - reach) / (da - db) or 0.0
+			if f > 0.0 then
+				way[#way + 1] = { x = a.x + (b.x - a.x) * f, z = a.z + (b.z - a.z) * f }
+				len = len + L * f
+			end
+			break
+		end
+	end
+	return way, len
+end
+
+-- Per team the time of its next raid look, and the look under way (`stepRaidLook`): its groups by squad id, each with
+-- the trade it holds at (`beat`), the next one to read, and the best raid read so far.
+local nextRaid = {}
+local raidLooks = {}
+
+---A team's seen enemies within Raid_Reach and Trade_ThreatReach more of (cx, cz): those that can hurt `lead`'s front at
+---20 m, and the guns remembered there (`fogGuns`), the threats; within Raid_Reach, the Raid_Candidates targets that can
+---least answer it, by price less what they deal it, indirect fire (its unit control's preset) Raid_IndirectShare more.
+---@return table[] threats
+---@return table[] targets read units, with `squad`
+local function raidScan(teamIndex, player, cx, cz, lead, now)
+	local P = AAI_Personality
+	local sg = SGroup_CreateIfNotFound("aai_dive_raid")
+	World_GetSquadsNearPoint(player, sg, World_Pos(cx, 0.0, cz), P.Raid_Reach + P.Trade_ThreatReach, OT_Enemy)
+	local seen = {}
+	for i = 1, SGroup_CountSpawned(sg) do
+		local e = SGroup_GetSpawnedSquadAt(sg, i)
+		if Squad_Count(e) > 0 and not Squad_IsRetreating(e) and Player_CanSeeSquad(player, e, false) then
+			seen[#seen + 1] = e
+		end
+	end
+	tsort(seen, function(a, b) return Squad_GetID(a) < Squad_GetID(b) end)
+	local threats, cands = {}, {}
+	local r2 = P.Raid_Reach ^ 2
+	for i = 1, #seen do
+		local e = seen[i]
+		local bp = BP_GetName(Squad_GetBlueprint(e))
+		local u = AAI_Trade.Unit(e, bp, false, now)
+		if u then
+			if Squad_HasTeamWeapon(e) then u.arc = AAI_Trade.GunArc(e, bp) end
+			local side = lead.side
+			if lead.ent then side = AAI_DPS.PlateSide(lead.side, lead.ent, lead.name, u.x + 20.0, u.z, -1.0, 0.0, u.x, u.z, scratch) end
+			local hurts = AAI_DPS.Damage(u.side, side, 20.0)
+			if hurts > eps then threats[#threats + 1] = u end
+			if (u.x - cx) ^ 2 + (u.z - cz) ^ 2 <= r2 then
+				local uc = P.UnitControl_UnitSettings[bp]
+				local w = (u.price or 0.0) * exp(-hurts * 30.0 / max(1.0, lead.side.hp))
+					* ((uc and uc.indirect) and (1.0 + P.Raid_IndirectShare) or 1.0)
+				u.squad, u.raidW = e, w
+				cands[#cands + 1] = u
+			end
+		end
+	end
+	fogGuns(teamIndex, player, cx, cz, P.Raid_Reach + P.Trade_ThreatReach, now, threats)
+	tsort(cands, function(a, b) if a.raidW ~= b.raidW then return a.raidW > b.raidW end return a.id < b.id end)
+	local targets = {}
+	for i = 1, min(#cands, P.Raid_Candidates) do targets[i] = cands[i] end
+	return threats, targets
+end
+
+---A group's best raid (`raidScan`'s targets, each by up to Raid_Routes ways in and the way out that takes the least
+---fire, back to where the group stands or to `outTo`): the group's read from the last point of the way in (`read` with
+---`from`, no support), by the chance the target is still there once it has driven it (AAI_Trade.Still), less each
+---vehicle's losses to the fire on both ways (AAI_Dive.RouteFire, priced as the read prices a loss), the best above
+---`beat`; nil when none is.
+---@param outTo { x: number, z: number }? where the way out leads, where the group stands when nil
+---@return table? raid { ev, r, route, out, fin, fout, t0, len, present, home }
+---@return number cost
+local function raidLook(teamIndex, player, g, now, beat, outTo)
+	local P = AAI_Personality
+	local cost = PASS_COST
+	local n = #g
+	if n == 0 then return nil, cost end
+	local cx, cz, speed = 0.0, 0.0, math.huge
+	for i = 1, n do
+		local p = Squad_GetPosition(g[i].squad)
+		cx, cz = cx + p.x, cz + p.z
+		speed = min(speed, max(0.5, AAI_POI.SquadSpeed(g[i].squad)))
+	end
+	cx, cz = cx / n, cz / n
+	local ox, oz = cx, cz
+	if outTo then ox, oz = outTo.x, outTo.z end
+	local lead = AAI_Trade.Unit(g[1].squad, g[1].bpName, true, now)
+	if not lead then return nil, cost end
+	local threats, targets = raidScan(teamIndex, player, cx, cz, lead, now)
+	local home, back = World_Pos(cx, 0.0, cz), World_Pos(ox, 0.0, oz)
+	local best = nil
+	for k = 1, #targets do
+		local T = targets[k]
+		local tpos = World_Pos(T.x, 0.0, T.z)
+		local ins, p1, s1 = AAI_C.RouteAlternatives(home, tpos)
+		local outs, p2, s2 = AAI_C.RouteAlternatives(tpos, back)
+		cost = cost + ((p1 or 0) + (p2 or 0)) * P.Tasking_RouteSearchCost
+			+ ((s1 or 0) + (s2 or 0)) * P.Tasking_RouteAltSearchCost
+		if ins and #ins > 0 and outs and #outs > 0 then
+			local outPts, fout = nil, nil
+			for o = 1, min(#outs, P.Raid_Routes) do
+				local pts = routePts(outs[o].path, T.x, T.z, ox, oz)
+				local f = AAI_Dive.RouteFire(lead, threats, pts, speed)
+				if not fout or f < fout then outPts, fout = pts, f end
+			end
+			local reach = AAI_Trade.FightDistance(lead.side.row.rmax or 0.0, T.mob) + 10.0
+			-- The enemy round the target is the same whichever way in: gathered once for all of them.
+			local pre = nil
+			for o = 1, min(#ins, P.Raid_Routes) do
+				local way, len = approach(routePts(ins[o].path, cx, cz, T.x, T.z), T.x, T.z, reach)
+				local last = way[#way]
+				if pre == nil then
+					local enemies, nA, fog = enemiesOf(teamIndex, player, T.squad, now)
+					pre = enemies and { enemies = enemies, nA = nA, fog = fog } or false
+					cost = cost + READ_COST
+				end
+				local r = pre and read(teamIndex, player, g, T.squad, 0.0, now, {}, true, nil, last, pre) or nil
+				if r then cost = cost + r.cost end
+				if r and outPts and fout then
+					local t0 = len / speed
+					local present = AAI_Trade.Still(T, t0)
+					local fin, loss = 0.0, 0.0
+					for i = 1, r.nv do
+						local m = r.members[i]
+						local a = AAI_Dive.RouteFire(m, threats, way, speed)
+						local dmg = a + AAI_Dive.RouteFire(m, threats, outPts, speed)
+						local pd = AAI_Trade.DeadChance(m, dmg, dmg * TRANSIT_SHOT)
+						loss = loss + pd * (m.price or 0.0) + (1.0 - pd) * min(m.side.hp, dmg) * AAI_Trade.PerHp(m)
+						if i == 1 then fin = a end
+					end
+					local ev = present * r.rs.ev - loss
+					if ev > beat and (not best or ev > best.ev) then
+						local route, outRoute = {}, {}
+						for i = 2, #way do route[#route + 1] = way[i] end
+						for i = 2, #outPts do outRoute[#outRoute + 1] = outPts[i] end
+						best = { ev = ev, r = r, route = route, out = outRoute, fin = fin, fout = fout, t0 = t0, len = len,
+							present = present, home = { x = ox, z = oz } }
+					end
+				end
+			end
+		end
+	end
+	return best, cost
+end
+
+---A raid's members done where they stand -- its target gone, or nothing there worth staying for -- driven on to the next
+---raid that pays from there (`raidLook` beating `beat`, the fire they meet there beyond their read, its way out still
+---to where the first raid began): those of them its read gives a target go on in a new plan (`chain` its link, `prev`
+---this one), the rest out by their way out, and this plan closes "chain". False when none pays.
+---@param j integer
+---@param pl table
+---@param open table[] its members holding
+---@param now number
+---@param beat number
+---@return boolean went
+---@return number cost
+chain = function(j, pl, open, now, beat)
+	local P = AAI_Personality
+	local player = AAI_FirstPlayers and AAI_FirstPlayers[pl.team]
+	if not (P.Raid_Enabled and pl.home and player) then return false, 0.0 end
+	local g = {}
+	for i = 1, #open do
+		local si = AAI_C.GetSquadInfo(open[i].id)
+		if si and si.activeAction == open[i].act and Squad_GetHealthPercentage(si.squad, true) >= AAI_Pounce.Exit(si) then
+			g[#g + 1] = si
+		end
+	end
+	if #g == 0 then return false, 0.0 end
+	local raid, cost = raidLook(pl.team, player, g, now, max(beat, 0.0), pl.home)
+	if not raid then return false, cost end
+	local takes = {}
+	for i = 1, raid.r.nv do
+		local m = raid.r.safe and raid.r.safe[i]
+		if m and m.tj then takes[m.id] = true end
+	end
+	pl.why = "chain"
+	raid.chain, raid.prev = (pl.chain or 0) + 1, pl.id
+	for i = 1, #open do
+		local m = open[i]
+		local si = AAI_C.GetSquadInfo(m.id)
+		if si and si.activeAction == m.act then
+			if takes[m.id] then
+				m.act.why = "chain"
+				m.act:Deactivate(si, false)
+				si.pounceCooldown = nil
+			else
+				m.act:End(si, "turned", false)
+			end
+		end
+	end
+	startPlan(pl.team, raid.r, now, nil, nil, raid)
+	return true, cost
+end
+
+---A team's raid look under way: its next Raid_GroupsPerPass groups read (`raidLook`), those whose vehicles are all still
+---there and free; once every group is read, the best raid of them under way, while its targets are still there.
+---@param teamIndex integer
+---@param player Player
+---@param now number
+---@return number cost
+local function stepRaidLook(teamIndex, player, now)
+	local P = AAI_Personality
+	local look = raidLooks[teamIndex]
+	if not look then return 0.0 end
+	if not P.Raid_Enabled or now - look.t0 > RAID_LOOK_STALE then
+		raidLooks[teamIndex] = nil
+		return 0.0
+	end
+	local cost, done = 0.0, 0
+	local per = max(1, P.Raid_GroupsPerPass or 1)
+	while look.next <= #look.groups and done < per do
+		local e = look.groups[look.next]
+		look.next = look.next + 1
+		local g = {}
+		for i = 1, #e.ids do
+			local si = AAI_C.GetSquadInfo(e.ids[i])
+			if not (si and present(si, teamIndex) and free(si, now)) then
+				g = nil
+				break
+			end
+			g[#g + 1] = si
+		end
+		if g then
+			done = done + 1
+			local raid, c = raidLook(teamIndex, player, g, now, e.beat)
+			cost = cost + c
+			if raid and (not look.best or raid.ev > look.best.ev) then look.best = raid end
+		end
+	end
+	if look.next <= #look.groups then return cost end
+	raidLooks[teamIndex] = nil
+	local best = look.best
+	if not best then return cost end
+	for k = 1, best.r.nA do
+		local id = best.r.enemies[k].id
+		if not (Squad_IsValid(id) and Squad_Count(Squad_FromID(id)) > 0) then return cost end
+	end
+	startPlan(teamIndex, best.r, now, nil, nil, best)
+	return cost
+end
+
+---Every Tasking pass of a team: its dives brought up to date and read again (`rereadPlan`), its raid look under way
+---carried on (`stepRaidLook`), then every SafeDive_Reread
+---a look for new ones -- each group of its vehicles free to dive (`groups`, `free`) with an enemy in front of it
+---(`anchorOf`) that none of its dives is on reads it (`read`; with AllInDive_Enabled, the all-in too when its support
+---stands in a line, `lineFor`, that line's infantry walking in) and dives all-in when that trade is positive and above
+---the safe dive's and holding's, else safe when the safe dive's is positive and above holding's (`startPlan`).
+---@param teamIndex integer
+---@param now number
+---@return number cost
+function AAI_Dive.Update(teamIndex, now)
+	local P = AAI_Personality
+	if not P.SafeDive_Enabled then return 0.0 end
+	local cost = 0.0
+	for j = #plans, 1, -1 do
+		local pl = plans[j]
+		if pl and pl.team == teamIndex then cost = cost + rereadPlan(j, now) end
+	end
+	local player = AAI_FirstPlayers and AAI_FirstPlayers[teamIndex]
+	if now < (nextLook[teamIndex] or 0.0) then
+		return player and cost + stepRaidLook(teamIndex, player, now) or cost
+	end
+	nextLook[teamIndex] = now + P.SafeDive_Reread
+	if not player then return cost end
+	cost = cost + PASS_COST
+	local busy = {}
+	for j = 1, #plans do
+		if plans[j].team == teamIndex then busy[plans[j].anchor] = true end
+	end
+	local gs = groups(teamIndex, function(si) return free(si, now) end)
+	local held = {}
+	for gi = 1, #gs do
+		local g = gs[gi]
+		local anchor, ad = anchorOf(player, g)
+		if anchor and not busy[Squad_GetID(anchor)] then
+			local line, walkers = nil, nil
+			if P.AllInDive_Enabled then
+				local ap = Squad_GetPosition(anchor)
+				line, walkers = lineFor(teamIndex, supportOf(teamIndex, { x = ap.x, z = ap.z }))
+			end
+			local r = read(teamIndex, player, g, anchor, ad, now, nil, line == nil, walkers)
+			cost = cost + (r and r.cost or READ_COST)
+			if r then
+				if line and r.ra and r.ra.ev > max(r.rs.ev, r.rh.ev, 0.0) then
+					startPlan(teamIndex, r, now, line, walkers)
+					busy[r.aid] = true
+				elseif r.rs.ev > max(r.rh.ev, 0.0) then
+					startPlan(teamIndex, r, now)
+					busy[r.aid] = true
+				else
+					held[gi] = r.rh.ev
+				end
+			end
+		end
+	end
+	-- The groups no dive took: the best raid of them, one a look, its groups read over the passes (`stepRaidLook`).
+	local pending = raidLooks[teamIndex]
+	if pending and now - pending.t0 > RAID_LOOK_STALE then raidLooks[teamIndex], pending = nil, nil end
+	if P.Raid_Enabled and not pending and now >= (nextRaid[teamIndex] or 0.0) then
+		nextRaid[teamIndex] = now + P.Raid_Interval
+		local look = { groups = {}, next = 1, t0 = now }
+		for gi = 1, #gs do
+			local ids = {}
+			for i = 1, #gs[gi] do ids[i] = gs[gi][i].squadID end
+			look.groups[gi] = { ids = ids, beat = max(held[gi] or 0.0, 0.0) }
+		end
+		raidLooks[teamIndex] = look
+	end
+	return cost + stepRaidLook(teamIndex, player, now)
+end
+
+--#endregion Safe dive

@@ -1,0 +1,1363 @@
+local min, max, sqrt = math.min, math.max, math.sqrt
+local eps = 0.001
+
+AAI_Towing = {}
+
+---A tractor's job (`si.towJob`, and `si.towStandby` while it waits behind its gun): a crewed gun it
+---moves, or an abandoned weapon it recovers.
+---@class AAI_Towing_Job
+---@field gun SquadID? the crewed gun
+---@field weapon EntityID? that gun's weapon entity, kept in case the crew dies on the hitch
+---@field entity EntityID? an abandoned weapon being recovered
+---@field recovery boolean? a recovery rather than a move
+---@field wanted boolean? the team still wants the recovered weapon crewed
+---@field state string "pickup", "travel", "dropping", "standby", ...
+---@field until_ number? the phase's deadline
+---@field dest Position? where it is taken
+---@field face Position? where the gun is to point there
+---@field reason string? why it was asked for
+---@field danger string? the emergency, for a rescue
+---@field from SquadID? the gun a lent tractor goes back to
+---@field orderAt number? the next move order is not before this
+---@field routeAt number? the next route check is not before this
+---@field rescreened boolean? the site was picked again on arrival, its screen gone (once a job)
+---@field progressDist number? the least distance left so far
+---@field progressAt number? and when it was reached
+---@field dropAt number? when the drop was cast
+
+---A gun's request to be moved (`si.towRequest`).
+---@class AAI_Towing_Request
+---@field pos Position where to
+---@field face Position? where to point there
+---@field until_ number the request lapses at this
+---@field reason string? why
+---@field danger string? the emergency that makes it worth a hurt tractor's risk
+
+function AAI_Towing.Owns(si)
+	return si.lockStatus == AAI_LockStatus.Towing or si.towJob ~= nil or si.towSupport ~= nil or si.towCarrier ~= nil
+end
+
+function AAI_Towing.Lock(si)
+	if si.lockStatus ~= AAI_LockStatus.Towing then si:Lock(AAI_LockStatus.Towing) end
+end
+
+function AAI_Towing.Unlock(si)
+	if si.lockStatus == AAI_LockStatus.Towing then si:Unlock() end
+end
+
+local function profile(si)
+	return AAI_Personality.Towing_Weapons[si.bpName]
+end
+
+function AAI_Towing.Profile(si)
+	return profile(si)
+end
+
+---@param si AAI_SquadInfo
+---@param dest Position
+---@param face Position?
+function AAI_Towing.Request(si, dest, face)
+	local P = AAI_Personality
+	if not P.Towing_Enabled or si.towCarrier or not Squad_HasTeamWeapon(si.squad) then return end
+	local pos = Squad_GetPosition(si.squad)
+	if (pos.x-dest.x)^2 + (pos.z-dest.z)^2 < P.Towing_WalkAssistDistance^2 then return end
+	local e = AAI_C.SyncWeaponEntity(si.squad)
+	if e and P.Towing_Trailers[BP_GetName(Entity_GetBlueprint(e))] then
+		si.towRequest = {pos=dest, face=face, until_=World_GetGameTime()+P.Towing_RequestTimeout}
+	end
+end
+
+---@param squad Squad
+---@param kind string
+---@return boolean
+function AAI_Towing.BarrageSquad(squad, kind)
+	return not TEUtils.IsSquadVehicle(squad) and not Squad_IsRetreating(squad) and not Squad_IsMoving(squad)
+		and AAI_C.IsSquadWorthFire(squad)
+		and (kind ~= "infantry" or not Squad_IsOfType(squad, "building") and not Squad_IsOfType(squad, "emplacement"))
+end
+
+---A towed weapon's rating (the towed purchases' priorityFunc): the armour or indirect pressure it answers, times
+---Towing_PurchaseRepeat for every towed weapon the player already has or has on the way, of any kind
+---(Towing_Weapons), and nothing at Towing_PurchaseMax of them.
+---@param purchase AAI_C_PurchaseSetting
+---@param rating number
+---@param player Player
+---@return number
+function AAI_Towing.PurchasePriority(purchase, rating, player)
+	local P = AAI_Personality
+	local team = TEUtils.TeamIndex(player)
+	local enemy = TEUtils.EnemyTeamIndex(team)
+	local n = 0
+	for i = 1, World_GetPlayerCount() do
+		if TEUtils.TeamIndex(World_GetPlayerAt(i)) == team then n = n + 1 end
+	end
+	local pressure
+	if purchase.towKind == "at" then
+		local armor = AAI_D_Var.TeamTotalWeights[enemy][AAI_D_WeightType.Armor] / max(1, n)
+		pressure = max(0.0, (armor - P.Towing_PurchaseArmorStart) / P.Towing_PurchaseArmorSpan)
+		local near = {}
+		AAI_POI.Near(near, AAI_D_Var.HQPositions[World_GetPlayerIndex(player)],
+			AAI_C.GetWorldMaxDist() * 2.0, AAI_POI_Kind_Concentration, enemy, false)
+		for i = 1, #near do
+			local g = near[i]
+			if (g.speed or 99) <= P.Towing_PurchaseSlowSpeed
+					and (g.weights and g.weights[AAI_D_WeightType.Armor] or 0) >= P.Towing_PurchaseHeavyArmor then
+				pressure = pressure + P.Towing_PurchaseSlowBonus
+				break
+			end
+		end
+	else
+		pressure = AAI_C.IndirectDemand(team)
+	end
+	pressure = min(P.Towing_PurchaseMaxPressure, pressure)
+	local floor = purchase.towDepth and P.Towing_PurchaseBGFloor + purchase.towDepth * P.Towing_PurchaseBGDepth or 0.0
+	local playerIndex = World_GetPlayerIndex(player)
+	-- Every towed weapon the player fields, of any kind: a second is weighed against the first whatever it is.
+	local fielded = 0
+	local held = AAI_D_Var.SBPCountCur[playerIndex]
+	for bp in pairs(P.Towing_Weapons) do fielded = fielded + (held[bp] or 0) end
+	local count = max(fielded, AAI_D.CalcPBGCount(playerIndex, purchase.countPBG)) + purchase:PendingCount(playerIndex)
+	if purchase.towPackage then
+		-- Production queues count the tractor package; after spawning, only its gun counts.
+		-- Including both blueprints in countPBG would charge twice for every delivered weapon.
+		local name, live = BP_GetName(purchase.pbg), 0
+		AAI_C.ForEachSquadInfo(function(si)
+			if si.bpName == name and Squad_IsValid(si.squadID) and Squad_Count(si.squad) > 0
+					and Squad_GetPlayerOwner(si.squad) == player then live = live + 1 end
+		end)
+		count = count + max(0, (AAI_D_Var.SBPCountCur[World_GetPlayerIndex(player)][name] or 0) - live)
+	end
+	local mult = 0.0
+	if count < P.Towing_PurchaseMax then mult = (floor + pressure) * P.Towing_PurchaseRepeat ^ count end
+	if AAI_CombatLog_TowPurchase then
+		AAI_CombatLog_TowPurchase(player, purchase, rating, pressure, floor, count, mult)
+	end
+	return rating * mult
+end
+
+---Whether a vehicle that reinforces stands, or should stand, for a forward retreat point (AAI_Refit.Station): it
+---tows no gun then. A medical half-track paired to a gun as its tractor never reached its station, and its point
+---stayed off for the rest of the game.
+---@param si AAI_SquadInfo
+---@return boolean
+local function onStation(si)
+	if si.refitStation then return true end
+	if not AAI_Personality.Refit_MobileSquads[si.bpName] then return false end
+	return AAI_Refit.Station(si, Squad_GetPlayerOwner(si.squad), Squad_GetPosition(si.squad), World_GetGameTime()) ~= nil
+end
+
+local function alive(id)
+	return id and Squad_IsValid(id) and Squad_Count(Squad_FromID(id)) > 0
+end
+
+local function distance(a, b)
+	return sqrt((a.x - b.x)^2 + (a.z - b.z)^2)
+end
+
+local function group(squad)
+	local sg = SGroup_CreateIfNotFound("aai_towing_command")
+	SGroup_Single(sg, squad)
+	return sg
+end
+
+local function log(si, state, job)
+	if AAI_CombatLog then
+		AAI_CombatLog_Detachment(TEUtils.TeamIndex(Squad_GetPlayerOwner(si.squad)), "tow_" .. state,
+			nil, nil, "sq", si.squadID, "bp", si.bpName, "gun", job and job.gun or 0,
+			"entity", job and job.entity or 0, "recovery", job and job.recovery and 1 or 0,
+			"x", Squad_GetPosition(si.squad).x, "z", Squad_GetPosition(si.squad).z,
+			"dx", job and job.dest and job.dest.x, "dz", job and job.dest and job.dest.z,
+			"hp", Squad_GetHealthPercentage(si.squad, true), "phase", job and job.state, "reason", job and job.reason,
+			"wanted", job and job.recovery and (job.wanted and 1 or 0), "danger", job and job.danger, "from", job and job.from)
+	end
+end
+
+---@param player Player
+---@param bpName string abandoned entity blueprint
+---@return boolean
+function AAI_Towing.Wanted(player, bpName)
+	local P = AAI_Personality
+	local name = P.PickupRecrew_Limits[bpName]
+	local limit = name and P.PickupRecrew_LimitPresets[name]
+	if not limit then return true end
+	local mult = name == "HMG" and AAI_HMGMult or name == "ATG" and AAI_ATGMult
+		or name == "Indirect" and AAI_IndirectMult or 1.0
+	local cap, count = limit[1], 0
+	if name == "HMG" or name == "ATG" or name == "Indirect" then cap = math.ceil(cap * mult) end
+	local counts = AAI_D_Var.SBPCountCur[World_GetPlayerIndex(player)]
+	for i = 2, #limit do count = count + (counts[limit[i]] or 0) end
+	return count < cap
+end
+
+---@param entity Entity
+---@return boolean
+function AAI_Towing.Protected(entity)
+	return AAI_Personality.Towing_Enabled and not Entity_IsPartOfSquad(entity)
+		and AAI_Personality.Towing_Trailers[BP_GetName(Entity_GetBlueprint(entity))] ~= nil
+end
+
+---@param player Player
+---@param pos Position
+---@param clearance number
+---@return boolean
+function AAI_Towing.Safe(player, pos, clearance)
+	local team = TEUtils.TeamIndex(player)
+	local enemy = TEUtils.EnemyTeamIndex(team)
+	if AAI_Tasking.DangerAt(team, pos.x, pos.z) > 0 then return false end
+	local _, margin = AAI_Tasking.StaticATNear(team, pos.x, pos.z, AAI_Personality.Towing_ATScan,
+		pos.x, pos.z, AAI_Personality.Towing_ATMargin)
+	if margin and margin < 0 then return false end
+	local d = AAI_Tasking.FrontDistance(enemy, pos.x, pos.z, clearance)
+	return not d or d >= clearance
+end
+
+---@param player Player
+---@param from Position
+---@param dest Position
+---@return boolean
+function AAI_Towing.SafeRoute(player, from, dest)
+	local P = AAI_Personality
+	local steps = max(1, math.ceil(distance(from, dest) / P.Towing_RouteStep))
+	if steps > P.Towing_MaxRouteSamples then return false end
+	for i = 1, steps do
+		local t = i / steps
+		local pos = World_Pos(from.x + (dest.x - from.x) * t, 0, from.z + (dest.z - from.z) * t)
+		if not AAI_Towing.Safe(player, pos, P.Towing_TravelClearance) then return false end
+	end
+	return true
+end
+
+---How risky one spot reads for a tractor: the danger mark there, the margin to the nearest static
+---anti-tank gun (negative inside its reach), and the distance to the enemy front out to `clearance`.
+---@param team integer
+---@param x number
+---@param z number
+---@param clearance number
+---@return number danger
+---@return number atMargin
+---@return number front
+local function routeRisk(team, x, z, clearance)
+	local P = AAI_Personality
+	local _, margin = AAI_Tasking.StaticATNear(team, x, z, P.Towing_ATScan, x, z, P.Towing_ATMargin)
+	local front = AAI_Tasking.FrontDistance(TEUtils.EnemyTeamIndex(team), x, z, clearance)
+	return AAI_Tasking.DangerAt(team, x, z), margin or math.huge, front or clearance
+end
+
+---The way out for a tow that starts inside the danger it escapes -- a gun under attack or shelled, a
+---weapon picked up near the enemy. A spot along it that is not safe still passes while it is no
+---riskier than the start on every count: a route judged by SafeRoute from inside the fight never
+---leaves it, and the tow was set down where it stood. From a safe start it is SafeRoute exactly.
+---@param player Player
+---@param from Position
+---@param dest Position
+---@return boolean
+function AAI_Towing.EscapeRoute(player, from, dest)
+	local P = AAI_Personality
+	local team = TEUtils.TeamIndex(player)
+	local clearance = P.Towing_TravelClearance
+	local steps = max(1, math.ceil(distance(from, dest) / P.Towing_RouteStep))
+	if steps > P.Towing_MaxRouteSamples then return false end
+	local danger0, margin0, front0 = routeRisk(team, from.x, from.z, clearance)
+	for i = 1, steps do
+		local t = i / steps
+		local x, z = from.x + (dest.x - from.x) * t, from.z + (dest.z - from.z) * t
+		if not AAI_Towing.Safe(player, World_Pos(x, 0, z), clearance) then
+			local danger, margin, front = routeRisk(team, x, z, clearance)
+			if danger > danger0 or margin < 0 and margin < margin0 or front < front0 then return false end
+		end
+	end
+	return true
+end
+
+---How far from its own base a howitzer may be sited (the emplacement leash, shared by the towed ones).
+---Early, and while the team holds less of the held territory than Emplacement_HowitzerHomeHeld, close to home;
+---time and territory both have to open before it reaches out.
+---@param player Player
+---@return number metres from the own base
+function AAI_Towing.HowitzerLeash(player)
+	local P = AAI_Personality
+	local team = TEUtils.TeamIndex(player)
+	local timeOpen = max(0.0, min(1.0,
+		(World_GetGameTime() - P.Emplacement_HowitzerHomeTime) / max(1.0, P.Emplacement_HowitzerHomeTimeSpan)))
+	local held = AAI_C.TerritoryShare and AAI_C.TerritoryShare(team) or 0.0
+	local heldOpen = max(0.0, min(1.0,
+		(held - P.Emplacement_HowitzerHomeHeld) / max(0.01, 1.0 - P.Emplacement_HowitzerHomeHeld)))
+	return P.Emplacement_HowitzerHomeNear
+		+ (P.Emplacement_HowitzerHomeFar - P.Emplacement_HowitzerHomeNear) * min(timeOpen, heldOpen)
+end
+
+---A spot a sited towed howitzer may stand on: inside the leash, and clear of believed enemy mass and
+---reserve and of enemy-held points by the emplacement's radii (times Towing_SitedRadiusMult).
+---@param player Player
+---@param p Position
+---@param leash number
+---@return boolean
+local function sitedOk(player, p, leash)
+	local P = AAI_Personality
+	local enemy = TEUtils.EnemyTeamIndex(TEUtils.TeamIndex(player))
+	local home = AAI_D_Var.HQPositions[World_GetPlayerIndex(player)]
+	if home and distance(home, p) > leash then return false end
+	local r = P.Emplacement_HowitzerBeliefRadius * P.Towing_SitedRadiusMult
+	if AAI_POI.WeightNear(p, enemy, r, AAI_D_WeightType.Base) > P.Emplacement_HowitzerBeliefMax then return false end
+	if AAI_POI.ReserveNear(enemy, p.x, p.z, r) > P.Emplacement_HowitzerBeliefMax then return false end
+	if AAI_C_MilPtQT then
+		local keepOut, near = P.Emplacement_HowitzerPointRadius * P.Towing_SitedRadiusMult, {}
+		AAI_C_MilPtQT:Query(near, p, keepOut, function(milPt)
+			return milPt.canBeCaptured and not World_OwnsEntity(milPt.entity)
+				and TEUtils.TeamIndex(Entity_GetPlayerOwner(milPt.entity)) == enemy
+		end)
+		if #near > 0 then return false end
+	end
+	return true
+end
+
+---Whether an anti-tank gun set down at `pos` facing `face` still stands Towing_KeepScreenDepth behind its screen
+---(AAI_Pos.Screen); anything that is not an anti-tank gun, or has nothing to face, is screened.
+---@param si AAI_SquadInfo the gun
+---@param pos Position
+---@param face Position?
+---@return boolean
+function AAI_Towing.Screened(si, pos, face)
+	local cfg = profile(si)
+	if not cfg or cfg.kind ~= "at" or not face then return true end
+	local dx, dz = face.x - pos.x, face.z - pos.z
+	local d = sqrt(dx * dx + dz * dz)
+	if d < eps then return true end
+	local team = TEUtils.TeamIndex(Squad_GetPlayerOwner(si.squad))
+	local room = AAI_Pos.Screen(team, pos.x, pos.z, dx / d, dz / d)
+	return room ~= nil and room >= AAI_Personality.Towing_KeepScreenDepth
+end
+
+-- Cannone's barrage requirements exclude command/HQ sectors even when in range.
+function AAI_Towing.FiringSite(si, pos)
+	local cfg = profile(si)
+	if not cfg or not cfg.noHQ then return true end
+	local sector = World_GetTerritorySectorID(pos)
+	for i = 1, World_GetPlayerCount() do
+		if sector == World_GetTerritorySectorID(AAI_D_Var.HQPositions[i]) then return false end
+	end
+	return true
+end
+
+local localSides = {0, -1, 1, -2, 2}
+
+---Whether a spot keeps Towing_ThreatClear from every squad that lately attacked the gun (si.towThreats,
+---set while it is under attack): a site inside their reach is no escape.
+---@param si AAI_SquadInfo
+---@param p Position
+---@return boolean
+local function threatClear(si, p)
+	local threats = si.towThreats
+	if not threats then return true end
+	local r2 = AAI_Personality.Towing_ThreatClear ^ 2
+	for i = 1, #threats do
+		local t = threats[i]
+		if (t.x - p.x) ^ 2 + (t.z - p.z) ^ 2 < r2 then return false end
+	end
+	return true
+end
+
+-- A lost firing lane is not a reason to haul a healthy crew back to headquarters.
+-- Search short rearward/lateral moves; keep the current position if no safe route exists.
+function AAI_Towing.LocalSite(si, from)
+	local P, cfg = AAI_Personality, profile(si)
+	if not cfg then return nil end
+	local player = Squad_GetPlayerOwner(si.squad)
+	local home = AAI_D_Var.HQPositions[World_GetPlayerIndex(player)]
+	local d = max(eps, distance(from, home))
+	local dx, dz = (home.x-from.x)/d, (home.z-from.z)/d
+	for ring = 1, P.Towing_LocalRings + (si.towThreats and 1 or 0) do
+		for offset = 1, 5 do
+			local side = localSides[offset]
+			local depth, lateral = ring*P.Towing_LocalStep, side*P.Towing_LocalStep
+			local raw = World_Pos(from.x+dx*depth-dz*lateral, 0, from.z+dz*depth+dx*lateral)
+			local p = World_GetNearestInteractablePoint(raw)
+			if distance(raw, p) <= P.Towing_MaxSnap and distance(p, home) > P.Towing_BaseRadius
+					and threatClear(si, p)
+					and AAI_Towing.FiringSite(si, p) and AAI_Towing.Safe(player, p, cfg.clearance)
+					and AAI_Towing.EscapeRoute(player, from, p) then
+				return {pos=p, face=si.towFace, reason="local"}
+			end
+		end
+	end
+end
+
+-- Full towing ability excludes vehicles that can only tow ultra-light weapons.
+function AAI_Towing.Tractor(si)
+	return alive(si.squadID) and Squad_CanHold(si.squad)
+		and Squad_HasAbility(si.squad, BP_GetAbilityBlueprint("towing_pickup"))
+end
+
+function AAI_Towing.TractorNeed(player, purchase)
+	if not AAI_Personality.Towing_Enabled then return 0 end
+	local guns, tractors, live = 0, 0, {}
+	AAI_C.ForEachSquadInfo(function(si)
+		if alive(si.squadID) and Squad_GetPlayerOwner(si.squad) == player then
+			live[si.bpName] = (live[si.bpName] or 0) + 1
+			local cfg = profile(si)
+			if cfg and not cfg.walk then guns = guns + 1 end
+			if AAI_Towing.Tractor(si) then tractors = tractors + 1 end
+		end
+	end)
+	local pending = 0
+	if purchase then
+		local counts = AAI_D_Var.SBPCountCur[World_GetPlayerIndex(player)]
+		for i = 1, #purchase.countPBG do
+			local name = BP_GetName(purchase.countPBG[i])
+			pending = pending + max(0, (counts[name] or 0) - (live[name] or 0))
+		end
+		pending = pending + purchase:PendingCount(World_GetPlayerIndex(player))
+	end
+	return max(0, guns-tractors-pending), guns, tractors, pending
+end
+
+-- Also protect a new tractor before its first control update can adopt its gun.
+---Whether a purchase leaves a tractor able to tow (Towing_KeepUpgrades): the medical conversion does,
+---the combat ones do not.
+---@param purchase AAI_C_PurchaseSetting
+---@return boolean
+function AAI_Towing.KeepsTowing(purchase)
+	return purchase.pbg ~= nil and AAI_Personality.Towing_KeepUpgrades[BP_GetName(purchase.pbg)] == true
+end
+
+function AAI_Towing.KeepTractor(si)
+	if not AAI_Personality.Towing_Enabled or not AAI_Towing.Tractor(si) then return false end
+	if si.towJob or alive(si.towSupport) then return true end
+	local needed = false
+	AAI_C.ForEachSquadInfo(function(gun)
+		local cfg = profile(gun)
+		if cfg and not cfg.walk and alive(gun.squadID) and Squad_GetPlayerOwner(gun.squad) == Squad_GetPlayerOwner(si.squad)
+				and (not alive(gun.towTractor) or gun.towTractor == si.squadID) then needed = true end
+	end)
+	return needed
+end
+
+function AAI_Towing.Reinforce(si)
+	local bp = BP_GetAbilityBlueprint("auto_reinforce_halftrack")
+	if Squad_HasAbility(si.squad, bp) and not Squad_IsDoingAbility(si.squad, bp)
+			and Squad_CanCastAbilityOnSquad(si.squad, bp, si.squad) then
+		LocalCommand_SquadAbility(Squad_GetPlayerOwner(si.squad), group(si.squad), bp, false, false)
+	end
+end
+
+local function pickupAbility(squad, target)
+	local names = AAI_Personality.Towing_PickupAbilities
+	for i = 1, #names do
+		local bp = BP_GetAbilityBlueprint(names[i])
+		if Squad_HasAbility(squad, bp) and Squad_CanCastAbilityOnEntity(squad, bp, target) then return bp end
+	end
+end
+
+local function canDrop(squad, recovery)
+	local bp = BP_GetAbilityBlueprint(recovery and "towing_unload_abandoned" or "towing_drop")
+	if not Squad_HasAbility(squad, bp) then return false end
+	return Squad_CanCastAbilityOnPosition(squad, bp, Squad_GetPosition(squad))
+end
+
+local function heldWeapon(si)
+	local sg = SGroup_CreateIfNotFound("aai_towing_held")
+	Squad_GetSquadsHeld(si.squad, sg)
+	for i = 1, SGroup_CountSpawned(sg) do
+		local s = SGroup_GetSpawnedSquadAt(sg, i)
+		local other = AAI_C.GetSquadInfo(Squad_GetID(s))
+		if other and Squad_HasTeamWeapon(s) then return other end
+	end
+end
+
+-- Only correct a settled gun whose lane has moved outside its arc. Leave firing/unpacking alone.
+-- A weapon with a narrow traverse (ArcFace_HalfAngles: the howitzers' auto-fire, emplacements turned
+-- by hand) is turned once its target leaves ArcFace_Margin of that traverse; any other by the lane's
+-- 30 degrees. An emplacement has nothing to set up.
+function AAI_Towing.Face(si, face, now)
+	if not face or Squad_IsMoving(si.squad) or si.activeAction or AbilityMonitor_SquadUsingAny(si.squadID) then return end
+	local P = AAI_Personality
+	local player = Squad_GetPlayerOwner(si.squad)
+	local static = TEUtils.IsSquadStatic(si.squad)
+	if not static and not Squad_HasSetupTeamWeapon(si.squad) then
+		AAI_C.DeployFacing(si, si.squad, player, face)
+		return
+	end
+	if now < (si.towFaceAt or 0) or Squad_IsAttacking(si.squad, P.UnitControl_DeployHold) then return end
+	local half = P.ArcFace_HalfAngles[si.bpName]
+	local limit = half and math.cos(half * P.ArcFace_Margin * math.pi / 180.0) or P.Towing_FaceCos
+	local e = AAI_C.SyncWeaponEntity(si.squad)
+	-- An emplacement's own heading never changes and nothing reads its gun's, so the direction it was
+	-- last turned to, by Face or by an ability's aim (AbilityAimed), stands in for it.
+	local turn = static and not e
+	local h = e and Entity_GetHeading(e) or turn and si.arcDir or Squad_GetHeading(si.squad)
+	local pos = Squad_GetPosition(si.squad)
+	local dx, dz = face.x-pos.x, face.z-pos.z
+	local len = sqrt((dx*dx+dz*dz)*(h.x*h.x+h.z*h.z))
+	if len > eps and (dx*h.x+dz*h.z)/len < limit then
+		if turn then
+			-- No command turns an emplacement's gun (SCMD_Face, move and attack orders were all tried);
+			-- this does, without turning the emplacement itself.
+			Squad_FacePosition(si.squad, face)
+			si.arcDir = World_Pos(dx, 0.0, dz)
+		else
+			LocalCommand_SquadPos(player, group(si.squad), SCMD_Face, face, false)
+		end
+		si.towFaceAt = now + (half and P.ArcFace_Interval or P.Towing_FaceInterval)
+		AAI_Gun.Ordered(si, now, Squad_HasSetupTeamWeapon(si.squad))
+		if AAI_CombatLog then
+			AAI_CombatLog_Detachment(TEUtils.TeamIndex(player), "tow_face", nil, nil, "sq", si.squadID, "bp", si.bpName,
+				"off", math.acos(max(-1.0, min(1.0, (dx*h.x+dz*h.z)/len))) * 180.0 / math.pi, "half", half,
+				"fx", face.x, "fz", face.z, "turn", turn)
+		end
+	end
+end
+
+---An ability cast by a turned emplacement (a barrage) swings its gun onto the target, so that becomes
+---the direction Face takes it to be pointing.
+---@param squad Squad
+---@param target Position|Entity|Squad
+function AAI_Towing.AbilityAimed(squad, target)
+	local si = AAI_C.GetSquadInfo(Squad_GetID(squad))
+	if not si or not AAI_Personality.ArcFace_HalfAngles[si.bpName] then return end
+	local st, at = scartype(target), nil
+	if st == ST_SCARPOS then at = target
+	elseif st == ST_SQUAD then at = Squad_GetPosition(target)
+	elseif st == ST_ENTITY then at = Entity_GetPosition(target) end
+	if not at then return end
+	local pos = Squad_GetPosition(squad)
+	if distance(pos, at) > eps then si.arcDir = World_Pos(at.x - pos.x, 0.0, at.z - pos.z) end
+end
+
+---Where a narrow-traverse weapon should point: the believed enemy group within its reach worth the
+---most -- armour for an anti-tank weapon, mass otherwise -- nearer counting more.
+---@param si AAI_SquadInfo
+---@param range number? its reach; the weapon's own range when not given
+---@return Position?
+function AAI_Towing.ArcTarget(si, range)
+	local pos = Squad_GetPosition(si.squad)
+	range = range or Squad_GetEffectiveMaxWeaponRange(si.squad)
+	if not range or range <= 0.0 then return nil end
+	local enemy = TEUtils.EnemyTeamIndex(TEUtils.TeamIndex(Squad_GetPlayerOwner(si.squad)))
+	local near = {}
+	AAI_POI.Near(near, pos, range, AAI_POI_Kind_Concentration, enemy, false)
+	local at = AAI_C.IsATGun(si.squad)
+	local best, bestValue = nil, 0.0
+	for i = 1, #near do
+		local g = near[i]
+		local w = at and (g.weights and g.weights[AAI_D_WeightType.Armor] or 0.0) or (g.believed or 0.0)
+		local value = w / (1.0 + distance(pos, g) / range)
+		if value > bestValue then best, bestValue = g, value end
+	end
+	return best and World_Pos(best.x, pos.y, best.z)
+end
+
+---An emplacement or a gun with a narrow traverse that nothing else faces: turned onto its target.
+---@param si AAI_SquadInfo
+---@param now number
+function AAI_Towing.ArcFace(si, now)
+	if not AAI_Personality.ArcFace_HalfAngles[si.bpName] or si.towCarrier or si.towRequest then return end
+	if now < (si.arcFaceAt or 0) then return end
+	si.arcFaceAt = now + AAI_Personality.ArcFace_Interval
+	local target = si.towFace or AAI_Towing.ArcTarget(si)
+	if target then AAI_Towing.Face(si, target, now) end
+end
+
+local function release(si, job, now, why)
+	if job.gun then
+		local gun = AAI_C.GetSquadInfo(job.gun)
+		if gun then
+			gun.towCarrier = nil
+			AAI_Towing.Unlock(gun)
+			gun.ridingID, gun.ridingSince = 0, 0.0
+			gun.towNext = now + AAI_Personality.Towing_Retry
+			if why == "deployed" then
+				local cfg = profile(gun)
+				if cfg and not cfg.walk then si.towSupport, gun.towTractor = gun.squadID, si.squadID end
+				-- Lent to another gun's emergency, a tractor goes back to its own gun unless another took it.
+				local own = job.from and alive(job.from) and AAI_C.GetSquadInfo(job.from)
+				if own and not alive(own.towTractor) then
+					if gun.towTractor == si.squadID then gun.towTractor = nil end
+					si.towSupport, own.towTractor = own.squadID, si.squadID
+				end
+				gun.towRequest, gun.towSince = nil, now
+				gun.towFace = job.face
+				gun.towNext = now + AAI_Personality.Towing_PlanInterval
+				AAI_Towing.Face(gun, job.face, now)
+			end
+		end
+	elseif job.entity then
+		local team = TEUtils.TeamIndex(Squad_GetPlayerOwner(si.squad))
+		local claims = AAI_C_EntityPickUpInfo[team]
+		local c = claims[job.entity]
+		if c and c[2] == si.squadID and c[4] == "tow" then claims[job.entity] = nil end
+		AAI_Towing_Var.recovered[job.entity] = now + AAI_Personality.Towing_RecoveryRetry
+	end
+	log(si, why, job)
+	si.towJob = nil
+	AAI_Towing.Unlock(si)
+	si.towNext = now + AAI_Personality.Towing_Retry
+end
+
+local function move(si, job, dest, now)
+	if now < (job.orderAt or 0) and Squad_HasDestination(si.squad) then return end
+	QueuedMovement_ClearForSquadID(si.squadID)
+	LocalCommand_SquadMovePos(Squad_GetPlayerOwner(si.squad), group(si.squad), World_GetNearestInteractablePoint(dest),
+		false, false, false, AAI_Personality.Towing_Arrival)
+	job.orderAt = now + AAI_Personality.Towing_OrderInterval
+end
+
+---A tractor with no gun claims the nearest heavy gun of its owner within Towing_PairRadius that has
+---no tractor, so a truck bought or delivered beside an idle gun waits behind it instead of joining
+---vehicle tasking before the gun first asks to move.
+---@param si AAI_SquadInfo
+local function pair(si)
+	local P = AAI_Personality
+	local now = World_GetGameTime()
+	if si.towJob or alive(si.towSupport) or not P.Towing_Enabled or now < (si.towPairAt or 0) or onStation(si)
+			or not AAI_Towing.Tractor(si) or Squad_GetHealthPercentage(si.squad, true) < P.Towing_EmergencyHealth then return end
+	si.towPairAt = now + P.Towing_ScanInterval
+	local player, pos = Squad_GetPlayerOwner(si.squad), Squad_GetPosition(si.squad)
+	local best, bestD = nil, P.Towing_PairRadius
+	AAI_C.ForEachSquadInfo(function(gun)
+		local cfg = profile(gun)
+		if cfg and not cfg.walk and alive(gun.squadID) and not alive(gun.towTractor)
+				and Squad_GetPlayerOwner(gun.squad) == player and not Squad_IsInHoldSquad(gun.squad) then
+			local d = distance(pos, Squad_GetPosition(gun.squad))
+			if d < bestD or d == bestD and best and gun.squadID < best.squadID then best, bestD = gun, d end
+		end
+	end)
+	if best then
+		si.towSupport, best.towTractor = best.squadID, si.squadID
+		log(si, "pair", {gun=best.squadID, state="pair"})
+	end
+end
+
+-- A dedicated tractor waits behind its immobile gun instead of joining vehicle tasking.
+local function supportGun(si)
+	if not alive(si.towSupport) then pair(si) end
+	local gun = alive(si.towSupport) and AAI_C.GetSquadInfo(si.towSupport)
+	local station = gun and not si.towJob and onStation(si)
+	if gun and not station and Squad_GetPlayerOwner(gun.squad) == Squad_GetPlayerOwner(si.squad)
+			and AAI_Personality.Towing_Enabled and AAI_Towing.Tractor(si) and Squad_GetHealthPercentage(si.squad, true) >= AAI_Personality.Towing_EmergencyHealth then
+		return gun
+	end
+	if gun and gun.towTractor == si.squadID then gun.towTractor = nil end
+	si.towSupport, si.towStandby = nil, nil
+	if not si.towJob then AAI_Towing.Unlock(si) end
+end
+
+function AAI_Towing.Standby(si, now)
+	local gun = supportGun(si)
+	if not gun or si.towJob then return false end
+	local P, squad = AAI_Personality, si.squad
+	AAI_Towing.Reinforce(si)
+	if Squad_IsUnderAttack(squad, P.InCombatDuration) or Squad_IsRetreating(squad)
+			or now < (si.vehicleRetreatTimer or 0) or si.lockStatus == AAI_LockStatus.AvoidDanger
+			or si.lockStatus == AAI_LockStatus.Retreat or si.lockStatus == AAI_LockStatus.Pullback then
+		AAI_Towing.Unlock(si)
+		return false
+	end
+	local player, pos = Squad_GetPlayerOwner(squad), Squad_GetPosition(squad)
+	local gp = Squad_GetPosition(gun.squad)
+	local home = AAI_D_Var.HQPositions[World_GetPlayerIndex(player)]
+	local d = max(eps, distance(gp, home))
+	local dest = World_GetNearestInteractablePoint(World_Pos(gp.x+(home.x-gp.x)/d*P.Towing_StandbyDistance, 0,
+		gp.z+(home.z-gp.z)/d*P.Towing_StandbyDistance))
+	if not AAI_Towing.Safe(player, dest, P.Towing_TravelClearance) then
+		if not AAI_Towing.Safe(player, pos, P.Towing_TravelClearance) then AAI_Towing.Unlock(si); return false end
+		-- Wait in current cover when the gun's rear is unsafe; do not rejoin ordinary vehicle combat.
+		dest = pos
+	end
+	AAI_Towing.Lock(si)
+	local state = si.towStandby
+	if not state then
+		state = {gun=gun.squadID, dest=dest, state="standby"}; si.towStandby = state
+		QueuedMovement_ClearForSquadID(si.squadID)
+		LocalCommand_Squad(player, group(squad), SCMD_Stop, false)
+		log(si, "standby", state)
+	end
+	if distance(pos, dest) > P.Towing_StandbyDistance * 0.5 then
+		move(si, state, dest, now)
+	elseif Squad_HasDestination(squad) then
+		QueuedMovement_ClearForSquadID(si.squadID)
+		LocalCommand_Squad(player, group(squad), SCMD_Stop, false)
+	end
+	return true
+end
+
+function AAI_Towing.IsManaged(squad)
+	return AAI_Personality.Towing_Enabled and AAI_Personality.Towing_Weapons[BP_GetName(Squad_GetBlueprint(squad))] ~= nil
+end
+
+-- Generic infantry/light-weapon unloading must not detach a managed heavy gun.
+function AAI_Towing.FilterPassengers(sg)
+	for i = SGroup_CountSpawned(sg), 1, -1 do
+		local squad = SGroup_GetSpawnedSquadAt(sg, i)
+		if AAI_Towing.IsManaged(squad) then SGroup_Remove(sg, squad) end
+	end
+end
+
+local function drop(si, job, now)
+	local squad = si.squad
+	local bp = BP_GetAbilityBlueprint(job.recovery and "towing_unload_abandoned" or "towing_drop")
+	local pos = Squad_GetPosition(squad)
+	if not canDrop(squad, job.recovery) then return false end
+	QueuedMovement_ClearForSquadID(si.squadID)
+	-- Both abilities declare tp_position; self-targeted activation still needs a target position.
+	LocalCommand_SquadPosAbility(Squad_GetPlayerOwner(squad), group(squad), pos, bp, false, false)
+	job.state, job.until_, job.dropAt = "dropping", now + AAI_Personality.Towing_DropTimeout, now
+	log(si, "drop", job)
+	return true
+end
+
+-- Traffic clearing cannot steal a tow. Real danger cancels a pickup, or detaches first.
+function AAI_Towing.Avoidance(si, now, chokepoint)
+	if not AAI_Towing.Owns(si) then return false end
+	if chokepoint or si.towCarrier then return true end
+	local job = si.towJob
+	if job then
+		if job.state == "dropping" then return true end
+		if job.danger and Squad_GetHealthPercentage(si.squad, true) >= AAI_Personality.Towing_RescueFloor then return true end
+		if canDrop(si.squad, false) then drop(si, job, now); return true end
+		LocalCommand_Squad(Squad_GetPlayerOwner(si.squad), group(si.squad), SCMD_Stop, false)
+		release(si, job, now, "evade")
+	end
+	AAI_Towing.Unlock(si)
+	return false
+end
+
+-- A crewless weapon still hooked to a tractor: the nearest abandoned trailer within reach of the hitch
+-- that nobody else has claimed, on a tractor that holds no squad. The drop ability being castable is
+-- not proof of a trailer -- a 250 carrying infantry beside another truck's recovery took it over.
+local function heldAbandoned(si)
+	local held = SGroup_CreateIfNotFound("aai_towing_orphan_held")
+	Squad_GetSquadsHeld(si.squad, held)
+	if SGroup_CountSpawned(held) > 0 then return nil end
+	local claims = AAI_C_EntityPickUpInfo[TEUtils.TeamIndex(Squad_GetPlayerOwner(si.squad))]
+	local nearby = {}
+	AAI_D_Var.QT_AbandonedTeamWeapons:Query(nearby, Squad_GetPosition(si.squad), AAI_Personality.Towing_AttachedRadius)
+	table.sort(nearby)
+	local best, bestD = nil, math.huge
+	for i = 1, #nearby do
+		local e = Entity_IsValid(nearby[i]) and Entity_FromID(nearby[i])
+		local claim = claims[nearby[i]]
+		if e and AAI_Towing.Protected(e) and not (claim and claim[2] ~= si.squadID and alive(claim[2])) then
+			local d = distance(Squad_GetPosition(si.squad), Entity_GetPosition(e))
+			if d < bestD then best, bestD = nearby[i], d end
+		end
+	end
+	return best
+end
+
+-- The tow becomes a recovery of the weapon it carries: a gun whose crew died on the hitch, or one a
+-- tractor was left holding, is taken somewhere safe and unloaded, and claimed meanwhile -- infantry
+-- walked up to recrew a weapon still hooked to a truck and stood there.
+local function orphan(si, job, id, now)
+	local player = Squad_GetPlayerOwner(si.squad)
+	local e = Entity_FromID(id)
+	job.gun, job.entity, job.recovery = nil, id, true
+	job.wanted = AAI_Towing.Wanted(player, BP_GetName(Entity_GetBlueprint(e)))
+	job.dest = AAI_Towing.RecoverySite(player, Squad_GetPosition(si.squad), job.wanted)
+	job.face, job.danger, job.progressDist = nil, nil, nil
+	job.state, job.until_, job.orderAt = "travel", now + AAI_Personality.Towing_TravelTimeout, 0
+	AAI_C_EntityPickUpInfo[TEUtils.TeamIndex(player)][id] = {now, si.squadID, AAI_Personality.PickupRecrew_MinSafetyTeamWeapon, "tow"}
+	log(si, "orphan", job)
+	return job
+end
+
+---@param si AAI_SquadInfo
+---@param now number
+---@return boolean ownsUpdate
+function AAI_Towing.Carrier(si, now)
+	local P = AAI_Personality
+	local squad = si.squad
+	local job = si.towJob
+	if not job then
+		if not P.Towing_Enabled or not Squad_CanHold(squad) or not Squad_IsHoldingAny(squad) then return false end
+		local gun = heldWeapon(si)
+		if gun and profile(gun) then
+			local w = AAI_C.SyncWeaponEntity(gun.squad)
+			job = { gun = gun.squadID, weapon = w and Entity_GetID(w), state = "travel", until_ = now + P.Towing_TravelTimeout }
+			si.towJob, gun.towCarrier = job, si.squadID
+			log(si, "adopt", job)
+		else
+			local id = canDrop(squad, false) and heldAbandoned(si)
+			if not id then return false end
+			AAI_Towing.Lock(si)
+			si.towJob = orphan(si, {}, id, now)
+			job = si.towJob
+		end
+	end
+	---@cast job -nil
+	local player, pos = Squad_GetPlayerOwner(squad), Squad_GetPosition(squad)
+	local gun = job.gun and alive(job.gun) and AAI_C.GetSquadInfo(job.gun)
+	local entity = job.entity and Entity_IsValid(job.entity) and Entity_FromID(job.entity)
+	if not gun and not entity and job.weapon and job.state ~= "pickup" and Entity_IsValid(job.weapon)
+			and not Entity_IsPartOfSquad(Entity_FromID(job.weapon)) and canDrop(squad, false) then
+		orphan(si, job, job.weapon, now)
+		entity = Entity_FromID(job.weapon)
+	end
+	if not gun and not entity then release(si, job, now, "lost"); return false end
+	if gun and Squad_GetPlayerOwner(gun.squad) ~= player then release(si, job, now, "owner"); return false end
+	if entity and Entity_IsPartOfSquad(entity) then release(si, job, now, "crewed"); return false end
+	AAI_Towing.Lock(si)
+	if gun then AAI_Towing.Lock(gun) end
+	if job.state == "pickup" then
+		local attached = gun and Squad_IsInHoldSquad(gun.squad)
+			and Squad_GetHoldSquad(gun.squad) == squad
+		-- Abandoned unload is always offered; towing_drop requires an actual attached trailer.
+		if job.recovery then
+			-- The drop being castable is not proof alone; a weapon on the hitch is the only thing held.
+			local held = SGroup_CreateIfNotFound("aai_towing_pickup_held")
+			Squad_GetSquadsHeld(squad, held)
+			attached = canDrop(squad, false) and SGroup_CountSpawned(held) == 0
+				and distance(pos, Entity_GetPosition(entity--[[@as Entity]])) < P.Towing_AttachedRadius
+		end
+		if attached then
+			job.state, job.until_, job.orderAt = "travel", now + P.Towing_TravelTimeout, 0
+			log(si, "attached", job)
+		elseif now > job.until_ or not job.danger and Squad_IsUnderAttack(squad, P.InCombatDuration) then
+			LocalCommand_Squad(player, group(squad), SCMD_Stop, false)
+			release(si, job, now, "pickup_failed"); return false
+		else return true end
+	end
+	if job.state == "dropping" then
+		local detached = gun and not Squad_IsInHoldSquad(gun.squad)
+		if job.recovery then
+			detached = now >= (job.dropAt or now) + P.Towing_DetachSettle and not canDrop(squad, false)
+		end
+		if detached then release(si, job, now, "deployed"); return false end
+		if now > job.until_ then
+			-- A failed detach stays owned: ordinary vehicle tasking must not carry it into a fight.
+			job.state = "travel"
+			job.dest = pos
+			job.until_ = now + P.Towing_DropTimeout
+		end
+		return true
+	end
+	if gun and not Squad_IsInHoldSquad(gun.squad) then release(si, job, now, "detached"); return false end
+	if not job.dest then
+		local request = gun and AAI_Towing.Site(gun, now, false)
+		request = request or gun and AAI_Towing.LocalSite(gun, pos)
+		job.dest = request and request.pos or pos
+		job.face = request and request.face or nil
+	end
+	local remaining = distance(pos, job.dest)
+	if not job.progressDist or remaining < job.progressDist-2.0 then
+		job.progressDist, job.progressAt = remaining, now
+	end
+	local cfg = gun and profile(gun)
+	local closeArrival = cfg and remaining <= P.Towing_CloseArrival
+		and now-(job.progressAt or now) >= P.Towing_ArrivalStall
+		and AAI_Towing.Safe(player, pos, cfg.clearance) and AAI_Towing.FiringSite(gun, pos)
+		and (not job.face or distance(pos, job.face) <= (cfg.range or Squad_GetEffectiveMaxWeaponRange(gun.squad))-P.Towing_RangeMargin)
+		and (cfg.kind ~= "at" or not job.face or AAI_CoverMap.Line(pos.x, pos.z, job.face.x, job.face.z) == true)
+	-- A rescue keeps driving the gun out under fire, down to Towing_RescueFloor; any other tow is set
+	-- down when the tractor is hurt or shot at.
+	local urgent
+	if job.danger then
+		urgent = Squad_GetHealthPercentage(squad, true) < P.Towing_RescueFloor
+	else
+		urgent = Squad_GetHealthPercentage(squad, true) < P.Towing_EmergencyHealth
+			or Squad_IsUnderAttack(squad, P.InCombatDuration)
+	end
+	local arriving = closeArrival or remaining <= (job.recovery and P.Towing_RecoveryArrival or P.Towing_Arrival)
+	-- Arrived where the screen it was picked for has gone: picked again once, before it is set down in front.
+	if arriving and not urgent and gun and not job.danger and not job.rescreened
+			and not AAI_Towing.Screened(gun, pos, job.face) then
+		job.rescreened = true
+		local alternate = AAI_Towing.Site(gun, now, false) or AAI_Towing.LocalSite(gun, pos)
+		if alternate and distance(pos, alternate.pos) > P.Towing_Arrival then
+			job.dest, job.face = alternate.pos, alternate.face
+			job.orderAt, job.progressDist, job.progressAt = 0, nil, nil
+			log(si, "rescreen", job)
+			move(si, job, job.dest, now)
+			return true
+		end
+	end
+	if urgent or arriving or now > job.until_ then
+		if closeArrival then log(si, "close_arrival", job) end
+		if drop(si, job, now) then return true end
+	elseif now >= (job.routeAt or 0) then
+		job.routeAt = now + P.Towing_RouteInterval
+		-- A rescue or a recovery leaves from inside the danger it escapes: it presses on, or turns for
+		-- home, and is never set down in the fight it is being pulled out of.
+		local escape = job.danger ~= nil or job.recovery == true
+		local route = escape and AAI_Towing.EscapeRoute or AAI_Towing.SafeRoute
+		local unscreened = not escape and gun and not AAI_Towing.Screened(gun, job.dest, job.face)
+		if unscreened or not route(player, pos, job.dest) then
+			local alternate = gun and (AAI_Towing.Site(gun, now, false) or AAI_Towing.LocalSite(gun, pos))
+			if not alternate and escape then
+				local home = AAI_Towing.RecoverySite(player, pos, not job.recovery or job.wanted == true)
+				if AAI_Towing.EscapeRoute(player, pos, home) then alternate = {pos = home, face = job.face} end
+			end
+			if alternate then
+				job.dest, job.face = alternate.pos, alternate.face
+			elseif not escape then
+				job.dest, job.face = pos, nil
+			end
+			log(si, alternate and "reroute" or escape and "press" or "hold", job)
+			job.orderAt, job.progressDist, job.progressAt = 0, nil, nil
+			if not escape and not AAI_Towing.SafeRoute(player, pos, job.dest) then drop(si, job, now); return true end
+		end
+	end
+	move(si, job, job.dest, now)
+	return true
+end
+
+---@param player Player
+---@param from Position
+---@param wanted boolean
+---@return Position
+function AAI_Towing.RecoverySite(player, from, wanted)
+	local P = AAI_Personality
+	local home = AAI_D_Var.HQPositions[World_GetPlayerIndex(player)]
+	local best = World_GetNearestInteractablePoint(home)
+	if not wanted then return best end
+	local sg = SGroup_CreateIfNotFound("aai_towing_traffic")
+	World_GetSquadsNearPoint(player, sg, home, P.Towing_TrafficRadius, OT_Player)
+	local score = -1
+	for i = 1, SGroup_CountSpawned(sg) do
+		local s = SGroup_GetSpawnedSquadAt(sg, i)
+		if not TEUtils.IsSquadVehicle(s) and not Squad_HasTeamWeapon(s) and not Squad_IsInHoldSquad(s)
+				and Squad_AliveCount(s) >= P.OutOfCombatControl_TeamWeaponSquadSizeThreshold then
+			local p = World_GetNearestInteractablePoint(Squad_GetPosition(s))
+			if distance(p, home) < distance(from, home) and AAI_Towing.Safe(player, p, P.Towing_RecoveryClearance) then
+				local count = 0
+				for j = 1, SGroup_CountSpawned(sg) do
+					local other = SGroup_GetSpawnedSquadAt(sg, j)
+					if not TEUtils.IsSquadVehicle(other) and not Squad_HasTeamWeapon(other)
+							and distance(p, Squad_GetPosition(other)) <= P.OutOfCombatControl_TeamWeaponPickupRadius then count = count + 1 end
+				end
+				if count > score then best, score = p, count end
+			end
+		end
+	end
+	return best
+end
+
+---@param si AAI_SquadInfo
+---@param now number
+---@param relocate boolean
+---@return table? site {pos, face, value}
+function AAI_Towing.Site(si, now, relocate)
+	local P, cfg = AAI_Personality, profile(si)
+	if not cfg then return nil end
+	local squad, origin = si.squad, Squad_GetPosition(si.squad)
+	local player = Squad_GetPlayerOwner(squad)
+	local team = TEUtils.TeamIndex(player)
+	local enemy = TEUtils.EnemyTeamIndex(team)
+	local home = AAI_D_Var.HQPositions[World_GetPlayerIndex(player)]
+	local targets = {}
+	if cfg.kind == "at" then
+		local plan = AAI_ATPos.Plan(team)
+		for i = 1, #(plan.sourceLanes or {}) do
+			local l = plan.sourceLanes[i]
+			if l.armor > P.Towing_LaneArmorMin then
+				targets[#targets + 1] = { x = l.x, z = l.z, value = l.value, lane = l.key }
+			end
+		end
+	end
+	-- Belief groups are the fallback for a gun, and the frontline anchors for indirect fire.
+	if #targets == 0 or cfg.kind ~= "at" then
+		local near = {}
+		AAI_POI.Near(near, origin, P.Towing_ServiceRadius, AAI_POI_Kind_Concentration, enemy, false)
+		for i = 1, #near do
+			local g = near[i]
+			local w = cfg.kind == "at" and (g.weights and g.weights[AAI_D_WeightType.Armor] or 0) or (g.believed or 0)
+			if w > P.Towing_LaneArmorMin then targets[#targets + 1] = {x=g.x, z=g.z, value=w} end
+		end
+	end
+	local best, bestValue, valid = nil, -math.huge, 0
+	-- Why candidates failed, the first failing check each.
+	local no = {snap=0, range=0, clear=0, line=0, screen=0, reloc=0, fire=0, safe=0, route=0, sited=0}
+	local range = cfg.range or Squad_GetEffectiveMaxWeaponRange(squad)
+	local leash = cfg.sited and AAI_Towing.HowitzerLeash(player) * P.Towing_SitedLeashMult
+	local rows = (cfg.noHQ and 3 or 2) + (cfg.sited and 1 or 0)
+	for i = 1, min(#targets, P.Towing_MaxTargets) do
+		local t = targets[i]
+		local dx, dz = home.x - t.x, home.z - t.z
+		local len = max(eps, sqrt(dx*dx + dz*dz))
+		dx, dz = dx/len, dz/len
+		for row = 1, rows do
+			local depth = row == 3 and max(cfg.clearance+P.Towing_RangeMargin, range*0.5)
+				or range * (row == 1 and cfg.near or cfg.far)
+			-- A sited gun also tries the furthest the leash allows toward the target.
+			if leash and row == rows then depth = max(0.0, len - leash) end
+			for side = -P.Towing_SiteSides, P.Towing_SiteSides do
+				local lateral = side * P.Towing_SiteSpacing
+				local raw = World_Pos(t.x + dx*depth - dz*lateral, 0, t.z + dz*depth + dx*lateral)
+				local p = World_GetNearestInteractablePoint(raw)
+				local moveDist = distance(p, origin)
+				local targetDist = distance(p, t)
+				local clear = AAI_CoverMap.Line(p.x, p.z, t.x, t.z, cfg.kind ~= "at")
+				local screen = cfg.kind == "at" and AAI_Pos.Screen(team, p.x, p.z, -dx, -dz)
+				local why
+				if distance(p, raw) > P.Towing_MaxSnap then why = "snap"
+				elseif targetDist > range - P.Towing_RangeMargin then why = "range"
+				elseif targetDist < cfg.clearance then why = "clear"
+				elseif leash and not sitedOk(player, p, leash) then why = "sited"
+				elseif cfg.kind == "at" and clear ~= true then why = "line"
+				elseif cfg.kind == "at" and not (screen and screen >= P.Towing_ExtraScreenDepth) then why = "screen"
+				elseif relocate and moveDist < P.Towing_RelocateDistance then why = "reloc"
+				elseif not AAI_Towing.FiringSite(si, p) then why = "fire"
+				elseif not AAI_Towing.Safe(player, p, cfg.clearance) or not threatClear(si, p) then why = "safe"
+				elseif not cfg.walk and not AAI_Towing.EscapeRoute(player, origin, p) then
+					why = "route"
+				end
+				if why then no[why] = no[why] + 1 end
+				if not why then
+					valid = valid + 1
+					local exposure = AAI_Pos.SightExposure(p.x, p.z, enemy)
+					local crowd = AAI_Pos.Crowd(team, p.x, p.z, si.squadID, AAI_Pos.Punish(p.x, p.z, enemy))
+					local value = t.value / (1 + exposure * P.Towing_ExposurePenalty + crowd)
+						- moveDist * P.Towing_DistancePenalty
+					if cfg.kind ~= "at" and clear == false then value = value + P.Towing_BlockerBonus end
+					if value > bestValue then
+						bestValue = value
+						best = {pos=p, face=World_Pos(t.x, 0, t.z), value=value, lane=t.lane, clear=clear, exposure=exposure, crowd=crowd}
+					end
+				end
+			end
+		end
+	end
+	if AAI_CombatLog then
+		AAI_CombatLog_Detachment(team, "tow_site", nil, nil, "sq", si.squadID, "bp", si.bpName,
+			"kind", cfg.kind, "targets", #targets, "valid", valid, "clearance", cfg.clearance,
+			"range", range, "relocate", relocate and 1 or 0, "x", origin.x, "z", origin.z,
+			"dx", best and best.pos.x, "dz", best and best.pos.z, "score", best and best.value,
+			"blocked", best and best.clear == false and 1 or 0, "exposure", best and best.exposure,
+			"crowd", best and best.crowd, "carrier", si.towCarrier or 0,
+			"no_snap", no.snap, "no_range", no.range, "no_clear", no.clear, "no_line", no.line,
+			"no_screen", no.screen, "no_reloc", no.reloc, "no_fire", no.fire, "no_safe", no.safe, "no_route", no.route,
+			"no_sited", no.sited)
+	end
+	return best
+end
+
+---The artillery cue for one team, every Towing_CueScan: an enemy heavy piece that started firing is
+---heard map-wide, and each of the team's towed guns packs up with a chance set by how lately the enemy
+---saw it (sure within its Towing_CuePresets sure, none past its never), its tractor woken at once.
+---@param team integer
+---@param now number
+local function cueScan(team, now)
+	local P = AAI_Personality
+	local v = AAI_Towing_Var
+	v.cueAt, v.cueLast = v.cueAt or {0.0, 0.0}, v.cueLast or {}
+	if now < v.cueAt[team] then return end
+	v.cueAt[team] = now + P.Towing_CueScan
+	local fired, presets = 0, {}
+	for i = 1, World_GetPlayerCount() do
+		local p = World_GetPlayerAt(i)
+		if TEUtils.TeamIndex(p) ~= team then
+			local sg = Player_GetSquads(p)
+			for k = 1, SGroup_CountSpawned(sg) do
+				local s = SGroup_GetSpawnedSquadAt(sg, k)
+				local preset = P.Towing_CuePresets[P.Towing_CueArtillery[BP_GetName(Squad_GetBlueprint(s))] or ""]
+				if preset and Squad_IsAttacking(s, P.Towing_CueScan) then
+					local id = Squad_GetID(s)
+					if now - (v.cueLast[id] or -1e9) >= preset.gap then
+						v.cueLast[id] = now
+						fired = fired + 1
+						local seen = false
+						for j = 1, #presets do seen = seen or presets[j] == preset end
+						if not seen then presets[#presets + 1] = preset end
+					end
+				end
+			end
+		end
+	end
+	if fired == 0 then return end
+	AAI_C.ForEachSquadInfo(function(gun)
+		if profile(gun) and alive(gun.squadID) and not gun.towCarrier and not Squad_IsInHoldSquad(gun.squad)
+				and TEUtils.TeamIndex(Squad_GetPlayerOwner(gun.squad)) == team then
+			local seen = AAI_SpottedTime_Squad and AAI_SpottedTime_Squad[gun.squadID]
+			if seen and seen > 0.0 then
+				local age, chance = now - seen, 0.0
+				for j = 1, #presets do
+					local c = presets[j]
+					chance = max(chance, age <= c.sure and 1.0 or max(0.0, 1.0 - (age - c.sure) / max(eps, c.never - c.sure)))
+				end
+				if chance >= 1.0 or chance > 0.0 and Rand(0, 999) < chance * 1000.0 then
+					gun.towCue, gun.towNext = now, 0.0
+					local tractor = alive(gun.towTractor) and AAI_C.GetSquadInfo(gun.towTractor)
+					if tractor then tractor.towNext = 0.0 end
+					if AAI_CombatLog then
+						AAI_CombatLog_Detachment(team, "tow_cue", nil, nil, "sq", gun.squadID, "bp", gun.bpName,
+							"age", age, "chance", chance, "fired", fired, "tractor", tractor and tractor.squadID or 0)
+					end
+				end
+			end
+		end
+	end)
+end
+
+---@param si AAI_SquadInfo
+---@param now number
+---@return boolean managed
+function AAI_Towing.Weapon(si, now)
+	local P, cfg = AAI_Personality, profile(si)
+	if si.towCarrier then
+		local carrier = alive(si.towCarrier) and AAI_C.GetSquadInfo(si.towCarrier)
+		if carrier and carrier.towJob and carrier.towJob.gun == si.squadID then return true end
+		si.towCarrier = nil
+		AAI_Towing.Unlock(si)
+	end
+	if not P.Towing_Enabled or not cfg then return false end
+	cueScan(TEUtils.TeamIndex(Squad_GetPlayerOwner(si.squad)), now)
+	if Squad_IsInHoldSquad(si.squad) or Squad_IsRetreating(si.squad) then return true end
+	local threatened = Squad_IsUnderAttack(si.squad, P.InCombatDuration)
+	-- Short of crew is hurt too: two of an 88's men at full health read a third of its health and were
+	-- only shuffled aside under fire. A crew under Towing_CrewShare goes home to be reinforced.
+	local short = Squad_Count(si.squad) < Squad_GetMax(si.squad) * P.Towing_CrewShare
+	local hurt = short or Squad_GetHealthPercentage(si.squad, true) < P.Towing_CrewHealth
+	local busy = si.activeAction or AbilityMonitor_SquadUsingAny(si.squadID)
+	-- A barrage holds the plan below, where the clearance is read: the enemy walked up to heavy mortars still
+	-- firing. The same clearance breaks one off, and the plan then moves the weapon.
+	local overrun = busy and not threatened and not hurt
+		and not AAI_Towing.Safe(Squad_GetPlayerOwner(si.squad), Squad_GetPosition(si.squad),
+			cfg.sited and cfg.clearance * P.Towing_SitedStayShare or cfg.clearance)
+	if (threatened or hurt or overrun) and busy then
+		if si.activeAction then si.activeAction:Deactivate(si, false); si.activeAction = nil end
+		si:Unlock()
+		LocalCommand_Squad(Squad_GetPlayerOwner(si.squad), group(si.squad), SCMD_Stop, false)
+		si.towNext = 0
+	end
+	if hurt then
+		si.towRequest = {pos=AAI_Towing.RecoverySite(Squad_GetPlayerOwner(si.squad), Squad_GetPosition(si.squad), not short),
+			until_=now+P.Towing_RequestTimeout, reason="repair", danger="repair"}
+		if cfg.walk and not si.activeAction and now >= (si.towNext or 0) then
+			AAI_C.RetreatSquad(si)
+			si.towNext = now + P.Towing_WalkSettle
+		end
+		return true
+	end
+	if si.activeAction or AbilityMonitor_SquadUsingAny(si.squadID) then return true end
+	if now < (si.towNext or 0) then return true end
+	si.towNext = now + P.Towing_PlanInterval
+	local pos = Squad_GetPosition(si.squad)
+	local player = Squad_GetPlayerOwner(si.squad)
+	local cued = si.towCue and now - si.towCue < P.Towing_CueHold
+	local shelled = threatened or cued or AAI_C.ShelledFrom(si, si.squad, pos) ~= nil
+	local due = now - (si.towSince or 0) >= P.Towing_RelocateInterval
+	-- Unable to fire from here (a Cannone in a headquarters sector) moves it but is no emergency; a
+	-- sited gun is unsafe only once the front is well inside the clearance it was sited with.
+	local noFire = not AAI_Towing.FiringSite(si, pos)
+	local unsafe = not AAI_Towing.Safe(player, pos, cfg.sited and cfg.clearance * P.Towing_SitedStayShare or cfg.clearance)
+	si.towThreats = nil
+	if threatened then
+		local sg = SGroup_CreateIfNotFound("aai_towing_threats")
+		Squad_GetLastAttackers(si.squad, sg, P.InCombatDuration)
+		local threats = {}
+		for k = 1, SGroup_CountSpawned(sg) do
+			local p = Squad_GetPosition(SGroup_GetSpawnedSquadAt(sg, k))
+			threats[#threats + 1] = {x = p.x, z = p.z}
+		end
+		if #threats > 0 then si.towThreats = threats end
+	end
+	-- Only shelled: a short step aside first (AAI_Towing.LocalSite); a relocation's minimum move had towed an 88 105 m
+	-- toward the enemy armour and set it down in front of its infantry.
+	local site = shelled and not (due or unsafe or noFire) and AAI_Towing.LocalSite(si, pos) or nil
+	site = site or AAI_Towing.Site(si, now, shelled or due or unsafe or noFire)
+	-- Under attack the sites keep clear of whoever is shooting, and with none nearby the gun goes toward
+	-- home rather than being set down where it stands: an anti-tank gun under infantry fire had been
+	-- towed a few metres and dropped back in the same spot.
+	if site and not threatClear(si, site.pos) then site = nil end
+	if not site and (unsafe or shelled) then site = AAI_Towing.LocalSite(si, pos) end
+	if not site and threatened then
+		site = {pos = AAI_Towing.RecoverySite(player, pos, true), face = si.towFace, reason = "withdraw"}
+	end
+	if AAI_CombatLog then
+		AAI_CombatLog_Detachment(TEUtils.TeamIndex(player), "tow_plan", nil, nil,
+			"sq", si.squadID, "bp", si.bpName, "unsafe", unsafe and 1 or 0, "nofire", noFire and 1 or 0,
+			"shelled", shelled and 1 or 0, "due", due and 1 or 0, "site", site and 1 or 0,
+			"walk", cfg.walk and 1 or 0, "wait", si.towRequest and 1 or 0)
+	end
+	if site and not due and not shelled and not unsafe and not noFire then
+		local range = cfg.range or Squad_GetEffectiveMaxWeaponRange(si.squad)
+		local covered
+		if cfg.kind == "at" then
+			covered = distance(pos, site.face) <= range - P.Towing_RangeMargin
+				and AAI_CoverMap.Line(pos.x, pos.z, site.face.x, site.face.z) == true
+			-- Or any believed armour in reach with a clear line: the lanes' best target moves, and chasing
+			-- it towed an 88 every minute.
+			if not covered then
+				local armour = AAI_Towing.ArcTarget(si, range - P.Towing_RangeMargin)
+				if armour and AAI_CoverMap.Line(pos.x, pos.z, armour.x, armour.z) == true then
+					covered = true
+					site.face = armour
+				end
+			end
+		else
+			-- Indirect fire stays while anything believed is in its reach, turned onto the best of it:
+			-- chasing the best site as the groups move towed it every half minute.
+			local inReach = AAI_Towing.ArcTarget(si, range - P.Towing_RangeMargin)
+			covered = inReach ~= nil
+			if inReach then site.face = inReach end
+		end
+		if covered then
+			si.towFace, si.towRequest = site.face, nil
+			AAI_Towing.Face(si, si.towFace, now)
+			return true
+		end
+	end
+	if site and distance(pos, site.pos) >= P.Towing_MinMove then
+		si.towRequest = site
+		si.towRequest.until_ = now + P.Towing_RequestTimeout
+		-- A gun in danger is worth a hurt tractor's risk (AAI_Towing.Start).
+		si.towRequest.danger = cued and "cue" or shelled and "shelled" or unsafe and "unsafe" or nil
+		if cfg.walk then
+			QueuedMovement_ClearForSquadID(si.squadID)
+			QueuedMovement_Move(si.squad, site.pos, site.face, false, P.Towing_Arrival)
+			si.towSince, si.towFace = now, site.face
+			si.towNext = now + P.Towing_WalkSettle
+			if distance(pos, site.pos) < P.Towing_WalkAssistDistance then si.towRequest = nil end
+		end
+
+	else
+		si.towRequest = nil
+		if site then si.towFace = site.face end
+	end
+	if not cfg.walk and si.towFace and not si.towRequest then
+		AAI_Towing.Face(si, si.towFace, now)
+	end
+	return true
+end
+
+---@param si AAI_SquadInfo
+---@param now number
+---@return boolean started
+function AAI_Towing.Start(si, now)
+	local P, squad = AAI_Personality, si.squad
+	if not P.Towing_Enabled or now < (si.towNext or 0) or si.towJob or si.activeAction
+			or (si.lockStatus ~= AAI_LockStatus.None and si.lockStatus ~= AAI_LockStatus.VehicleMovement and si.lockStatus ~= AAI_LockStatus.Towing)
+			or now < (si.vehicleRetreatTimer or 0) or si.homeTrip or si.helpState
+			-- Standing for a forward retreat point (AAI_Refit.Station): a medical half-track towed guns away from its
+			-- point, which switched off every time it left.
+			or onStation(si)
+			or (si.boardExpect or 0) > 0 and now < (si.boardingUntil or 0)
+			or Squad_IsHoldingAny(squad) or Squad_IsRetreating(squad)
+			or Squad_GetHealthPercentage(squad, true) < P.Towing_RescueFloor then return false end
+	-- Hurt, under fire or standing somewhere unsafe, a tractor goes only for a gun in danger that is
+	-- worth its risk: a truck that fled its gun under fire left it to die where it stood.
+	local hp = Squad_GetHealthPercentage(squad, true)
+	local hurt = hp < P.Towing_MinHealth
+		or Squad_IsUnderAttack(squad, P.InCombatDuration) or Squad_IsAttacking(squad, P.InCombatDuration)
+	si.towNext = now + P.Towing_ScanInterval
+	local capable = false
+	for i = 1, #P.Towing_PickupAbilities do
+		if Squad_HasAbility(squad, BP_GetAbilityBlueprint(P.Towing_PickupAbilities[i])) then capable = true; break end
+	end
+	if not capable then return false end
+	local player, pos = Squad_GetPlayerOwner(squad), Squad_GetPosition(squad)
+	if not AAI_Towing.Safe(player, pos, P.Towing_TravelClearance) then hurt = true end
+	local ownCost = hurt and AAI_POI.SquadCost(squad) or 0.0
+	local reserved = supportGun(si)
+	local best, bestDist, ability, target = nil, math.huge, nil, nil
+	AAI_C.ForEachSquadInfo(function(gun)
+		local r = gun.towRequest
+		if r and r.until_ > now and not gun.towCarrier and not gun.activeAction and alive(gun.squadID)
+				-- A paired tractor answers another gun's emergency when that gun has no tractor and its own
+				-- gun asks for nothing: one tractor short, the gun about to die is the one that matters.
+				and (not reserved or reserved == gun or r.danger ~= nil and not reserved.towRequest)
+				and (not alive(gun.towTractor) or gun.towTractor == si.squadID)
+				and Squad_GetPlayerOwner(gun.squad) == player and not Squad_IsInHoldSquad(gun.squad) then
+			local gp = Squad_GetPosition(gun.squad)
+			local d = distance(pos, gp)
+			local worth = not hurt or r.danger ~= nil
+				and AAI_POI.SquadCost(gun.squad) * P.Towing_RescueUrgency >= ownCost * (1.0 - hp)
+			if worth and d < bestDist and d <= P.Towing_ServiceRadius and distance(gp, r.pos) >= P.Towing_MinMove then
+				local e = AAI_C.SyncWeaponEntity(gun.squad)
+				local bp = e and pickupAbility(squad, e)
+				-- A rescue drives into the danger it is for; the way out still has to be safe.
+				if bp and (r.danger or AAI_Towing.SafeRoute(player, pos, gp)) and AAI_Towing.EscapeRoute(player, gp, r.pos) then
+					best, bestDist, ability, target = {gun=gun.squadID, dest=r.pos, face=r.face, reason=r.reason or "position",
+						danger=r.danger, from=reserved and reserved ~= gun and reserved.squadID or nil}, d, bp, e
+				end
+			end
+		end
+	end)
+	local team = TEUtils.TeamIndex(player)
+	if not best and not reserved and not hurt then
+		local nearby = {}
+		AAI_D_Var.QT_AbandonedTeamWeapons:Query(nearby, pos, P.Towing_RecoveryRadius)
+		table.sort(nearby)
+		for i = 1, #nearby do
+			local id = nearby[i]
+			local claim = AAI_C_EntityPickUpInfo[team][id]
+			-- A failed walking approach is not a live claim; a tractor may reach from another side.
+			if claim and claim[1] < 0 then AAI_C_EntityPickUpInfo[team][id] = nil; claim = nil end
+			if claim and claim[4] == "tow" and not alive(claim[2]) then AAI_C_EntityPickUpInfo[team][id] = nil; claim = nil end
+			if not claim and now >= (AAI_Towing_Var.recovered[id] or 0) and Entity_IsValid(id) then
+				local e = Entity_FromID(id)
+				if AAI_Towing.Protected(e) then
+					local ep = Entity_GetPosition(e)
+					local d = distance(pos, ep)
+					local home = AAI_D_Var.HQPositions[World_GetPlayerIndex(player)]
+					local bp = pickupAbility(squad, e)
+					local wanted = AAI_Towing.Wanted(player, BP_GetName(Entity_GetBlueprint(e)))
+					-- A weapon the team still wants is crewed where it stands when the tractor carries the
+					-- recrew ability: a working gun now rather than a tow home.
+					local recrew = wanted and BP_GetAbilityBlueprint(P.Towing_RecrewAbility)
+					if recrew and Squad_HasAbility(squad, recrew) and Squad_CanCastAbilityOnEntity(squad, recrew, e)
+							and AAI_Towing.SafeRoute(player, pos, ep) then
+						AAI_C_EntityPickUpInfo[team][id] = {now, si.squadID, P.PickupRecrew_MinSafetyTeamWeapon, "tow"}
+						AAI_Towing_Var.recovered[id] = now + P.Towing_RecoveryRetry
+						local eg = EGroup_CreateIfNotFound("aai_towing_recrew")
+						EGroup_Single(eg, e)
+						QueuedMovement_ClearForSquadID(si.squadID)
+						LocalCommand_SquadEntityAbility(player, group(squad), eg, recrew, false, false)
+						log(si, "recrew", {entity=id, recovery=true, wanted=true, state="recrew"})
+						return true
+					end
+					if bp and d < bestDist and distance(ep, home) > P.Towing_BaseRadius and AAI_Towing.SafeRoute(player, pos, ep) then
+						local dest = AAI_Towing.RecoverySite(player, ep, wanted)
+						if AAI_Towing.EscapeRoute(player, ep, dest) then
+							best, bestDist, ability, target = {entity=id, recovery=true, wanted=wanted, dest=dest}, d, bp, e
+						end
+					end
+				end
+			end
+		end
+	end
+	if not best then return false end
+	AAI_Towing.Lock(si)
+	best.state, best.until_ = "pickup", now + P.Towing_PickupTimeout
+	si.towJob, si.towStandby = best, nil
+	if best.gun then
+		local gun = AAI_C.GetSquadInfo(best.gun)
+		best.weapon = target and Entity_GetID(target)
+		gun.towCarrier = si.squadID
+		AAI_Towing.Lock(gun)
+		local cfg = profile(gun)
+		if best.from then
+			local own = AAI_C.GetSquadInfo(best.from)
+			if own and own.towTractor == si.squadID then own.towTractor = nil end
+		end
+		if cfg and not cfg.walk then gun.towTractor, si.towSupport = si.squadID, gun.squadID end
+		QueuedMovement_ClearForSquadID(gun.squadID)
+		LocalCommand_Squad(player, group(gun.squad), SCMD_Stop, false)
+	else
+		AAI_C_EntityPickUpInfo[team][best.entity] = {now, si.squadID, P.PickupRecrew_MinSafetyTeamWeapon, "tow"}
+	end
+	QueuedMovement_ClearForSquadID(si.squadID)
+	if best.gun then
+		-- A crewed gun is a squad member; the engine forbids adding it to an entity group.
+		local targetGroup = SGroup_CreateIfNotFound("aai_towing_target")
+		SGroup_Single(targetGroup, AAI_C.GetSquadInfo(best.gun).squad)
+		LocalCommand_SquadSquadAbility(player, group(squad), targetGroup, ability, false, false)
+	else
+		local eg = EGroup_CreateIfNotFound("aai_towing_target")
+		EGroup_Single(eg, target)
+		LocalCommand_SquadEntityAbility(player, group(squad), eg, ability, false, false)
+	end
+	log(si, "pickup", best)
+	return true
+end
+
+function AAI_Towing_OnInit()
+	AAI_Towing_Var = {recovered={}}
+end
+
+local fresh = {}
+for k, v in pairs(AAI_Towing) do fresh[k] = v end
+function AAI_Towing_OnGameRestore()
+	for k, v in pairs(fresh) do AAI_Towing[k] = v end
+	if not AAI_Towing_Var then AAI_Towing_Var = {recovered={}} end
+end
+Core_RegisterModule("AAI_Towing")

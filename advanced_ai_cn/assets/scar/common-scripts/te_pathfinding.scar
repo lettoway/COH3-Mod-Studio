@@ -1,0 +1,1120 @@
+
+local sqrt = math.sqrt
+local floor = math.floor
+local ceil = math.ceil
+local abs = math.abs
+local min = math.min
+local max = math.max
+
+local sqrt2 = sqrt(2)
+
+---@type integer
+local maxDimensions
+
+---@type integer[]
+local finalPath_x
+---@type integer[]
+local finalPath_y
+
+-- TE_Pathfind2D scratch, reused across calls. `pf_seen[i] == pf_run` marks a node scored by the
+-- current call, so nothing has to be cleared; pf_heap* is the open set as a min-heap on fScore.
+---@type number[]
+local pf_gScore
+---@type number[]
+local pf_fScore
+---@type integer[]
+local pf_cameFrom
+---@type integer[]
+local pf_seen
+---@type integer[]
+local pf_heapNode
+---@type number[]
+local pf_heapScore
+---@type integer
+local pf_scratchSize
+---@type integer
+local pf_run
+
+---@param data (number|false)[][]
+---@param x integer
+---@param y integer
+---@param maxSteps? integer
+---@return integer?, integer?
+function TE_PathfindClosestOpen(data, x, y, maxSteps)
+	if not maxSteps then maxSteps = 10 end
+	for xx=0,maxSteps do
+		local rowP, rowM = data[x+xx], data[x-xx]
+		for yy=0,maxSteps do
+			if rowP and rowP[y+yy] then
+				return x + xx, y + yy
+			elseif rowP and rowP[y-yy] then
+				return x + xx, y - yy
+			elseif rowM and rowM[y+yy] then
+				return x - xx, y + yy
+			elseif rowM and rowM[y-yy] then
+				return x - xx, y - yy
+			end
+		end
+	end
+end
+
+---Neighbour offsets in the order the eight-way search used to visit them, as dx, dy, step cost.
+---The order decides `cameFrom` when two neighbours offer the same gScore, so it is load-bearing.
+---Grouped by dx so the weight row can be cached across the three cells of a column.
+local pathfind2DOffsets = {
+	-1,-1, sqrt2,
+	-1, 0, 1.0,
+	-1, 1, sqrt2,
+	 0,-1, 1.0,
+	 0, 1, 1.0,
+	 1,-1, sqrt2,
+	 1, 0, 1.0,
+	 1, 1, sqrt2,
+}
+
+---Pathfind from start to goal. Uses A* algorithm. Requires 2D data.
+---@param dimensions integer
+---@param start_x integer
+---@param start_y integer
+---@param goal_x integer
+---@param goal_y integer
+---@param w? (number|false)[][] Custom weights. `false` values indicate non-passable cells
+---@param failureThreshold? number If we've traversed a certain number of steps, fail and early exit
+---@param heuresticMult? number
+---@param t_x? number[] Custom result table for x indices
+---@param t_y? number[] Custom result table for y indices
+---@return boolean, integer[]?, integer[]?, integer
+function TE_Pathfind2D(dimensions, start_x, start_y, goal_x, goal_y, w, failureThreshold, heuresticMult, t_x, t_y)
+	if t_x == nil then t_x = finalPath_x end
+	if t_y == nil then t_y = finalPath_y end
+	if heuresticMult == nil then heuresticMult = 1.0 end
+
+	if start_x == goal_x and start_y == goal_y then
+		return true, t_x, t_y, 0
+	end
+
+	local dimensionsDiv = 1.0 / dimensions
+	local dimensionsHeuristicsDiv = dimensionsDiv * heuresticMult
+
+	-- Expand dimensions if needed
+	if maxDimensions < dimensions then
+		for i=maxDimensions+1,dimensions do
+			finalPath_x[i] = 0
+			finalPath_y[i] = 0
+		end
+		maxDimensions = dimensions
+	end
+
+	-- Scratch grows to the largest grid seen and is never cleared: `seen[i] == run` is what
+	-- "node i has a gScore this call" means, so a call costs no allocation and no wipe.
+	local cellCount = dimensions * dimensions
+	if pf_scratchSize < cellCount then
+		for i=pf_scratchSize+1,cellCount do
+			pf_gScore[i] = 0.0
+			pf_fScore[i] = 0.0
+			pf_cameFrom[i] = 0
+			pf_seen[i] = 0
+		end
+		pf_scratchSize = cellCount
+	end
+	pf_run = pf_run + 1
+
+	local gScore, fScore, cameFrom, seen = pf_gScore, pf_fScore, pf_cameFrom, pf_seen
+	local heapNode, heapScore, offsets = pf_heapNode, pf_heapScore, pathfind2DOffsets
+	local run = pf_run
+
+	local startIndex = 1 + (start_x-1) * dimensions + (start_y-1)
+	gScore[startIndex] = 0.0
+	fScore[startIndex] = 0.0
+	cameFrom[startIndex] = 0
+	seen[startIndex] = run
+
+	-- Open set as a binary min-heap on fScore. A node improved after being pushed is pushed
+	-- again rather than repositioned, so a pop whose score no longer matches is stale.
+	local hn = 1
+	heapNode[1] = startIndex
+	heapScore[1] = 0.0
+
+	-- Fallback for a search that never reaches the goal: the node closest to it, taken in the
+	-- order nodes are first seen, which replaces the old scan over every scored node.
+	local diff_x = abs(goal_x-start_x)
+	local diff_y = abs(goal_y-start_y)
+	local diag = min(diff_x, diff_y)
+	local bestDist = (diag * sqrt2 + (max(diff_x, diff_y) - diag)) * dimensionsHeuristicsDiv
+	local best_x, best_y = start_x, start_y
+
+	local current_i
+	local current_x
+	local current_y
+	local goalReached = false
+	local stepsTotal = 0
+	while hn > 0 and (not failureThreshold or stepsTotal < failureThreshold) do
+		local current_n = heapNode[1]
+		local poppedScore = heapScore[1]
+		hn = hn - 1
+		if hn > 0 then
+			local node, score = heapNode[hn+1], heapScore[hn+1]
+			local pos = 1
+			while true do
+				local c = pos + pos
+				if c > hn then break end
+				if c < hn and heapScore[c+1] < heapScore[c] then c = c + 1 end
+				if heapScore[c] >= score then break end
+				heapNode[pos], heapScore[pos] = heapNode[c], heapScore[c]
+				pos = c
+			end
+			heapNode[pos], heapScore[pos] = node, score
+		end
+
+		if fScore[current_n] == poppedScore then
+			stepsTotal = stepsTotal + 1
+
+			current_x = floor((current_n-1) / dimensions)+1
+			current_y = current_n - (current_x-1) * dimensions
+			if current_x == goal_x and current_y == goal_y then
+				goalReached = true
+				break
+			end
+
+			-- 1 + (current_x-1)*dimensions + (current_y-1) is current_n for any decode, since
+			-- current_y was formed by subtracting the same term.
+			local base = gScore[current_n]
+			local prev_nx = -1
+			local wrow
+			for k=1,22,3 do
+				local nx = current_x + offsets[k]
+				if nx >= 1 and nx <= dimensions then
+					local ny = current_y + offsets[k+1]
+					if ny >= 1 and ny <= dimensions then
+						if nx ~= prev_nx then
+							prev_nx = nx
+							if w then wrow = w[nx] end
+						end
+						local weight = 0.0
+						if w then weight = wrow[ny] end
+						if weight ~= false then
+							local neighbor_i = 1 + (nx-1) * dimensions + (ny-1)
+							local tentative_gScore = base + offsets[k+2] - weight
+							local unseen = seen[neighbor_i] ~= run
+							if unseen or tentative_gScore < gScore[neighbor_i] then
+								seen[neighbor_i] = run
+								cameFrom[neighbor_i] = current_n
+								gScore[neighbor_i] = tentative_gScore
+
+								local n_diff_x = abs(goal_x-nx)
+								local n_diff_y = abs(goal_y-ny)
+								local n_diag = min(n_diff_x, n_diff_y)
+								local dist = (n_diag * sqrt2 + (max(n_diff_x, n_diff_y) - n_diag)) * dimensionsHeuristicsDiv
+								local f = tentative_gScore + dist
+								fScore[neighbor_i] = f
+
+								if unseen and dist < bestDist then
+									bestDist = dist
+									best_x = nx
+									best_y = ny
+								end
+
+								local c = hn + 1
+								hn = c
+								while c > 1 do
+									local pos = floor(c * 0.5)
+									if heapScore[pos] <= f then break end
+									heapNode[c], heapScore[c] = heapNode[pos], heapScore[pos]
+									c = pos
+								end
+								heapNode[c], heapScore[c] = neighbor_i, f
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	if not goalReached then
+		current_x = best_x
+		current_y = best_y
+	end
+
+	local n = 1
+	while true do
+		current_i = 1 + (current_x-1) * dimensions + (current_y-1)
+		t_x[n] = current_x
+		t_y[n] = current_y
+		-- The seen check is what stops a walk off the scored region reading a previous call's
+		-- cameFrom; the arrays are not cleared between calls.
+		if seen[current_i] == run and cameFrom[current_i] > 0 then
+			local cameFromVal = cameFrom[current_i]
+			current_x = floor((cameFromVal-1) / dimensions)+1
+			current_y = cameFromVal - (current_x-1) * dimensions
+			n = n + 1
+		else
+			break
+		end
+	end
+	for i=1,floor(n / 2) do
+		local other = n-i+1
+		t_x[i], t_x[other] = t_x[other], t_x[i]
+		t_y[i], t_y[other] = t_y[other], t_y[i]
+	end
+	return goalReached, t_x, t_y, n
+end
+
+---@param dimensions integer
+---@param w (number|false)[][] Weights. `false` values indicate non-passable cells/obstacles
+---@param threshold integer How many obstacle cells are needed for an obstacle to not be erased
+---@param passableValue? number | (fun(x,y): number) default 1.0
+---@return (number|false)[][]
+function TE_Pathfind2D_TrimSmallObstacles(dimensions, w, threshold, passableValue)
+	if not passableValue then passableValue = 1.0 end
+	local result = TEUtils.DeepCopy(w)
+	local passableIsFunction = type(passableValue) == 'function'
+	local seen = {}
+	-- The queue doubles as the component's cell list, so erasing needs no second table
+	-- and no decode: head walks it as a queue, 1..n is the whole component afterwards.
+	local queue_x, queue_y = {}, {}
+	for x=1,dimensions do
+		local col = w[x]
+		for y=1,dimensions do
+			local coord = (x-1)*dimensions + y-1
+			if not col[y] and not seen[coord] then
+				seen[coord] = true
+				queue_x[1], queue_y[1] = x, y
+				local n, head = 1, 1
+				while head <= n do
+					local cx, cy = queue_x[head], queue_y[head]
+					head = head + 1
+					if cx > 1 and not w[cx-1][cy] then
+						local i = (cx-2)*dimensions + cy-1
+						if not seen[i] then
+							seen[i] = true
+							n = n + 1
+							queue_x[n], queue_y[n] = cx-1, cy
+						end
+					end
+					if cx < dimensions and not w[cx+1][cy] then
+						local i = cx*dimensions + cy-1
+						if not seen[i] then
+							seen[i] = true
+							n = n + 1
+							queue_x[n], queue_y[n] = cx+1, cy
+						end
+					end
+					if cy > 1 and not w[cx][cy-1] then
+						local i = (cx-1)*dimensions + cy-2
+						if not seen[i] then
+							seen[i] = true
+							n = n + 1
+							queue_x[n], queue_y[n] = cx, cy-1
+						end
+					end
+					if cy < dimensions and not w[cx][cy+1] then
+						local i = (cx-1)*dimensions + cy
+						if not seen[i] then
+							seen[i] = true
+							n = n + 1
+							queue_x[n], queue_y[n] = cx, cy+1
+						end
+					end
+				end
+				if n < threshold then
+					for i=1,n do
+						local ex, ey = queue_x[i], queue_y[i]
+						if passableIsFunction then
+							result[ex][ey] = passableValue(ex, ey)
+						else
+							result[ex][ey] = passableValue
+						end
+					end
+				end
+			end
+		end
+	end
+	return result
+end
+
+---Get distance from obstacles for each cell
+---@param dimensions integer
+---@param w (number|false)[][] Weights. `false` values indicate non-passable cells/obstacles
+---@return integer[][]
+function TE_PathfindGetNodeObstacleDistances(dimensions, w)
+	---@type integer[][]
+	local result = {}
+
+	---@type integer[]
+	local openSet = {}
+	for x=1,dimensions do
+		result[x] = {}
+		for y=1,dimensions do
+			result[x][y] = -1
+			if not w[x][y] then
+				openSet[#openSet+1] = (x-1)*dimensions + y-1
+			end
+		end
+	end
+
+	local any = true
+	local curDistance = 0
+	while any do
+		any = false
+		for i=1,#openSet do
+			local val = openSet[i]
+			local x = floor(val / dimensions) + 1
+			local y = val - (x - 1) * dimensions + 1
+			result[x][y] = curDistance
+		end
+		---@type table<integer, true>
+		local nextSetCoords = {}
+		---@type integer[]
+		local nextSet = {}
+		for i=1,#openSet do
+			local val = openSet[i]
+			local x = floor(val / dimensions) + 1
+			local y = val - (x - 1) * dimensions + 1
+			if x > 1 and result[x-1][y] < 0 then
+				local coord = (x-2)*dimensions + y-1
+				if not nextSetCoords[coord] then
+					nextSetCoords[coord] = true
+					nextSet[#nextSet+1] = coord
+					any = true
+				end
+			end
+			if y > 1 and result[x][y-1] < 0 then
+				local coord = (x-1)*dimensions + y-2
+				if not nextSetCoords[coord] then
+					nextSetCoords[coord] = true
+					nextSet[#nextSet+1] = coord
+					any = true
+				end
+			end
+			if y < dimensions and result[x][y+1] < 0 then
+				local coord = (x-1)*dimensions + y
+				if not nextSetCoords[coord] then
+					nextSetCoords[coord] = true
+					nextSet[#nextSet+1] = coord
+					any = true
+				end
+			end
+			if x < dimensions and result[x+1][y] < 0 then
+				local coord = x*dimensions + y-1
+				if not nextSetCoords[coord] then
+					nextSetCoords[coord] = true
+					nextSet[#nextSet+1] = coord
+					any = true
+				end
+			end
+		end
+		curDistance = curDistance + 1
+		if curDistance == 1 then
+			for x=1,dimensions do
+				for y=1,dimensions do
+					if (x == 1 or x == dimensions or y == 1 or y == dimensions) and result[x][y] < 0 then
+						local coord = (x-1)*dimensions + y-1
+						if not nextSetCoords[coord] then
+							nextSetCoords[coord] = true
+							nextSet[#nextSet+1] = coord
+							any = true
+						end
+					end
+				end
+			end
+		end
+		openSet = nextSet
+	end
+
+	return result
+end
+
+local neighbours = {
+	-1, 0, 1,     -- 1 ( 0)
+	-1, 1, sqrt2, -- 4 ( 3)
+	 0, 1, 1,     -- 7 ( 6)
+	 1, 1, sqrt2, --10 ( 9)
+	 1, 0, 1,     --13 (12)
+	 1,-1, sqrt2, --16 (15)
+	 0,-1, 1,     --19 (18)
+	-1,-1, sqrt2, --22 (21)
+}
+
+---@param data (number|false)[][]
+---@param x integer
+---@param y integer
+---@param neighbourN integer
+---@returns number|false|nil
+local function getNeighbour(data, x, y, neighbourN)
+	local i = (neighbourN-1)*3 + 1
+	return (data[x+neighbours[i]] or {})[y+neighbours[i+1]]
+end
+
+---@param x integer
+---@param y integer
+---@param neighbourN integer
+---@returns integer, integer, number
+local function getNeighbourData(x, y, neighbourN)
+	local i = (neighbourN-1)*3 + 1
+	return x+neighbours[i], y+neighbours[i+1], neighbours[i+2]
+end
+
+---Calculates number of obstacle->passable transitions in the ordered circular sequence of neighbors
+---@param data (number|false)[][]
+---@param x integer
+---@param y integer
+---@returns integer
+local function get01TransitionCount(data, x, y)
+	local n = 0
+	for i=1,8 do
+		if not getNeighbour(data, x, y, i) and getNeighbour(data, x, y, i%8 + 1) then
+			n = n + 1
+		end
+	end
+	return n
+end
+
+---@param data (number|false)[][]
+---@param x integer
+---@param y integer
+---@returns integer
+local function getNeighbourCount(data, x, y)
+	local n = 0
+	for i=1,22,3 do
+		if (data[x+neighbours[i]] or {})[y+neighbours[i+1]] then
+			n = n + 1
+		end
+	end
+	return n
+end
+
+---@param data (number|false)[][]
+---@return (number|false)[][]
+function TE_GuoHallThin(data)
+	local r = TEUtils.DeepCopy(data)
+	local width = #data
+	local height = #data[1]
+	-- The 8 neighbours are read once per cell into locals, and the three rows once per column:
+	-- deletions are applied after the scan, so r does not change under it.
+	local del_x, del_y = {}, {}
+	local diff = true
+	while diff do
+		diff = false
+		for iter=1,2 do
+			local n_del = 0
+			for x=1,width do
+				local rowL = r[x-1]
+				local rowC = r[x]
+				local rowR = r[x+1]
+				for y=1,height do
+					if rowC[y] then
+						local ym, yp = y-1, y+1
+						-- neighbours 1..8, the same circular order the `neighbours` table lists
+						local n1 = rowL and rowL[y]
+						local n2 = rowL and rowL[yp]
+						local n3 = rowC[yp]
+						local n4 = rowR and rowR[yp]
+						local n5 = rowR and rowR[y]
+						local n6 = rowR and rowR[ym]
+						local n7 = rowC[ym]
+						local n8 = rowL and rowL[ym]
+
+						local transitions = 0
+						if not n1 and n2 then transitions = transitions + 1 end
+						if not n2 and n3 then transitions = transitions + 1 end
+						if not n3 and n4 then transitions = transitions + 1 end
+						if not n4 and n5 then transitions = transitions + 1 end
+						if not n5 and n6 then transitions = transitions + 1 end
+						if not n6 and n7 then transitions = transitions + 1 end
+						if not n7 and n8 then transitions = transitions + 1 end
+						if not n8 and n1 then transitions = transitions + 1 end
+
+						-- Deliberately not Guo-Hall's `1 <= N <= 6`. That gate erodes the spurs
+						-- TE_2DSkeletonAndDistancesToNodeGraph binds military points to and leaves
+						-- closed loops carrying no node: 3 -> 33 unbound points on the harness map.
+						if transitions == 1 and (n1 or n2 or n3 or n4 or n6) then
+							local cond
+							if iter == 1 then
+								cond = not (n1 or n2 or not n4) or not n3
+							else
+								cond = not (n5 or n6 or not n8) or not n7
+							end
+							if cond then
+								n_del = n_del + 1
+								del_x[n_del] = x
+								del_y[n_del] = y
+								diff = true
+							end
+						end
+					end
+				end
+			end
+			for i=1,n_del do
+				r[del_x[i]][del_y[i]] = false
+			end
+		end
+	end
+	return r
+end
+
+---@class TE_PathfindNodeConnection
+---@field node TE_PathfindNode
+---@field cost number
+---@field data any
+TE_PathfindNodeConnection = {
+	__skipsave = true,
+}
+
+---@param node TE_PathfindNode
+---@param cost number
+---@param data? any
+---@return TE_PathfindNodeConnection
+function TE_PathfindNodeConnection:new(node, cost, data)
+	local instance = {
+		node = node,
+		cost = cost,
+		data = data,
+		__index = self,
+	}
+	setmetatable(instance, instance)
+	return instance
+end
+
+---@class TE_PathfindNode
+---@field data any
+---@field connections TE_PathfindNodeConnection[]
+---@field cost number
+---@field component integer? connected-component id from TE_PathfindLabelComponents; stale once connections change
+TE_PathfindNode = {
+	__skipsave = true,
+}
+
+---@param data? any
+---@param cost? number
+---@param connections? TE_PathfindNode[]
+---@return TE_PathfindNode
+function TE_PathfindNode:new(data, cost, connections)
+	local instance = {
+		data = data,
+		cost = cost or 0.0,
+		connections = connections or {},
+		__index = self,
+	}
+	setmetatable(instance, instance)
+	return instance
+end
+
+---@class TE_PathfindNode_From2DDefaultInfo
+---@field x integer
+---@field y integer
+---@field distanceToObstacle integer
+TE_PathfindNode_From2DDefaultInfo = {
+	__skipsave = true,
+}
+
+---@param x integer
+---@param y integer
+---@param distanceToObstacle integer
+---@return TE_PathfindNode_From2DDefaultInfo
+function TE_PathfindNode_From2DDefaultInfo:new(x, y, distanceToObstacle)
+	local instance = {
+		x = x,
+		y = y,
+		distanceToObstacle = distanceToObstacle,
+		__index = self,
+	}
+	setmetatable(instance, instance)
+	return instance
+end
+
+---@class TE_PathfindNodeConnection_From2DDefaultInfo
+---@field cameFromx integer
+---@field cameFromy integer
+---@field averageDistanceToObstacle number
+---@field pathLen integer
+TE_PathfindNodeConnection_From2DDefaultInfo = {
+	__skipsave = true,
+}
+
+---@param cameFromx integer
+---@param cameFromy integer
+---@param averageDistanceToObstacle number
+---@param pathLen integer
+---@return TE_PathfindNodeConnection_From2DDefaultInfo
+function TE_PathfindNodeConnection_From2DDefaultInfo:new(cameFromx, cameFromy, averageDistanceToObstacle, pathLen)
+	local instance = {
+		cameFromx = cameFromx,
+		cameFromy = cameFromy,
+		averageDistanceToObstacle = averageDistanceToObstacle,
+		pathLen = pathLen,
+		__index = self,
+	}
+	setmetatable(instance, instance)
+	return instance
+end
+
+---@param dimensions integer
+---@param skeleton (number|false)[][] Use TE_GuoHallThin to get the skeleton
+---@param distances integer[][] Distance data from TE_PathfindGetNodeObstacleDistances
+---@param wantedAverageCost? number If set, break up long paths into multiple nodes as their costs exceed threshold
+---@return TE_PathfindNode[]
+function TE_2DSkeletonAndDistancesToNodeGraph(dimensions, skeleton, distances, wantedAverageCost)
+	if not wantedAverageCost then wantedAverageCost = math.huge end
+
+	---@type TE_PathfindNode[]
+	local result = {}
+
+	---@type table<integer, TE_PathfindNode>
+	local nodesByCoord = {}
+
+	-- Initial pass, detect dead ends and intersections
+	for x=1,dimensions do
+		for y=1,dimensions do
+			if skeleton[x][y] then
+				local transitionCount = get01TransitionCount(skeleton, x, y)
+				local neighbourCount = getNeighbourCount(skeleton, x, y)
+				-- 5, not 4: the count used to top out at 6 rather than 8, and a looser
+				-- threshold floods corridors with nodes and splits the graph.
+				if transitionCount == 1 or transitionCount > 2 or neighbourCount > 5 then
+					local existingNode = nil
+					local existingNodeNeighbourCount = 0
+					for i=1,#result do
+						local n = result[i]
+						if (x-n.data.x)^2 + (y-n.data.y)^2 < 3.0 then
+							existingNode = n
+							existingNodeNeighbourCount = getNeighbourCount(skeleton, n.data.x, n.data.y)
+							break
+						end
+					end
+					if existingNode then
+						if existingNodeNeighbourCount < neighbourCount then
+							existingNode.data.x = x
+							existingNode.data.y = y
+						end
+					else
+						local coord = (x-1)*dimensions + y-1
+						local node = TE_PathfindNode:new(TE_PathfindNode_From2DDefaultInfo:new(x, y, distances[x][y]))
+						result[#result+1] = node
+						nodesByCoord[coord] = node
+					end
+				end
+			end
+		end
+	end
+
+	---@type TE_PathfindNode[]
+	local extraResult = {}
+
+	local curChecked
+	local curStartNode
+	local curStartCoord
+	local pathArr = {}
+
+	---@param x integer
+	---@param y integer
+	---@param cost number
+	---@param stepCost number
+	local function traverseToIntersectionOrEnd(x, y, cost, stepCost)
+		pathArr[#pathArr+1] = {x, y, stepCost}
+		local coord = (x-1)*dimensions + y-1
+		curChecked[coord] = true
+		local reachedNode = nodesByCoord[coord]
+		if reachedNode then
+			local prevNode = curStartNode
+			local n = 0
+			local averageDistanceToObstacle = distances[pathArr[1][1]][pathArr[1][2]]
+			local curPath = {pathArr[1]}
+			local adjustedWantedAverageCost = cost / ceil(cost / wantedAverageCost)
+			local curCost = 0.0
+			for j=2,#pathArr do
+				n = n + 1
+				local curPathEntry = pathArr[j]
+				curPath[#curPath+1] = curPathEntry
+				local curPathEntryx = curPathEntry[1]
+				local curPathEntryy = curPathEntry[2]
+				curCost = curCost + curPathEntry[3]
+				local curPathDistanceToObstacle = (distances[curPathEntryx] or {})[curPathEntryy] or 0
+				averageDistanceToObstacle = averageDistanceToObstacle + curPathDistanceToObstacle
+				if curCost > adjustedWantedAverageCost or j == #pathArr then
+					averageDistanceToObstacle = averageDistanceToObstacle / max(1, n)
+					local nextNode
+					if j == #pathArr then
+						nextNode = reachedNode
+					else
+						nextNode = TE_PathfindNode:new(TE_PathfindNode_From2DDefaultInfo:new(curPathEntryx, curPathEntryy, curPathDistanceToObstacle))
+						extraResult[#extraResult+1] = nextNode
+					end
+					prevNode.connections[#prevNode.connections+1] = TE_PathfindNodeConnection:new(nextNode, curCost, TE_PathfindNodeConnection_From2DDefaultInfo:new(
+						pathArr[2][1], pathArr[2][2], averageDistanceToObstacle, #curPath))
+					nextNode.connections[#nextNode.connections+1] = TE_PathfindNodeConnection:new(prevNode, curCost, TE_PathfindNodeConnection_From2DDefaultInfo:new(
+						pathArr[#pathArr-1][1],pathArr[#pathArr-1][2], averageDistanceToObstacle, #curPath))
+					curPath = {curPath[#curPath]}
+					prevNode = nextNode
+					curCost = 0.0
+					n = 0
+				end
+			end
+		else
+			local foundNode = false
+			for j=1,8 do
+				local neighbourx, neighboury, neighbourCost = getNeighbourData(x, y, j)
+				local neighbourCoord = (neighbourx-1)*dimensions + neighboury-1
+				-- Stop at every node, even one an earlier walk from this start reached: walking past it
+				-- lays a second copy of the route beyond. The start is next to every first step, so it
+				-- ends a walk only as a loop back.
+				if nodesByCoord[neighbourCoord] and neighbourCoord ~= curStartCoord or #pathArr > 3 and neighbourCoord == curStartCoord then
+					traverseToIntersectionOrEnd(neighbourx, neighboury, cost + neighbourCost, neighbourCost)
+					foundNode = true
+					break
+				end
+			end
+			if not foundNode then
+				local prevPathEntry = pathArr[#pathArr-1]
+				for j=1,8 do
+					if getNeighbour(skeleton, x, y, j) then
+						local neighbourx, neighboury, neighbourCost = getNeighbourData(x, y, j)
+						local neighbourCoord = (neighbourx-1)*dimensions + neighboury-1
+						if not curChecked[neighbourCoord] and (neighbourx-prevPathEntry[1])^2+(neighboury-prevPathEntry[2])^2 > 1.1 then
+							traverseToIntersectionOrEnd(neighbourx, neighboury, cost + neighbourCost, neighbourCost)
+							break
+						end
+					end
+				end
+			end
+		end
+		pathArr[#pathArr] = nil
+	end
+
+	for i=1,#result do
+		curStartNode = result[i]
+		local data = curStartNode.data--[[@as TE_PathfindNode_From2DDefaultInfo]]
+		local x = data.x
+		local y = data.y
+		curStartCoord = (x-1)*dimensions + y-1
+		pathArr[#pathArr+1] = {x, y, 0.0}
+		curChecked = {[curStartCoord]=true}
+		for j=1,8 do
+			local nextNeighbourIndex = j%8+1
+			if not getNeighbour(skeleton, x, y, j) and getNeighbour(skeleton, x, y, nextNeighbourIndex) then
+				local neighbourx, neighboury, neighbourCost = getNeighbourData(x, y, nextNeighbourIndex)
+				local neighbourCoord = (neighbourx-1)*dimensions + neighboury-1
+				if not curChecked[neighbourCoord] then
+					local connectionExists = false
+					for k=1,#curStartNode.connections do
+						local connectionData = curStartNode.connections[k].data
+						if (connectionData.cameFromx - neighbourx)^2 + (connectionData.cameFromy - neighboury)^2 < 1.1 then
+							connectionExists = true
+							break
+						end
+					end
+					if not connectionExists then
+						traverseToIntersectionOrEnd(neighbourx, neighboury, neighbourCost, neighbourCost)
+					end
+				end
+			end
+		end
+		pathArr[#pathArr] = nil
+	end
+
+	for i=1,#extraResult do
+		result[#result+1] = extraResult[i]
+	end
+
+	TE_PathfindLabelComponents(result)
+	return result
+end
+
+---Label each node with its connected component, so TE_Pathfind rejects a pair in different
+---components without exhausting the start's component first. Connections are treated as
+---two-way, which is how TE_2DSkeletonAndDistancesToNodeGraph builds them. Rerun after any
+---change to connections.
+---@param nodes TE_PathfindNode[]
+---@return integer components
+function TE_PathfindLabelComponents(nodes)
+	for i=1,#nodes do
+		nodes[i].component = nil
+	end
+	local count = 0
+	local stack = {}
+	for i=1,#nodes do
+		local seed = nodes[i]
+		if not seed.component then
+			count = count + 1
+			seed.component = count
+			local n = 1
+			stack[1] = seed
+			while n > 0 do
+				local node = stack[n]
+				stack[n] = nil
+				n = n - 1
+				local connections = node.connections
+				for j=1,#connections do
+					local other = connections[j].node
+					if not other.component then
+						other.component = count
+						n = n + 1
+						stack[n] = other
+					end
+				end
+			end
+		end
+	end
+	return count
+end
+
+---@param nodes TE_PathfindNode[]
+---@param threshold number
+---@return TE_PathfindNode[], number[]
+function TE_PathfindGetChokepoints(nodes, threshold)
+	local resultNodes = {}
+	local resultDistances = {}
+	for i=1,#nodes do
+		local node = nodes[i]
+		local connections = node.connections
+		if #connections > 1 then
+			local nodeData = node.data--[[@as TE_PathfindNode_From2DDefaultInfo]]
+			local n = 1
+			local distance = nodeData.distanceToObstacle
+			for j=1,#connections do
+				local connection = connections[j]
+				local connectionData = connection.data--[[@as TE_PathfindNodeConnection_From2DDefaultInfo]]
+				distance = distance + connectionData.averageDistanceToObstacle*connectionData.pathLen
+				n = n + connectionData.pathLen
+			end
+			local avgDist = distance / n
+			if avgDist < threshold then
+				resultNodes[#resultNodes+1] = node
+				resultDistances[#resultDistances+1] = avgDist
+			end
+		end
+	end
+	return resultNodes, resultDistances
+end
+
+---@alias TE_PathfindHeurestic fun(a: TE_PathfindNode, b: TE_PathfindNode): number
+
+---Pathfind from start to goal. Uses A* algorithm.
+---@param start TE_PathfindNode Starting node for pathfinding
+---@param goal TE_PathfindNode
+---@param heuristic TE_PathfindHeurestic
+---@param failureThreshold? number If we've traversed a certain number of steps, fail and exit early
+---@return TE_PathfindNode[] path start first and goal last when found; `{}` when start == goal; otherwise a partial route from start that does not reach goal
+---@return boolean success true when the goal was reached, including start == goal; false when it is unreachable or the step cap ran out
+---@return number? score the route's estimated cost; nil when start == goal
+function TE_Pathfind(start, goal, heuristic, failureThreshold)
+	if start == goal then
+		return {}, true
+	end
+	if start.component and goal.component and start.component ~= goal.component then
+		return {start}, false
+	end
+
+	local gScore = {[start] = 0} -- Cost from start to current
+	local fScore = {[start] = heuristic(start, goal)} -- Estimated total cost from start through current to end
+	local cameFrom = {} -- Predecessor in the optimal path
+
+	local heap, indices, order = {start}, {[start] = 1}, {[start] = 1}
+	local serial = 1
+	local closedSet = {}
+	-- The old reverse otable walk used <=, so equal scores select the earliest insertion.
+	local function before(a, b)
+		return fScore[a] < fScore[b] or fScore[a] == fScore[b] and order[a] < order[b]
+	end
+
+	local found = false
+	local current
+	local stepsTotal = 0
+	while #heap > 0 and (not failureThreshold or stepsTotal < failureThreshold) do
+		stepsTotal = stepsTotal + 1
+		current = heap[1]
+		if current == goal then
+			found = true
+			break
+		end
+
+		local last = heap[#heap]
+		heap[#heap] = nil
+		indices[current] = nil
+		if #heap > 0 then
+			local pos = 1
+			while pos * 2 <= #heap do
+				local child = pos * 2
+				if child < #heap and before(heap[child + 1], heap[child]) then child = child + 1 end
+				if not before(heap[child], last) then break end
+				heap[pos] = heap[child]
+				indices[heap[pos]] = pos
+				pos = child
+			end
+			heap[pos], indices[last] = last, pos
+		end
+
+		closedSet[current] = true
+		for i = 1, #current.connections do
+			local connection = current.connections[i]
+			local node = connection.node
+			if not closedSet[node] then
+				local tentative_gScore = gScore[current] + connection.cost + node.cost
+				if not gScore[node] or tentative_gScore < gScore[node] then
+					cameFrom[node] = current
+					gScore[node] = tentative_gScore
+					fScore[node] = gScore[node] + heuristic(node, goal)
+					local pos = indices[node]
+					if not pos then
+						serial = serial + 1
+						order[node] = serial
+						pos = #heap + 1
+					end
+					while pos > 1 do
+						local parent = floor(pos / 2)
+						if not before(node, heap[parent]) then break end
+						heap[pos] = heap[parent]
+						indices[heap[pos]] = pos
+						pos = parent
+					end
+					heap[pos], indices[node] = node, pos
+				end
+			end
+		end
+	end
+
+	local score = fScore[current]
+	local finalPath = {current}
+	while cameFrom[current] do
+		current = cameFrom[current]
+		finalPath[#finalPath+1] = current
+	end
+	local n = #finalPath
+	for i = 1, floor(n / 2) do
+		finalPath[i], finalPath[n - i + 1] = finalPath[n - i + 1], finalPath[i]
+	end
+	return finalPath, found, score
+end
+
+---Every node's connections into it, for TE_PathfindToGoal: `incoming[v]` lists `{node = u, cost = c}`
+---for each connection u -> v of cost c, in the order the nodes and their connections come.
+---@param nodes TE_PathfindNode[]
+---@return table<TE_PathfindNode, {node: TE_PathfindNode, cost: number}[]>
+function TE_PathfindIncoming(nodes)
+	local incoming = {}
+	for i = 1, #nodes do
+		local u = nodes[i]
+		local connections = u.connections
+		for k = 1, #connections do
+			local connection = connections[k]
+			local v = connection.node
+			local list = incoming[v]
+			if not list then
+				list = {}
+				incoming[v] = list
+			end
+			list[#list + 1] = { node = u, cost = connection.cost }
+		end
+	end
+	return incoming
+end
+
+---The cheapest route from every node to one goal, by one search back from it (Dijkstra) at the
+---costs TE_Pathfind charges: a connection's cost plus the cost of the node it enters. Where
+---TE_Pathfind's heuristic overestimates it can settle for a longer route; this one never does.
+---Equal costs go to the earlier found, as in TE_Pathfind.
+---@param goal TE_PathfindNode
+---@param incoming table<TE_PathfindNode, {node: TE_PathfindNode, cost: number}[]> from TE_PathfindIncoming
+---@return table<TE_PathfindNode, number> cost each node's route cost to the goal; nil where none reaches it
+---@return table<TE_PathfindNode, TE_PathfindNode> nextOf each node's next node toward the goal; none for the goal
+function TE_PathfindToGoal(goal, incoming)
+	local cost, nextOf = { [goal] = 0.0 }, {}
+	local heap, indices, order = { goal }, { [goal] = 1 }, { [goal] = 1 }
+	local serial = 1
+	local done = {}
+	local function before(a, b)
+		return cost[a] < cost[b] or cost[a] == cost[b] and order[a] < order[b]
+	end
+	while #heap > 0 do
+		local current = heap[1]
+		local last = heap[#heap]
+		heap[#heap] = nil
+		indices[current] = nil
+		if #heap > 0 then
+			local pos = 1
+			while pos * 2 <= #heap do
+				local child = pos * 2
+				if child < #heap and before(heap[child + 1], heap[child]) then child = child + 1 end
+				if not before(heap[child], last) then break end
+				heap[pos] = heap[child]
+				indices[heap[pos]] = pos
+				pos = child
+			end
+			heap[pos], indices[last] = last, pos
+		end
+		done[current] = true
+		-- Entering `current` from a node before it costs the connection plus current's own cost.
+		local list = incoming[current]
+		if list then
+			local enter = cost[current] + current.cost
+			for k = 1, #list do
+				local entry = list[k]
+				local node = entry.node
+				if not done[node] then
+					local tentative = enter + entry.cost
+					if not cost[node] or tentative < cost[node] then
+						cost[node] = tentative
+						nextOf[node] = current
+						local pos = indices[node]
+						if not pos then
+							serial = serial + 1
+							order[node] = serial
+							pos = #heap + 1
+						end
+						while pos > 1 do
+							local parent = floor(pos / 2)
+							if not before(node, heap[parent]) then break end
+							heap[pos] = heap[parent]
+							indices[heap[pos]] = pos
+							pos = parent
+						end
+						heap[pos], indices[node] = node, pos
+					end
+				end
+			end
+		end
+	end
+	return cost, nextOf
+end
+
+---@param dimensions integer
+---@param w (number|false)[][]
+function TE_Pathfind2DGridPrint(dimensions, w)
+	for x=1,dimensions do
+		local str = ""
+		for y=1,dimensions do
+			if w[x][y] then
+				str = str.." "
+			else
+				str = str.."x"
+			end
+		end
+		print(str)
+	end
+end
+
+function TEPathfinding_Startup()
+	maxDimensions = 80
+
+	finalPath_x = TEUtils.PreallocateTable(maxDimensions, 0)
+	finalPath_y = TEUtils.PreallocateTable(maxDimensions, 0)
+
+	pf_gScore = {}
+	pf_fScore = {}
+	pf_cameFrom = {}
+	pf_seen = {}
+	pf_heapNode = {}
+	pf_heapScore = {}
+	pf_scratchSize = 0
+	pf_run = 0
+end
+
+function TEPathfinding_OnGameRestore()
+	TEPathfinding_Startup()
+end
+
+function TEPathfinding_OnInit()
+	TEPathfinding_Startup()
+end
+
+Core_RegisterModule("TEPathfinding")

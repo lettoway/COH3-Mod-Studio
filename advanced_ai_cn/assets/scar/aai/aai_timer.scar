@@ -1,0 +1,107 @@
+-- The match timer at the top of the screen, kept on the script's clock in a match that opened on
+-- the setup screen.
+--
+-- The stock timer (Relic's ui/ticket_ui.scar) shows the engine's elapsed time, which runs on through
+-- the setup's hold, while the script clock (World_GetGameTime, aai/aai_setup.scar) stands still
+-- during it and runs behind the engine's by its length after. So the ticket UI's XAML is patched as
+-- it is added: its timer text gains a twin bound to the script clock through the same converter,
+-- shown in its place whenever a match was held. Everything else about the timer -- the ShowGameTimer
+-- setting, its place, the replay and caster rules -- stays Relic's, and a match without a hold, or a
+-- ticket UI whose timer text no longer matches, keeps the stock one untouched.
+
+local floor = math.floor
+local sfind = string.find
+local ssub = string.sub
+
+AAI_Timer = {
+	__skipsave = true,
+	-- Keys in each player's scarModel, which the twin binds off the HUD model's LocalPlayer, so a
+	-- replay's watched player is covered too.
+	TimeKey = 'AAIMatchTime',
+	OnKey = 'AAIMatchTimeOn',
+	Interval = 0.25,
+}
+
+local stockText = 'Text="{Binding ElapsedTime, Converter={StaticResource TimeFormat}, Mode=OneWay}"'
+
+---The ticket UI's XAML with its timer text doubled: the stock one, hidden while the script clock is
+---in use, and a twin showing the script clock. Unchanged when the stock text is not found.
+---@param xaml string
+---@return string
+function AAI_Timer.Patch(xaml)
+	local s, e = sfind(xaml, stockText, 1, true)
+	if not s then return xaml end
+	local start, from = nil, 1
+	while true do
+		local a = sfind(xaml, '<TextBlock', from, true)
+		if not a or a > s then break end
+		start, from = a, a + 1
+	end
+	local close = sfind(xaml, '/>', e, true)
+	if not (start and close) then return xaml end
+	-- Everything of the element but its closing '/>'.
+	local body = ssub(xaml, start, close - 1)
+	local stock = body..' Visibility="{Binding LocalPlayer.ScarModel['..AAI_Timer.OnKey
+		..'], Converter={StaticResource InvBoolToVis}, FallbackValue=Visible}" />'
+	local twinBody = ssub(body, 1, s - start)..'Text="{Binding LocalPlayer.ScarModel['..AAI_Timer.TimeKey
+		..'], Converter={StaticResource TimeFormat}, Mode=OneWay}"'..ssub(body, e - start + 2)
+	local twin = twinBody..' Visibility="{Binding LocalPlayer.ScarModel['..AAI_Timer.OnKey
+		..'], Converter={StaticResource BoolToVis}, FallbackValue=Collapsed}" />'
+	return ssub(xaml, 1, start - 1)..'<Grid>'..stock..twin..'</Grid>'..ssub(xaml, close + 2)
+end
+
+-- The ticket UI builds itself from TicketUI_CreateUI at OnInit and again on a load; every build goes
+-- through the patch. Relic's function is kept, so its XAML is never copied here.
+local stockCreate = TicketUI_CreateUI
+if stockCreate then
+	function TicketUI_CreateUI()
+		local add = UI_AddChild
+		UI_AddChild = function(parent, kind, name, options)
+			if type(options) == 'table' and type(options.Xaml) == 'string' then
+				options.Xaml = AAI_Timer.Patch(options.Xaml)
+			end
+			return add(parent, kind, name, options)
+		end
+		local ok, err = pcall(stockCreate)
+		UI_AddChild = add
+		if not ok then error(err, 0) end
+	end
+end
+
+local shown = -1.0
+local shownOn = false
+
+---Writes the script clock, in whole seconds, into every player's model when it moves on. Every
+---player's, since a replay can watch any of them; the stock converter formats it.
+function AAI_Timer_Update()
+	local on = AAI_Setup.Deferred()
+	if not on and not shownOn then return end
+	local t = floor(World_GetGameTime()) + 0.0
+	if t == shown and on == shownOn then return end
+	shown, shownOn = t, on
+	for i = 1, World_GetPlayerCount() do
+		local entry = Core_GetPlayersTableEntry(World_GetPlayerAt(i))
+		if entry and entry.scarModel then
+			entry.scarModel[AAI_Timer.TimeKey] = t
+			entry.scarModel[AAI_Timer.OnKey] = on
+			UI_SetPlayerDataContext(entry.id, entry.scarModel)
+		end
+	end
+end
+
+local function start()
+	shown, shownOn = -1.0, false
+	if not Rule_Exists(AAI_Timer_Update) then
+		Rule_AddInterval(AAI_Timer_Update, AAI_Timer.Interval)
+	end
+end
+
+Core_RegisterModule("AAI_Timer")
+
+function AAI_Timer_OnInit()
+	start()
+end
+
+function AAI_Timer_OnGameRestore()
+	start()
+end

@@ -1,0 +1,1253 @@
+local eps = 0.005
+
+local max = math.max
+local min = math.min
+local sformat = string.format
+
+local EnemyTeamIndex = TEUtils.EnemyTeamIndex
+local TeamIndex = TEUtils.TeamIndex
+
+---@alias AAI_C_PurchaseSettingPriorityFunc fun(self: AAI_C_PurchaseSetting, baseRating: number, player: Player, builderSquad?: Squad): number, any?
+---@alias AAI_C_PurchaseSettingTargetFunc fun(self: AAI_C_PurchaseSetting, player: Player, builderSquad?: Squad, params?: any): Position|Squad|Entity|nil, Position?
+---@alias AAI_C_PurchaseSettingRequirementFunc fun(self: AAI_C_PurchaseSetting, player: Player): boolean, boolean?, any?
+---@alias AAI_C_PurchaseSettingBuilderSquadRequirementFunc fun(self: AAI_C_PurchaseSetting, squadInfo: AAI_SquadInfo): boolean
+
+---@class AAI_C_PurchaseTag : integer
+---@class AAI_C_PurchaseTagTable
+AAI_C_PurchaseTag = {
+	__skipsave = true,
+
+	---@type AAI_C_PurchaseTag
+	Offmap = 1,
+	---@type AAI_C_PurchaseTag
+	Offmap_Timed = 2,
+	---@type AAI_C_PurchaseTag
+	Offmap_Targeted = 3,
+	---@type AAI_C_PurchaseTag
+	Aggressive = 4,
+	---@type AAI_C_PurchaseTag
+	Defensive = 5,
+	---@type AAI_C_PurchaseTag
+	Economy = 6,
+	---@type AAI_C_PurchaseTag
+	Tech = 7,
+	---@type AAI_C_PurchaseTag
+	HMG = 8,
+	---@type AAI_C_PurchaseTag
+	ATGun = 9,
+	---@type AAI_C_PurchaseTag
+	Tank = 10,
+	---@type AAI_C_PurchaseTag
+	Indirect = 11,
+	---@type AAI_C_PurchaseTag
+	Mainline = 12,
+	---@type AAI_C_PurchaseTag
+	Emplacement = 13,
+	---@type AAI_C_PurchaseTag
+	Sniper = 14,
+	---@type AAI_C_PurchaseTag
+	Engineer = 15,
+	-- Assault troops and flamethrowers: rated up on a built-up middle (AAI_C.UrbanShare).
+	---@type AAI_C_PurchaseTag
+	CloseQuarters = 16,
+}
+
+---@class AAI_C_PurchaseSetting : class
+---@field towKind string? a towed gun's profile kind (AAI_Towing), "at" or "indirect"
+---@field towDepth number? its battlegroup depth, for the purchase floor
+---@field towPackage boolean? bought as a gun-and-tractor package
+---@field towTractor boolean? the squad bought to pull a gun, listed ahead of that squad's own purchase
+---@field towLogAt number? the next towing purchase sample is not before this
+---@field pbg AbilityPBG | SquadPBG | EntityPBG | UpgradePBG
+---@field basePriority number
+---@field ignoreProductionSizeLimit boolean
+---@field requirementFunc? AAI_C_PurchaseSettingRequirementFunc
+---@field classRating table<AAI_D_WeightType, number>
+---@field anticlassRating table<AAI_D_WeightType, number>
+---@field countDecayExp number
+---@field populationCheckSquadBP? SquadPBG
+---@field countPBG? (EntityPBG|SquadPBG)[]
+---@field commandCost integer
+---@field instant boolean
+---@field timeDecay number
+---@field timeMin number
+---@field timeMax number
+---@field saveDuration number? seconds the economy holds resources for this purchase once it is the saved choice; nil for Economy_CurChoiceMaxDuration
+---@field etaDecay number
+---@field lastCanBeBought boolean
+---@field lastRequirementFuncExtraResult? any
+---@field priorityFunc? AAI_C_PurchaseSettingPriorityFunc
+---@field ratingMult number the whole rating times this, last, after the artillery ceiling
+---@field builderSquads? table<string, true | AAI_C_PurchaseSettingBuilderSquadRequirementFunc>
+---@field retry boolean
+---@field isHMG boolean
+---@field lastHMGWant number? the machine-gun want in the last rating (HMGWant)
+---@field lastWallWant number? the wall want in the last rating (WallWant)
+---@field siteWant? fun(self: AAI_C_PurchaseSetting, player: Player): number a want from where it could be built
+---@field lastSiteWant number? the site want in the last rating (siteWant)
+---@field lastNeed number? an engineer squad's need in the last rating, 0..1 (EngineerNeed)
+---@field autobuildEBP EntityPBG? the structure an autobuild purchase raises (AAI_AutobuildPurchase)
+---@field lastLaneWant number? the lane rush in the last rating (LaneWant)
+---@field laneKey string|false|nil the name LaneWant matched this purchase by, false for none; nil before the first
+---@field fieldEBP string|false|nil the structure FieldCount also counts, false for none; nil before the first
+---@field fieldedIndirect number? FieldedIndirect's weight, once read
+---@field tractorNorm number? what tractorTechPriority scales by in place of basePriority
+---@field isATG boolean
+---@field isIndirect boolean
+---@field lastPriority number
+---@field lastSnareWorth number? the last rating's AAI_Snare.PurchaseWorth; nil before the first
+---@field lastSnareMult number? what the last rating multiplied its snare term by after the sum
+---@field lastSnareFunc number? a snare purchase's priority function's ratio, after over before
+---@field lastAT number[]? while the recorder is on, the rating's gain under each anti-tank shadow variant (AAI_Snare.variants); nil where none moves it
+---@field lastATFunc number? with lastAT, the priority function's ratio (after over before) folded into it; nil with no function
+---@field lastPriorityFuncExtraResult? any
+---@field lastPurchaseTime number[]
+---@field castSettleUntil number[] per player, when a player ability just cast can be judged to have taken; 0 none pending
+---@field castFailUntil number[] per player, until when a cast the engine did not take keeps this ability out of the draw
+---@field convertCheck boolean? a building conversion: judged by the converted-buildings count Economy_ConvertSettle after a buy
+---@field convertCountAt integer[] per player, the converted-buildings count when it was last bought
+---@field convertJudged number[] per player, the buy time already judged
+---@field castFailures integer[] per player, casts in a row the engine did not take
+---@field castSettle number? seconds this purchase sits out after a cast; nil for Economy_CastSettle
+---@field castNoJudge boolean? the settle is not followed by the recharge judgment (its own requirement says when it took)
+---@field lastDropTime number[] per player, when a save for this purchase last ran out; -1 never
+---@field lastSquadInfo? AAI_SquadInfo
+---@field lastEntity? EntityID
+---@field targetFunc? AAI_C_PurchaseSettingTargetFunc
+---@field constructAction? AAI_ConstructActionBase
+---@field tags AAI_C_PurchaseTag[]
+---@field targetParams table
+AAI_C_PurchaseSetting = {
+	__skipsave = true,
+
+	basePriority = 0.5,
+	ignoreProductionSizeLimit = false,
+	ratingMult = 1.0,
+	countDecayExp = 1.0,
+	timeDecay = 0.0,
+	timeMin = 0.0,
+	timeMax = 99999.0,
+	etaDecay = 0.00095,
+	commandCost = 0,
+	retry = true,
+	instant = false,
+	tags = {},
+	targetParams = {},
+}
+
+---@param o AAI_C_PurchaseSetting
+---@return AAI_C_PurchaseSetting
+function AAI_C_PurchaseSetting:new(o)
+	o.lastPriority = 0.0
+	o.lastPurchaseTime = TEUtils.PreallocateTable(World_GetPlayerCount(), -1.0)
+	o.lastDropTime = TEUtils.PreallocateTable(World_GetPlayerCount(), -1.0)
+	o.castSettleUntil = TEUtils.PreallocateTable(World_GetPlayerCount(), 0.0)
+	o.castFailUntil = TEUtils.PreallocateTable(World_GetPlayerCount(), 0.0)
+	o.convertCountAt = TEUtils.PreallocateTable(World_GetPlayerCount(), 0)
+	o.convertJudged = TEUtils.PreallocateTable(World_GetPlayerCount(), 0.0)
+	o.castFailures = TEUtils.PreallocateTable(World_GetPlayerCount(), 0)
+	o.countHeld = TEUtils.PreallocateTable(World_GetPlayerCount(), 0)
+	o.countHeldAt = TEUtils.PreallocateTable(World_GetPlayerCount(), -1)
+
+	if not o.countPBG then
+		local bpType = BP_GetType(o.pbg--[[@as PropertyBagGroup]])
+		if bpType == PBGTYPE_Squad or bpType == PBGTYPE_Entity then
+			o.countPBG = {o.pbg--[[@as SquadPBG]]}
+		end
+	end
+
+	if o.tags then
+		o.isHMG      = TEUtils.Index(o.tags, AAI_C_PurchaseTag.HMG     ) ~= nil
+		o.isATG      = TEUtils.Index(o.tags, AAI_C_PurchaseTag.ATGun   ) ~= nil
+		o.isIndirect = TEUtils.Index(o.tags, AAI_C_PurchaseTag.Indirect) ~= nil
+	else
+		o.isHMG      = false
+		o.isATG      = false
+		o.isIndirect = false
+	end
+
+	o.__index = self
+	setmetatable(o, o)
+
+	return o
+end
+
+---@param player Player
+---@return boolean
+function AAI_C_PurchaseSetting:CheckBuilderSquads(player)
+	if not self.builderSquads then
+		return true
+	end
+	local conditionalBuildSquads = {}
+	local playerIndex = World_GetPlayerIndex(player)
+	local freeCheck = AAI_Personality.Economy_BuilderFreeCheck
+	for bpName,condition in pairs(self.builderSquads) do
+		if scartype(condition) == ST_BOOLEAN and condition then
+			if freeCheck then
+				if (AAI_C.ArmyCounts(playerIndex).free[bpName] or 0) > 0 then
+					return true
+				end
+			elseif (AAI_D_Var.SBPCountCur[playerIndex][bpName] or 0) > 0 then
+				return true
+			end
+		else
+			conditionalBuildSquads[#conditionalBuildSquads+1] = bpName
+		end
+	end
+	if #conditionalBuildSquads > 0 then
+		local squads = Player_GetSquads(player)
+		for i=1,SGroup_CountSpawned(squads) do
+			local squad = SGroup_GetSpawnedSquadAt(squads, i)
+			local squadID = Squad_GetID(squad)
+			local bpName = BP_GetName(Squad_GetBlueprint(squad))
+			for j=1,#conditionalBuildSquads do
+				local conditionBPName = conditionalBuildSquads[j]
+				if conditionBPName == bpName then
+					local condition = self.builderSquads[conditionBPName] ---@as AAI_C_PurchaseSettingBuilderSquadRequirementFunc
+					local squadInfo = AAI_C.GetSquadInfo(squadID)
+					if squadInfo and (not freeCheck or AAI_C.BuilderFree(squadInfo, World_GetGameTime())) and condition(self, squadInfo) then
+						return true
+					end
+				end
+			end
+		end
+	end
+	--local bpName = BP_GetName(self.pbg)
+	--local pendingPurchases = AAI_C_PendingSquadBuildPurchases[playerIndex]
+	--for i=1,#pendingPurchases do
+	--	if BP_GetName(pendingPurchases[i].purchase.pbg) == bpName then
+	--		return false
+	--	end
+	--end
+	--print("[ai] Player "..playerIndex.." failed builder squads check for "..BP_GetName(self.pbg))
+	--TEUtils.DumpVar(self.builderSquads)
+	return false
+end
+
+---@param player Player
+---@return boolean canBeQueued Whether a purchase can be considered for purchasing at all
+---@return boolean? canBeBought Whether this purchase can be immediately bought, or we should way for a more opportune moment
+function AAI_C_PurchaseSetting:ValidateRequirement(player)
+	if self.lastSquadInfo and not AAI_Towing.KeepsTowing(self) and AAI_Towing.KeepTractor(self.lastSquadInfo) then
+		self.lastCanBeBought = false
+		return false, false
+	end
+	local lastEntity
+	if self.lastEntity then
+		lastEntity = Entity_FromID(self.lastEntity)
+	end
+	if self.isHMG and AAI_HMGMult < eps
+			or self.isATG and AAI_ATGMult < eps
+			or self.isIndirect and AAI_IndirectMult < eps
+			or lastEntity and Entity_HasProductionQueue(lastEntity) and Entity_GetProductionQueueSize(lastEntity) > 1 and not self.ignoreProductionSizeLimit
+			then
+		return false, false
+	end
+
+	-- A player ability the engine did not take (a spot it refuses, a command it drops) stays
+	-- ready, and the draw took it again every update: 168 of one player's 196 buys in a game.
+	local playerIndex = World_GetPlayerIndex(player)
+	local now = World_GetGameTime()
+	if self.castFailUntil[playerIndex] > now then return false, false end
+	-- A construction handed to a builder squad is not offered again for Economy_ConstructSettle:
+	-- a forward-base conversion that never completed was drawn and queued every two seconds,
+	-- 500 times in one match. A conversion waits out its judge below: each re-buy restarted its clock.
+	if self.constructAction and (self.lastPurchaseTime[playerIndex] or 0.0) > 0.0
+			and now - self.lastPurchaseTime[playerIndex] < (self.convertCheck and AAI_Personality.Economy_ConvertSettle
+				or AAI_Personality.Economy_ConstructSettle) then
+		return false, false
+	end
+	-- A building conversion that has converted nothing Economy_ConvertSettle after it was bought
+	-- failed like a cast the engine refused: the same doubling back-off (TASKING.md 91).
+	if self.convertCheck and (self.lastPurchaseTime[playerIndex] or 0.0) > 0.0
+			and self.convertJudged[playerIndex] ~= self.lastPurchaseTime[playerIndex]
+			and now - self.lastPurchaseTime[playerIndex] >= AAI_Personality.Economy_ConvertSettle then
+		self.convertJudged[playerIndex] = self.lastPurchaseTime[playerIndex]
+		if #AAI_D_Var.ConvertedBuildings[playerIndex] <= self.convertCountAt[playerIndex] then
+			self:CastFailed(player, "convert")
+			return false, false
+		end
+	end
+	local settle = self.castSettleUntil[playerIndex]
+	if settle > 0.0 then
+		if settle > now then return false, false end
+		self.castSettleUntil[playerIndex] = 0.0
+		if not self.castNoJudge and AAI_C.CheckAbilityRecharge(player, self.pbg--[[@as AbilityPBG]]) then
+			self:CastFailed(player, "nocast")
+			return false, false
+		end
+		self.castFailures[playerIndex] = 0
+	end
+
+	local canBeQueued = false
+	---@type boolean?
+	local canBeBought = false
+	local extraResult = nil
+
+	local populationRequirement = self:PopulationFits(player)
+
+	-- A structure whose construction requirements the player does not meet (the Resource Cache's Motor Platoon, an
+	-- observation post's tech) is refused by the engine without a word: its builder walked to the site for nothing.
+	local unbuildable = self.builderSquads and BP_GetType(self.pbg) == PBGTYPE_Entity
+		and not Player_CanConstruct(player, self.pbg--[[@as PropertyBagGroup]])
+	if not populationRequirement or unbuildable or not self:CheckBuilderSquads(player) then
+		canBeQueued = false
+		canBeBought = false
+	elseif AAI_BGPlan.Planned(self, player) then
+		-- The plan's next unit before its tree node is bought: saved for, as a squad from a building going up is.
+		canBeQueued = true
+		canBeBought = false
+	elseif not self.requirementFunc then
+		canBeQueued = true
+		canBeBought = true
+	else
+		canBeQueued, canBeBought, extraResult = self:requirementFunc(player)
+	end
+	if canBeBought ~= nil then
+		self.lastCanBeBought = canBeBought
+	else
+		self.lastCanBeBought = true
+	end
+	-- A squad from a building still going up: the engine refuses the order, and a refused order
+	-- still counted as held for Economy_PurchaseCountHoldSwaps, so the building's first real orders
+	-- went to whatever else rated. Saved for instead, and bought once the building stands. After
+	-- the requirements, or a tier's locked tanks were saved for while it went up.
+	if canBeQueued and lastEntity and AAI_EconomySetting("Economy_SaveForUnbuilt") and BP_GetType(self.pbg) == PBGTYPE_Squad
+			and (Entity_IsPlannedStructure(lastEntity) or Entity_GetBuildingProgress(lastEntity) < 1.0 - eps) then
+		self.lastCanBeBought = false
+	end
+	self.lastRequirementFuncExtraResult = extraResult
+	return canBeQueued, self.lastCanBeBought
+end
+
+---Whether `player`'s free population takes what this buys: `populationCheckSquadBP` when set, else a squad with the
+---population its production building adds (Economy_ProductionCostAdjust's popcap). The squad's own figure leaves
+---that out -- a towing halftrack's is the tractor's alone, not the gun's -- and the game refuses the order on it.
+---@param player Player
+---@return boolean
+function AAI_C_PurchaseSetting:PopulationFits(player)
+	if self.populationCheckSquadBP then
+		return TEUtils.VerifyPopulationRequirement(player, self.populationCheckSquadBP)
+	end
+	if BP_GetType(self.pbg) ~= PBGTYPE_Squad then return true end
+	local name = BP_GetName(self.pbg--[[@as SquadPBG]])
+	local adj = AAI_Personality.Economy_ProductionCostAdjust[name]
+	return Player_GetMaxPopulation(player, CT_Personnel) - Player_GetCurrentPopulation(player, CT_Personnel)
+		>= BP_GetSquadBlueprintTotalPopulation(name, player) + (adj and adj.popcap or 0.0)
+end
+
+---What a lobby usage setting (machine guns, anti-tank guns, indirect fire; 1 = 100%) multiplies a purchase's rating
+---by: the setting itself from 100% up, its 0.35th power below, so that halving it still leaves the unit in the draws.
+---@param mult number
+---@return number
+function AAI_C_PurchaseSetting.UsageFactor(mult)
+	if mult >= 1.0 then return mult end
+	return TEUtils.ExpScale(mult, 0.35)
+end
+
+---@param player Player
+---@return table<ResourceName, number>
+function AAI_C_PurchaseSetting:GetCost(player)
+	local bpType = BP_GetType(self.pbg--[[@as PropertyBagGroup]])
+	local result
+	if bpType == PBGTYPE_Upgrade then
+		result = Player_GetUpgradeBPCost(player, self.pbg--[[@as UpgradePBG]])
+	elseif bpType == PBGTYPE_Squad then
+		result = Player_GetSquadBPCost(player, self.pbg--[[@as SquadPBG]])
+		-- The production building's own surcharge or discount, which the call above does not see.
+		local adj = AAI_Personality.Economy_ProductionCostAdjust[BP_GetName(self.pbg--[[@as SquadPBG]])]
+		if adj then
+			result.manpower = result.manpower + (adj.manpower or 0.0)
+			result.fuel = result.fuel + (adj.fuel or 0.0)
+			result.munition = result.munition + (adj.munition or 0.0)
+			if result.popcap and adj.popcap then result.popcap = result.popcap + adj.popcap end
+		end
+	elseif bpType == PBGTYPE_Entity then
+		result = Player_GetEntityBPCost(player, self.pbg--[[@as EntityPBG]])
+	else
+		result = Player_GetAbilityBPCost(player, self.pbg--[[@as AbilityPBG]])
+	end
+	result.command = result.command + self.commandCost
+	return result
+end
+
+---The blueprint names a pending build counts under for this setting: its own and every countPBG
+---alias. Its own is not always among the aliases (the anti-tank bunker counts the squad it spawns).
+---@return table<string, boolean>
+function AAI_C_PurchaseSetting:CountNames()
+	local names = rawget(self, "countNames")
+	if not names then
+		names = { [BP_GetName(self.pbg)] = true }
+		local aliases = self.countPBG or {}
+		for i=1,#aliases do
+			names[BP_GetName(aliases[i])] = true
+		end
+		self.countNames = names
+	end
+	return names
+end
+
+---`count`, with this purchase's latest buy kept in it until the squad tally has been rebuilt over it:
+---AAI_D fills one buffer while the other is read, so a buy made mid-fill was lost at the swap and the
+---same purchase drawn again at its full rating. Held for Economy_PurchaseCountHoldSwaps swaps.
+---@param playerIndex integer
+---@param count integer
+---@return integer
+function AAI_C_PurchaseSetting:HeldCount(playerIndex, count)
+	local at = self.countHeldAt and self.countHeldAt[playerIndex] or -1
+	if at >= 0 and (AAI_D_Var.Swaps or 0) - at < AAI_Personality.Economy_PurchaseCountHoldSwaps then
+		return max(count, self.countHeld[playerIndex])
+	end
+	return count
+end
+
+---Queued builder purchases that count toward this setting, each once.
+---@param playerIndex integer
+---@return integer
+function AAI_C_PurchaseSetting:PendingCount(playerIndex)
+	local names = self:CountNames()
+	local pendingPurchases = AAI_C_PendingSquadBuildPurchases[playerIndex]
+	local n = 0
+	for i=1,#pendingPurchases do
+		if names[BP_GetName(pendingPurchases[i].purchase.pbg)] then
+			n = n + 1
+		end
+	end
+	return n
+end
+
+---What this setting has standing for its count: its countPBG, or for a structure counted by the squad it fields --
+---an emplacement counted by its crew -- the structure itself where it stands without one, half built.
+---@param playerIndex integer
+---@return integer
+function AAI_C_PurchaseSetting:FieldCount(playerIndex)
+	local n = AAI_D.CalcPBGCount(playerIndex, self.countPBG)
+	local structure = rawget(self, "fieldEBP")
+	if structure == nil then
+		structure = BP_GetType(self.pbg--[[@as PropertyBagGroup]]) == PBGTYPE_Entity and BP_GetName(self.pbg) or false
+		self.fieldEBP = structure
+	end
+	if structure then n = max(n, AAI_D_Var.EBPCountCur[playerIndex][structure] or 0) end
+	return n
+end
+
+---What a purchase limit counts against: everything standing (FieldCount) and everything queued with a builder.
+---@param playerIndex integer
+---@return integer
+function AAI_C_PurchaseSetting:LimitCount(playerIndex)
+	return self:FieldCount(playerIndex) + self:PendingCount(playerIndex)
+end
+
+---The Indirect weight this setting's pieces carry once fielded, as AAI_D declares it for the squad it counts or for
+---itself: what a piece still under way adds to the team.
+---@return number
+function AAI_C_PurchaseSetting:FieldedIndirect()
+	local w = rawget(self, "fieldedIndirect")
+	if w == nil then
+		w = 0.0
+		local names = { BP_GetName(self.pbg) }
+		local counted = self.countPBG or {}
+		for i = 1, #counted do names[#names + 1] = BP_GetName(counted[i]) end
+		for i = 1, #names do
+			local s = AAI_D_Settings.SquadSettings[names[i]] or AAI_D_Settings.EntitySettings[names[i]]
+			local v = s and s[AAI_D_WeightType.Indirect]
+			if type(v) == "table" then v = v[1] end
+			if type(v) == "number" and v > w then w = v end
+		end
+		self.fieldedIndirect = w
+	end
+	return w
+end
+
+---The Indirect weight of this setting's pieces under way on the team, which its weights do not hold yet: queued with
+---a builder, or a structure standing half built before its crew.
+---@param teamIndex integer
+---@return number
+function AAI_C_PurchaseSetting:UnderWayIndirect(teamIndex)
+	if not self.countPBG then return 0.0 end
+	local w = self:FieldedIndirect()
+	if w <= 0.0 then return 0.0 end
+	local n = 0
+	for i = 1, World_GetPlayerCount() do
+		local p = World_GetPlayerAt(i)
+		if TeamIndex(p) == teamIndex then
+			local pi = World_GetPlayerIndex(p)
+			n = n + self:PendingCount(pi) + self:FieldCount(pi) - AAI_D.CalcPBGCount(pi, self.countPBG)
+		end
+	end
+	return n * w
+end
+
+---A rating's normaliser: one over the largest class or anticlass weight on the field.
+---@param teamWeights number[]
+---@param enemyTeamWeights number[]
+---@param wm number[] Economy_WeightMultipliers
+---@param classMultipliers number[]
+---@param anticlassMultipliers number[]
+---@return number
+local function classRatingDiv(teamWeights, enemyTeamWeights, wm, classMultipliers, anticlassMultipliers)
+	local maxClassRating = 0.05
+	for w=1,AAI_D_WeightType.Count do
+		local teamWeight = teamWeights[w] * classMultipliers[w] * wm[w]
+		if teamWeight > maxClassRating then maxClassRating = teamWeight end
+		local enemyWeight = enemyTeamWeights[w] * anticlassMultipliers[w] * wm[w]
+		if enemyWeight > maxClassRating then maxClassRating = enemyWeight end
+	end
+	return 1.0 / maxClassRating
+end
+
+---The squad a purchase buys, as the economy expects it once fielded (AAI_DPS.ExpectedWeights): its
+---CloseQuarters and Standoff, or nil when it buys no squad the DPS table prices. Kept on the purchase.
+---@param self AAI_C_PurchaseSetting
+---@return number? closeQuarters
+---@return number? standoff
+local function squadKindWeights(self)
+	local c = rawget(self, "kindWeights")
+	if c == nil then
+		c = false
+		local names = {}
+		local ok, name = pcall(BP_GetName, self.pbg)
+		if ok and name then names[1] = name end
+		local counted = rawget(self, "countPBG")
+		if type(counted) == "table" and counted[1] then
+			local ok2, n2 = pcall(BP_GetName, counted[1])
+			if ok2 and n2 then names[#names + 1] = n2 end
+		end
+		for i = 1, #names do
+			local cq, so = AAI_DPS.ExpectedWeights(names[i])
+			if cq then
+				c = { cq, so }
+				break
+			end
+		end
+		rawset(self, "kindWeights", c)
+	end
+	if not c then return nil end
+	return c[1], c[2]
+end
+
+---The anticlass terms every squad purchase gets from what it is, beside its own rows: a squad that wants
+---to close in rates up against an army that can be rushed and down against one that stands off more than it
+---closes in; a squad that stands off rates up against what is dug in or standing off more than closing in.
+---@return number
+local function kindAnticlass(self, enemyTeamWeights, maxClassRatingDiv, wm, anticlassMultipliers)
+	local cq, so = squadKindWeights(self)
+	if not cq then return 0.0 end
+	local P = AAI_Personality
+	local W = AAI_D_WeightType
+	local function enemy(t) return enemyTeamWeights[t] * wm[t] * maxClassRatingDiv * anticlassMultipliers[t] end
+	local wantClose = max(0.0, min(1.0, (cq - so) / P.Assault_CQWantFull))
+	local standsOff = max(0.0, min(1.0, (so - cq) / P.Economy_StandoffFull))
+	-- Every army stands off at range and most of it closes in too, so its Standoff alone is near the largest
+	-- weight on the field all game: read as it was, it put a sniper above the line infantry it supports.
+	local leansOff = max(0.0, enemy(W.Standoff) - enemy(W.CloseQuarters))
+	return wantClose * (P.Economy_CQVsRushable * enemy(W.Rushable) - P.Economy_CQVsStandoff * leansOff)
+		+ standsOff * P.Economy_StandoffVsDugIn * (enemy(W.Stationary) + leansOff)
+end
+
+---A rating's class and anticlass sums: each weight the purchase rates, normalised, through its
+---weight function. The recorder's shadow rating runs this again on other totals, so a weight
+---function must only read: no Rand, no cache it refreshes, nothing it writes.
+---@param self AAI_C_PurchaseSetting
+---@param player Player
+---@param resources table<ResourceName, number>
+---@param cost table<ResourceName, number>
+---@param etaMult number
+---@param teamWeights number[]
+---@param enemyTeamWeights number[]
+---@param maxClassRatingDiv number
+---@param wm number[]
+---@param classMultipliers number[]
+---@param anticlassMultipliers number[]
+---@param classFn table<AAI_D_WeightType, AAI_C_PurchaseSetting_WeightFn>
+---@param anticlassFn table<AAI_D_WeightType, AAI_C_PurchaseSetting_WeightFn>
+---@return number classPriority
+---@return number anticlassPriority
+local function classSums(self, player, resources, cost, etaMult, teamWeights, enemyTeamWeights, maxClassRatingDiv,
+		wm, classMultipliers, anticlassMultipliers, classFn, anticlassFn)
+	local classPriority = 0.0
+	local anticlassPriority = 0.0
+	if self.classRating then
+		--print("        calculating classRating")
+		for w=1,#self.classRating do
+			local wMult = self.classRating[w]
+			if wMult then
+				local wResult = teamWeights[w] * wm[w] * maxClassRatingDiv * wMult * classMultipliers[w]
+				--print(sformat("           %s: %.2f * %.2f * %.2f * %.2f => %.2f", AAI_D_WeightTypeToString(w), teamWeights[w], maxClassRatingDiv, classMultipliers[w], wMult, wResult))
+				local fn = classFn[w]
+				if fn then wResult = fn(wResult, maxClassRatingDiv, self, player, resources, cost, etaMult) end
+				classPriority = classPriority + wResult
+			end
+		end
+		--print(sformat("        classPriority: %.2f", classPriority* AAI_Personality.Economy_ClassRatingMult))
+	end
+	if self.anticlassRating then
+		--print("        calculating anticlassRating")
+		for w=1,#self.anticlassRating do
+			local wMult = self.anticlassRating[w]
+			if wMult then
+				local wResult = enemyTeamWeights[w] * wm[w] * maxClassRatingDiv * wMult * anticlassMultipliers[w]
+				--print(sformat("           %s: %.2f * %.2f * %.2f * %.2f => %.2f", AAI_D_WeightTypeToString(w), enemyTeamWeights[w], maxClassRatingDiv, anticlassMultipliers[w], wMult, wResult))
+				local fn = anticlassFn[w]
+				if fn then wResult = fn(wResult, maxClassRatingDiv, self, player, resources, cost, etaMult) end
+				anticlassPriority = anticlassPriority + wResult
+			end
+		end
+		--print(sformat("        anticlassPriority: %.2f", anticlassPriority * AAI_Personality.Economy_AnticlassRatingMult))
+	end
+	anticlassPriority = anticlassPriority + kindAnticlass(self, enemyTeamWeights, maxClassRatingDiv, wm, anticlassMultipliers)
+	return classPriority, anticlassPriority
+end
+
+---The recorder's shadow rating: what the rating's parenthesis would gain under each of
+---AAI_Snare.variants (the new anti-tank measure at three values of Economy_ATPerEnemyArmor, and one
+---with the enemy's floor at our share), every other term held. Written into the purchase's own
+---`lastAT`; nil where no variant moves anything -- a purchase rating neither AntiTank nor Armor while
+---the normaliser stays put. The totals and weight functions are read under AAI_Snare.shadow, which
+---is cleared again before this returns, whatever happens.
+---@return number[]?
+local function atShadow(self, player, resources, cost, etaMult, team, enemyTeam, classPriority, anticlassPriority,
+		maxClassRatingDiv, wm, classMultipliers, anticlassMultipliers, classFn, anticlassFn)
+	local S = AAI_Snare
+	local W = AAI_D_WeightType
+	local cr, ar = self.classRating, self.anticlassRating
+	local touches = cr and (cr[W.AntiTank] or cr[W.Armor]) or ar and (ar[W.AntiTank] or ar[W.Armor])
+	local out = rawget(self, "lastAT") or {}
+	local moved = false
+	local ok, err = pcall(function()
+		local classMult = AAI_Personality.Economy_ClassRatingMult
+		local anticlassMult = AAI_Personality.Economy_AnticlassRatingMult
+		for k = 1, #S.variants do
+			S.shadow = S.variants[k]
+			local tw = S.EconomyWeights(team, false, "new", S.shadowEcon[team])
+			local ew = S.EconomyWeights(enemyTeam, true, "new", S.shadowEcon[enemyTeam])
+			local div = classRatingDiv(tw, ew, wm, classMultipliers, anticlassMultipliers)
+			local c, a = classPriority, anticlassPriority
+			if touches or div ~= maxClassRatingDiv then
+				c, a = classSums(self, player, resources, cost, etaMult, tw, ew, div,
+					wm, classMultipliers, anticlassMultipliers, classFn, anticlassFn)
+			end
+			local d = (c - classPriority) * classMult + (a - anticlassPriority) * anticlassMult
+			-- A rounding step is no gain: (AntiTank - floor) + floor can miss AntiTank by one.
+			if d > 1e-9 or d < -1e-9 then moved = true end
+			out[k] = d
+		end
+	end)
+	S.shadow = nil
+	if not ok then error(err, 0) end
+	return moved and out or nil
+end
+
+---This purchase's rating values for a player: its own, or its race's Economy_ClassicPurchases entry
+---in their place while Economy_ClassicComposition is on.
+---@param player Player
+---@return number basePriority
+---@return number timeDecay
+---@return number timeMin
+---@return number timeMax
+---@return number countDecayExp
+---@return number ratingMult
+function AAI_C_PurchaseSetting:RatingValues(player)
+	local basePriority, timeDecay, timeMin, timeMax = self.basePriority, self.timeDecay, self.timeMin, self.timeMax
+	local countDecayExp, ratingMult = self.countDecayExp, self.ratingMult
+	if AAI_Personality.Economy_ClassicComposition then
+		local byRace = AAI_Personality.Economy_ClassicPurchases[BP_GetName(Player_GetRace(player))]
+		if byRace then
+			local name = rawget(self, "bpName")
+			if not name then
+				name = BP_GetName(self.pbg)
+				rawset(self, "bpName", name)
+			end
+			local v = byRace[name]
+			if v then
+				basePriority, timeDecay = v.basePriority or basePriority, v.timeDecay or timeDecay
+				timeMin, timeMax = v.timeMin or timeMin, v.timeMax or timeMax
+				countDecayExp, ratingMult = v.countDecayExp or countDecayExp, v.ratingMult or ratingMult
+			end
+		end
+	end
+	if self.targetParams and self.targetParams.front then
+		countDecayExp = countDecayExp * AAI_Personality.Economy_FrontEmplacementCountScale
+	end
+	return basePriority, timeDecay, timeMin, timeMax, countDecayExp, ratingMult
+end
+
+---What an anti-tank gun's count decay exponent is multiplied by: 1 + Economy_ATGunCountBoost times the
+---share of Economy_ATGunArmorPerGun per gun, the one rated included, the enemy's armour falls short of.
+---@param enemyArmor number the enemy team's Armor weight as the economy reads it
+---@param count number this purchase's own count
+---@return number
+function AAI_C_PurchaseSetting:ATGunCountScale(enemyArmor, count)
+	local P = AAI_Personality
+	if not self.isATG or count <= 0 or P.Economy_ATGunCountBoost <= 0.0 then return 1.0 end
+	local cover = enemyArmor / max(eps, P.Economy_ATGunArmorPerGun * (count + 1))
+	return 1.0 + P.Economy_ATGunCountBoost * max(0.0, 1.0 - cover)
+end
+
+---A machine gun's want: Economy_HMGWant, ramped in over Economy_HMGWantFrom..Full, times the share
+---of Economy_HMGPerInfantry machine guns per infantry squad the army is short of.
+---@param playerIndex integer
+---@param count number this purchase's own count, the one its count decay reads
+---@return number
+function AAI_C_PurchaseSetting:HMGWant(playerIndex, count)
+	local P = AAI_Personality
+	local w = P.Economy_HMGWant
+	if not self.isHMG or w <= 0.0 or BP_GetType(self.pbg) ~= PBGTYPE_Squad then return 0.0 end
+	local from, full = P.Economy_HMGWantFrom, P.Economy_HMGWantFull
+	local ramp = min(1.0, max(0.0, (World_GetGameTime() - from) / max(1.0, full - from)))
+	if ramp <= 0.0 then return 0.0 end
+	local army = AAI_C.ArmyCounts(playerIndex)
+	local target = P.Economy_HMGPerInfantry * army.inf
+	if target <= 0.0 then return 0.0 end
+	return w * ramp * max(0.0, 1.0 - max(count, army.mg) / target)
+end
+
+---What answering the enemy's static positions is worth to an indirect piece (Economy_IndirectWallWant): the team's
+---indirect fire short of its share of them (AAI_C.IndirectWallGap), times how large they stand against the enemy's
+---army (its Stationary weight over its Base, in full at Economy_IndirectWallFull), times the piece's own answer to
+---them (its Stationary anticlass rating, in full at Economy_IndirectWallAnswerFull). Nothing for anything else.
+---@param player Player
+---@return number
+function AAI_C_PurchaseSetting:WallWant(player)
+	local P = AAI_Personality
+	local w = P.Economy_IndirectWallWant
+	if w <= 0.0 or not self.isIndirect then return 0.0 end
+	local answers = self.anticlassRating
+	local answer = answers and answers[AAI_D_WeightType.Stationary] or 0.0
+	if answer <= 0.0 then return 0.0 end
+	local team = TEUtils.TeamIndex(player)
+	local tw = AAI_D_Var.TeamTotalWeights
+	local enemy = tw and tw[TEUtils.EnemyTeamIndex(team)]
+	if not enemy then return 0.0 end
+	local base = enemy[AAI_D_WeightType.Base] or 0.0
+	if base <= 1.0 then return 0.0 end
+	local size = min(1.0, max(0.0, enemy[AAI_D_WeightType.Stationary] or 0.0) / base / max(0.001, P.Economy_IndirectWallFull))
+	if size <= 0.0 then return 0.0 end
+	return w * AAI_C.IndirectWallGap(team, self:UnderWayIndirect(team)) * size
+		* min(1.0, answer / max(0.001, P.Economy_IndirectWallAnswerFull))
+end
+
+---Economy_LaneArtillery read once: piece names to their entry, step names to the step lists that name them, and
+---the pieces' blueprints for the count.
+---@type {pieces: table<string, integer>, steps: table<string, table[]>, bps: PropertyBagGroup[]}?
+local laneIndex = nil
+local function laneRead()
+	if laneIndex then return laneIndex end
+	local list = AAI_Personality.Economy_LaneArtillery or {}
+	local pieces, steps, bps = {}, {}, {}
+	for i = 1, #list do
+		local entry = list[i]
+		pieces[BP_GetName(entry[1])] = i
+		bps[#bps + 1] = entry[1]
+		local path = entry[2] or {}
+		for j = 1, #path do
+			local ways = path[j]
+			for k = 1, #ways do
+				local name = BP_GetName(ways[k])
+				local at = steps[name] or {}
+				at[#at + 1] = ways
+				steps[name] = at
+			end
+		end
+	end
+	laneIndex = { pieces = pieces, steps = steps, bps = bps }
+	return laneIndex
+end
+
+---@param playerIndex integer
+---@param player Player
+---@param bp PropertyBagGroup a structure or a research
+---@return boolean
+local function laneOwned(playerIndex, player, bp)
+	if BP_GetType(bp) == PBGTYPE_Upgrade then return Player_HasUpgrade(player, bp--[[@as UpgradePBG]]) end
+	return (AAI_D_Var.EBPCountCur[playerIndex][BP_GetName(bp)] or 0) > 0
+end
+
+---The name a purchase is matched to the lane list by -- its own blueprint, or its countPBG for a call-in -- and false
+---for none; cached on the purchase.
+---@param purchase AAI_C_PurchaseSetting
+---@param lane {pieces: table<string, integer>, steps: table<string, table[]>}
+---@return string|false
+local function laneKeyOf(purchase, lane)
+	local key = rawget(purchase, "laneKey")
+	if key == nil then
+		key = BP_GetName(purchase.autobuildEBP or purchase.pbg)
+		if not lane.pieces[key] and not lane.steps[key] then
+			key = false
+			local counted = purchase.countPBG
+			if counted then
+				for i = 1, #counted do
+					local name = BP_GetName(counted[i])
+					if lane.pieces[name] then key = name break end
+				end
+			end
+		end
+		purchase.laneKey = key
+	end
+	return key
+end
+
+---The team's shortfall of the listed long-range artillery, 0..1: 1 less the pieces its players field -- a listed
+---structure from when it is placed, half built -- or have queued with a builder, over Economy_LanePerPlayer a player.
+---@param teamIndex integer
+---@return number
+function AAI_C_PurchaseSetting.LaneShortfall(teamIndex)
+	local per = AAI_Personality.Economy_LanePerPlayer
+	if per <= 0.0 then return 0.0 end
+	local lane = laneRead()
+	local have, players = 0, 0
+	for i = 1, World_GetPlayerCount() do
+		local p = World_GetPlayerAt(i)
+		if TeamIndex(p) == teamIndex then
+			local pi = World_GetPlayerIndex(p)
+			players = players + 1
+			have = have + AAI_D.CalcPBGCount(pi, lane.bps)
+			local queued = AAI_C_PendingSquadBuildPurchases and AAI_C_PendingSquadBuildPurchases[pi] or {}
+			for j = 1, #queued do
+				local key = laneKeyOf(queued[j].purchase, lane)
+				if key and lane.pieces[key] then have = have + 1 end
+			end
+		end
+	end
+	if players == 0 then return 0.0 end
+	return max(0.0, 1.0 - have / (per * players))
+end
+
+---What rushing long-range artillery on a narrow map is worth to this purchase (Economy_LaneWant): for a listed
+---piece -- matched by the purchase's own blueprint, or by its countPBG for a call-in -- the want x the map's
+---narrowness x the team's shortfall; for a step that opens one, while none of its ways in is owned,
+---Economy_LanePathShare of that. Nothing for anything else, or on an open map.
+---@param player Player
+---@return number
+function AAI_C_PurchaseSetting:LaneWant(player)
+	local P = AAI_Personality
+	local w = P.Economy_LaneWant
+	if w <= 0.0 then return 0.0 end
+	local lane = laneRead()
+	local key = laneKeyOf(self, lane)
+	if not key then return 0.0 end
+	local narrow = AAI_C.Narrowness()
+	if narrow <= 0.0 then return 0.0 end
+	local want = w * narrow * AAI_C_PurchaseSetting.LaneShortfall(TeamIndex(player))
+	if want <= 0.0 or lane.pieces[key] then return want end
+	local steps = lane.steps[key]
+	local playerIndex = World_GetPlayerIndex(player)
+	for i = 1, #steps do
+		local ways, open = steps[i], false
+		for k = 1, #ways do
+			if laneOwned(playerIndex, player, ways[k]) then open = true break end
+		end
+		if not open then return want * P.Economy_LanePathShare end
+	end
+	return 0.0
+end
+
+---An engineer squad's need, 0..1: the engineers wanted for the vehicles fielded (Economy_EngineerBase +
+---Economy_EngineerPerVehicle each) less those fielded or coming, plus Economy_EngineerFloatWeight x the free
+---manpower's minutes of income past Economy_FloatFreeMinutes (to FloatMaxMinutes); 0 for anything else.
+---@param player Player
+---@param playerIndex integer
+---@param resources table<ResourceName, number> the free bank
+---@param count number this purchase's squads fielded or coming
+---@return number
+function AAI_C_PurchaseSetting:EngineerNeed(player, playerIndex, resources, count)
+	if not self.countPBG or BP_GetType(self.pbg) ~= PBGTYPE_Squad then return 0.0 end
+	local engineer = false
+	for i = 1, #self.tags do
+		if self.tags[i] == AAI_C_PurchaseTag.Engineer then engineer = true break end
+	end
+	if not engineer then return 0.0 end
+	local P = AAI_Personality
+	local wanted = P.Economy_EngineerBase + P.Economy_EngineerPerVehicle * AAI_C.ArmyCounts(playerIndex).veh
+	local rate = Player_GetResourceRate(player, RT_Manpower)
+	-- Ramped in as FloatLift is: the opening's bank is not a float.
+	local float = min(P.Economy_FloatMaxMinutes,
+		max(0.0, (resources.manpower or 0.0) / max(0.001, rate * 60.0) - P.Economy_FloatFreeMinutes))
+		* min(1.0, World_GetGameTime() / max(1.0, P.Economy_FloatRamp))
+	local x = wanted - count + P.Economy_EngineerFloatWeight * float
+	if x <= 0.0 then return 0.0 end
+	return 1.0 - math.exp(-x)
+end
+
+---What a resource piling up is worth to a purchase that would spend it now (Economy_FloatWeight): for
+---manpower and fuel, the minutes of income the free bank holds beyond Economy_FloatFreeMinutes (to
+---Economy_FloatMaxMinutes), times that resource's share of the purchase's cost (fuel at 2.5, munitions at
+---0.5, as AAI_POI.SquadCost counts them), ramping in over Economy_FloatRamp from the start, whose bank is
+---not a float. Nothing for a purchase the free bank cannot pay: it would only open a save.
+---@param player Player
+---@param resources table<ResourceName, number> the free bank
+---@param cost table<ResourceName, number>
+---@return number
+function AAI_C_PurchaseSetting:FloatLift(player, resources, cost)
+	local P = AAI_Personality
+	local w = P.Economy_FloatWeight
+	local mp, fu = cost.manpower or 0.0, cost.fuel or 0.0
+	if w <= 0.0 or (mp <= 0.0 and fu <= 0.0) or not TEUtils.VerifyCostRequirementsAlt(resources, cost) then return 0.0 end
+	local total = mp + fu * 2.5 + (cost.munition or 0.0) * 0.5
+	local free, top = P.Economy_FloatFreeMinutes, P.Economy_FloatMaxMinutes
+	local function minutes(have, rate) return min(top, max(0.0, have / max(0.001, rate * 60.0) - free)) end
+	local f = minutes(resources.manpower, Player_GetResourceRate(player, RT_Manpower)) * mp
+		+ minutes(resources.fuel, Player_GetResourceRate(player, RT_Fuel)) * fu * 2.5
+	return w * f / total * min(1.0, World_GetGameTime() / max(1.0, P.Economy_FloatRamp))
+end
+
+---A rating through what the rating applies after its sum: the tag modifiers times the personality's lean (with the
+---built-up boost on CloseQuarters), the HMG, AT gun and indirect usage sliders, the artillery ceiling, and ratingMult
+---last. With a team, a targeted off-map strike also gains the team's committed push (AAI_C.PushStrike).
+---@param rating number
+---@param snareMult number what the snare term has been multiplied by so far
+---@param ratingMult number
+---@param team integer? nil for no push read
+---@return number rating
+---@return number snareMult
+function AAI_C_PurchaseSetting:Lean(rating, snareMult, ratingMult, team)
+	local modifiers, lean = AAI_Personality.PurchaseModifiers, AAI_Personality.PurchaseLean
+	for i=1,#self.tags do
+		local tag = self.tags[i]
+		local modifier = (modifiers[tag] or 1.0) * (lean[tag] or 1.0)
+		if modifier ~= 1.0 then
+			rating = rating * modifier
+			snareMult = snareMult * modifier
+		end
+		-- Read from the list, never from a flag set in :new: a squad upgrade is rated through a
+		-- per-squad copy that :new builds before it inherits its tags, so such flags are false on it.
+		if tag == AAI_C_PurchaseTag.CloseQuarters and rating > 0.0 then
+			local boost = 1.0 + AAI_Personality.Economy_UrbanCloseQuartersBoost * AAI_C.UrbanShare()
+			rating = rating * boost
+			snareMult = snareMult * boost
+		end
+		-- A committed push opens on the team's big strikes (AAI_C.PushStrike).
+		if team and tag == AAI_C_PurchaseTag.Offmap_Targeted and rating > 0.0 then
+			local strike = AAI_C.PushStrike(team, World_GetGameTime())
+			if strike > 0.0 then rating = rating + AAI_Personality.Economy_OffmapPushWant * strike end
+		end
+	end
+
+	if self.isHMG then
+		local f = AAI_C_PurchaseSetting.UsageFactor(AAI_HMGMult)
+		rating = rating * f
+		snareMult = snareMult * f
+	end
+	if self.isATG then
+		local f = AAI_C_PurchaseSetting.UsageFactor(AAI_ATGMult)
+		rating = rating * f
+		snareMult = snareMult * f
+	end
+	if self.isIndirect then
+		local f = AAI_C_PurchaseSetting.UsageFactor(AAI_IndirectMult)
+		rating = rating * f
+		snareMult = snareMult * f
+		-- The ceiling on what wanting artillery can be worth. The anti-class term rises steeply once
+		-- the enemy digs in, and the pieces with the highest base rating -- the howitzer
+		-- emplacements -- would clear a medium tank on it; this is what keeps them under one. The lobby's
+		-- usage above 100% raises it with the rating.
+		local cap = AAI_Personality.Economy_IndirectRatingMax * max(1.0, AAI_IndirectMult)
+		if rating > cap then rating = cap end
+	end
+	-- Last, so a piece held at the ceiling above is lowered too.
+	return rating * ratingMult, snareMult * ratingMult
+end
+
+---What a purchase rates before any army takes the field, as the battlegroup plan reads it (aai_bgplan.scar): its time
+---bracket now with its count decay, through Lean -- the personality, the usage sliders, the artillery ceiling,
+---ratingMult. Nothing that reads the armies, the bank or the clock past the bracket: no class or anticlass term, want,
+---eta, boost or priority function (the emplacements' own runs a minus of minutes on an early clock). Apart, the
+---narrow-map artillery rush (LaneWant) x BGPlan_LaneScale through the same multipliers, under no ceiling.
+---@param player Player
+---@return number rating
+---@return number lane
+function AAI_C_PurchaseSetting:PriorRating(player)
+	local basePriority, timeDecay, timeMin, timeMax, countDecayExp, ratingMult = self:RatingValues(player)
+	local decay = 1.0
+	if self.countPBG then
+		local playerIndex = World_GetPlayerIndex(player)
+		local count = self:HeldCount(playerIndex, self:FieldCount(playerIndex) + self:PendingCount(playerIndex))
+		decay = AAI_Personality.Economy_CountDecayBase^(countDecayExp * count)
+	end
+	local rating = min(timeMax, max(timeMin, basePriority - timeDecay * World_GetGameTime())) * decay
+	local lean
+	rating, lean = self:Lean(rating, 1.0, ratingMult, nil)
+	return rating, AAI_Personality.BGPlan_LaneScale * self:LaneWant(player) * decay * lean
+end
+
+---@param player Player
+---@param resources table<ResourceName, number>
+---@param cost? table<ResourceName, number>
+---@param etaMult number
+function AAI_C_PurchaseSetting:CalculatePriority(player, resources, cost, etaMult)
+	if self.lastSquadInfo and not AAI_Towing.KeepsTowing(self) and AAI_Towing.KeepTractor(self.lastSquadInfo) then
+		self.lastPriority = 0.0
+		self.lastCanBeBought = false
+		return
+	end
+	local lastEntity
+	if self.lastEntity then
+		lastEntity = Entity_FromID(self.lastEntity)
+	end
+
+	--print("    BP "..BP_GetName(self.pbg).." ("..tostring(BP_GetType(self.pbg))..") basePriority: "..self.basePriority)
+
+	cost = cost or self:GetCost(player)
+
+	local playerIndex = World_GetPlayerIndex(player)
+	local team = TeamIndex(player)
+	local enemyTeam = EnemyTeamIndex(team)
+
+	local resourceRate_manpower = Player_GetResourceRate(player, RT_Manpower) * AAI_Personality.Economy_ManpowerResourceRateEstimationMult
+	local resourceRate_fuel = Player_GetResourceRate(player, RT_Fuel)
+
+	local count = 0
+	if self.countPBG then
+		count = self:HeldCount(playerIndex, self:FieldCount(playerIndex) + self:PendingCount(playerIndex))
+		--print("      count: "..count)
+	end
+
+	--print(sformat("      cost: %.1f %.1f %.1f %.0f resources: %.1f %.1f %.1f %.0f", cost.manpower, cost.munition, cost.fuel, cost.command, resources.manpower, resources.munition, resources.fuel, resources.command))
+	local eta = max(max(0, cost.manpower - resources.manpower) / max(50.0, resourceRate_manpower), max(0, cost.fuel - resources.fuel) / max(0.005, resourceRate_fuel))
+	if lastEntity then
+		if Entity_IsPlannedStructure(lastEntity) then
+			eta = eta + 20.0
+		elseif Entity_GetBuildingProgress(lastEntity) < 1.0 then
+			eta = eta + 20.0 * (1.0 - Entity_GetBuildingProgress(lastEntity))
+		end
+	end
+	--print(sformat("      eta: %.3f", eta))
+	--print(sformat("      etaDecay: %.3f", self.etaDecay * eta * etaMult))
+
+	local measure = AAI_Personality.Economy_ATMeasure
+	local teamWeights = AAI_Snare.EconomyWeights(team, false, measure)
+	local enemyTeamWeights = AAI_Snare.EconomyWeights(enemyTeam, true, measure)
+	local wm = AAI_Personality.Economy_WeightMultipliers
+	local classMultipliers = AAI_Personality.Economy_ClassMultipliers
+	local anticlassMultipliers = AAI_Personality.Economy_AnticlassMultipliers
+	local classFn = AAI_Personality.Economy_ClassWeightFn
+	local anticlassFn = AAI_Personality.Economy_AnticlassWeightFn
+	local maxClassRatingDiv = 1.0
+	if self.classRating or self.anticlassRating or squadKindWeights(self) then
+		maxClassRatingDiv = classRatingDiv(teamWeights, enemyTeamWeights, wm, classMultipliers, anticlassMultipliers)
+	end
+	local classPriority, anticlassPriority = classSums(self, player, resources, cost, etaMult, teamWeights,
+		enemyTeamWeights, maxClassRatingDiv, wm, classMultipliers, anticlassMultipliers, classFn, anticlassFn)
+	local shadowAT = nil
+	if AAI_CombatLog and (self.classRating or self.anticlassRating) then
+		shadowAT = atShadow(self, player, resources, cost, etaMult, team, enemyTeam, classPriority, anticlassPriority,
+			maxClassRatingDiv, wm, classMultipliers, anticlassMultipliers, classFn, anticlassFn)
+	end
+
+	local basePriority, timeDecay, timeMin, timeMax, countDecayExp, ratingMult = self:RatingValues(player)
+	local baseRating = min(timeMax, max(timeMin, basePriority - timeDecay * World_GetGameTime()))
+	--print(sformat("      basePriority: %.2f timeRating: %.2f", basePriority, baseRating))
+
+	local snareWorth, snareUnlock = AAI_Snare.PurchaseWorth(self, player)
+	local snareTerm = 0.0
+	if snareWorth > 0.0 then snareTerm = AAI_Snare.Demand(player, snareUnlock) * snareWorth end
+	local countDecay = AAI_Personality.Economy_CountDecayBase^(countDecayExp * count
+		* self:ATGunCountScale(enemyTeamWeights[AAI_D_WeightType.Armor] or 0.0, count))
+	self.lastHMGWant = self:HMGWant(playerIndex, count)
+	self.lastWallWant = self:WallWant(player)
+	self.lastSiteWant = self.siteWant and self:siteWant(player) or 0.0
+	self.lastNeed = self:EngineerNeed(player, playerIndex, resources, count)
+	self.lastLaneWant = self:LaneWant(player)
+	self.lastPriority = (baseRating
+			+ classPriority     * AAI_Personality.Economy_ClassRatingMult
+			+ anticlassPriority * AAI_Personality.Economy_AnticlassRatingMult
+			- self.etaDecay * eta * etaMult * AAI_Personality.Economy_DifficultyETAMultipliers[AAI_C.GetDifficulty(playerIndex)]
+			+ snareTerm
+			+ self.lastHMGWant
+			+ self.lastWallWant
+			+ self.lastSiteWant
+			+ self.lastLaneWant
+			+ self:FloatLift(player, resources, cost)
+		) * countDecay
+	-- What the snare term is multiplied by on its way to the rating, for the recorder's draw row.
+	local snareMult = countDecay
+	-- A save that ran out is not drawn again at once: the same unaffordable purchase would
+	-- otherwise be saved for, dropped and saved for again while everything else waited.
+	local dropped = self.lastDropTime[playerIndex]
+	if dropped >= 0.0 and World_GetGameTime() - dropped < AAI_Personality.Economy_DropCooldown then
+		self.lastPriority = self.lastPriority * AAI_Personality.Economy_DropPriorityMult
+		snareMult = snareMult * AAI_Personality.Economy_DropPriorityMult
+	end
+
+	--print(sformat("      priority before economy boosts: %.2f", self.lastPriority))
+
+	if cost.munition <= AAI_Personality.Economy_Boost_MunitionsThreshold
+			and not (resources.fuel > AAI_Personality.Economy_Boost_Fuel_ThresholdMax and resources.manpower > AAI_Personality.Economy_Boost_Manpower_ThresholdMax) then
+		if cost.fuel > AAI_Personality.Economy_Boost_FuelUnitThreshold then
+			if resources.fuel > AAI_Personality.Economy_Boost_Fuel_Threshold then
+				self.lastPriority = self.lastPriority + (min(AAI_Personality.Economy_Boost_Fuel_ThresholdMax, resources.fuel) - AAI_Personality.Economy_Boost_Fuel_Threshold)
+					* cost.fuel * AAI_Personality.Economy_Boost_Fuel_Mod
+			end
+		elseif resources.manpower > AAI_Personality.Economy_Boost_Manpower_Threshold then
+			self.lastPriority = self.lastPriority + (min(AAI_Personality.Economy_Boost_Manpower_ThresholdMax, resources.manpower) - AAI_Personality.Economy_Boost_Manpower_Threshold)
+				* AAI_Personality.Economy_Boost_Manpower_Mod
+		end
+	end
+
+	--print(sformat("      priority after economy boosts: %.2f", self.lastPriority))
+
+	local beforeFunc = self.lastPriority
+	if self.priorityFunc then
+		self.lastPriority, self.priorityFuncExtraResult = self:priorityFunc(self.lastPriority, player)
+		--print(sformat("      priority after priorityFunc: %.2f", self.lastPriority))
+	else
+		self.priorityFuncExtraResult = nil
+	end
+	-- A priority function may scale the rating (TE's Wehrmacht line balance) or replace it (its
+	-- Officer Quarters veterancy): the recorder carries the ratio, so the snare term's share can be read.
+	local funcRatio = self.priorityFunc and beforeFunc ~= 0.0 and self.lastPriority / beforeFunc or nil
+
+	self.lastPriority, snareMult = self:Lean(self.lastPriority, snareMult, ratingMult, team)
+	-- A battlegroup plan's next unit before its tree node: wanted only as its command points come near (AAI_BGPlan.Reach).
+	local reach = AAI_BGPlan.Reach(self, player)
+	if reach < 1.0 then
+		self.lastPriority = self.lastPriority * reach
+		snareMult = snareMult * reach
+	end
+	-- A vehicle that reinforces, more while a forward point has no healer and the player no such vehicle
+	-- (AAI_Refit.MobileWant), less for each one already queued. Not under the count decay (6 on a Wehrmacht half-track,
+	-- whose Stummels count): what kept a US AI from buying five is that none can be converted while the need stands.
+	local name = BP_GetName(self.pbg)
+	if AAI_Personality.Refit_MobileSquads[name] then
+		local add = AAI_Refit.MobileWant(player, World_GetGameTime())
+			/ (1.0 + self:PendingCount(playerIndex)) ^ AAI_Personality.Refit_CarrierFalloff
+		if add > 0.0 then
+			if self.lastPriority > 0.0 then snareMult = snareMult * (self.lastPriority + add) / self.lastPriority end
+			self.lastPriority = self.lastPriority + add
+		end
+	end
+	-- An upgrade that ends a vehicle's reinforcing (a Stummel, a quad mount, a flak mount) is wanted less by the same
+	-- need, and not at all while a forward point stands without a healer: that vehicle is to take the medical upgrade.
+	if AAI_Personality.Refit_Conversions[name] then
+		local keep = 1.0 - AAI_Refit.HealerWant(player, World_GetGameTime())
+		self.lastPriority = self.lastPriority * keep
+		snareMult = snareMult * keep
+	end
+	self.lastSnareWorth = snareWorth
+	self.lastSnareMult = snareMult
+	self.lastSnareFunc = snareWorth > 0.0 and funcRatio or nil
+	if AAI_CombatLog then
+		-- The shadow's parenthesis gains, through what the parenthesis passed after it. The priority
+		-- function's ratio is exact for one that scales the rating and not for one that adds to it,
+		-- so it is kept beside them.
+		if shadowAT then
+			local m = self.lastSnareMult * (funcRatio or 1.0)
+			for k = 1, #shadowAT do shadowAT[k] = shadowAT[k] * m end
+		end
+		self.lastAT = shadowAT
+		self.lastATFunc = shadowAT and funcRatio or nil
+	end
+
+	--print(sformat("        -> %.2f", self.lastPriority))
+end
+
+---@param player Player
+function AAI_C_PurchaseSetting:Prepurchase(player)
+	--print("[ai] Player "..World_GetPlayerIndex(player).." ("..Player_GetRaceName(player)..") prepurchased: "..BP_GetName(self.pbg))
+	self.lastPurchaseTime[World_GetPlayerIndex(player)] = World_GetGameTime()
+end
+
+---A cast the engine did not take: this ability leaves the draw for Economy_CastFailRetry,
+---doubling with each repeat up to Economy_CastFailMax.
+---@param player Player
+---@param why string
+function AAI_C_PurchaseSetting:CastFailed(player, why)
+	local playerIndex = World_GetPlayerIndex(player)
+	local n = self.castFailures[playerIndex] + 1
+	self.castFailures[playerIndex] = n
+	self.castFailUntil[playerIndex] = World_GetGameTime()
+		+ math.min(AAI_Personality.Economy_CastFailMax, AAI_Personality.Economy_CastFailRetry * 2.0^(n - 1))
+	if AAI_CombatLog then AAI_CombatLog_Drop(playerIndex, self, self:GetCost(player), 0.0, why) end
+end
+
+---@return boolean issued false when no command went out (a target the ability refuses)
+function AAI_C_PurchaseSetting:Purchase(player)
+	if self.lastSquadInfo and not AAI_Towing.KeepsTowing(self) and AAI_Towing.KeepTractor(self.lastSquadInfo) then return end
+	--print("[ai] Player "..World_GetPlayerIndex(player).." ("..Player_GetRaceName(player)..") purchased: "..BP_GetName(self.pbg))
+	local playerIndex = World_GetPlayerIndex(player)
+	local bpName = BP_GetName(self.pbg)
+	local bpType = BP_GetType(self.pbg)
+	self.lastPurchaseTime[playerIndex] = World_GetGameTime()
+	if self.convertCheck then self.convertCountAt[playerIndex] = #AAI_D_Var.ConvertedBuildings[playerIndex] end
+	if self.countPBG then
+		if not self.countHeld then
+			self.countHeld = TEUtils.PreallocateTable(World_GetPlayerCount(), 0)
+			self.countHeldAt = TEUtils.PreallocateTable(World_GetPlayerCount(), -1)
+		end
+		self.countHeld[playerIndex] = self:HeldCount(playerIndex,
+			self:FieldCount(playerIndex) + self:PendingCount(playerIndex)) + 1
+		self.countHeldAt[playerIndex] = AAI_D_Var.Swaps or 0
+	end
+	if self.lastEntity then
+		local eg = EGroup_CreateIfNotFound("aai_purchasesetting")
+		EGroup_Single(eg, Entity_FromID(self.lastEntity))
+		if bpType == PBGTYPE_Upgrade then
+			LocalCommand_EntityUpgrade(player, eg, self.pbg--[[@as UpgradePBG]], self.instant, true)
+		elseif bpType == PBGTYPE_Squad then
+			LocalCommand_EntityBuildSquad(player, eg, self.pbg--[[@as SquadPBG]])
+			AAI_D_Var.SBPCountCur[playerIndex][bpName] = (AAI_D_Var.SBPCountCur[playerIndex][bpName] or 0) + 1
+		elseif self.targetFunc then
+			local result, pos2 = self:targetFunc(player, nil, self.targetParams)
+			if result then
+				---@cast result Position
+				--DText("aieconomy_"..World_GetPlayerIndex(player), "POS", result, 10.0)
+				if pos2 then
+					LocalCommand_EntityPosDirAbility(player, eg, result, VSubtract(pos2, result), self.pbg--[[@as AbilityPBG]], false, false)
+				else
+					LocalCommand_EntityPosAbility(player, eg, result, self.pbg--[[@as AbilityPBG]], false, false)
+				end
+			end
+		else
+			LocalCommand_EntityAbility(player, eg, self.pbg--[[@as AbilityPBG]], false, false)
+		end
+	elseif self.lastSquadInfo then
+		if Squad_CanProduceUpgrade(self.lastSquadInfo.squad, self.pbg--[[@as UpgradePBG]]) then
+			local sg = SGroup_CreateIfNotFound("aai_purchasesetting")
+			SGroup_Single(sg, self.lastSquadInfo.squad)
+			LocalCommand_SquadUpgrade(player, sg, self.pbg--[[@as UpgradePBG]], self.instant, true)
+		--else
+		--	print("[ai] ERROR: Tried purchasing upgrade "..BP_GetName(self.pbg).." which can't be produced for squad "..self.lastSquadInfo.bpName.."!")
+		end
+	elseif bpType == PBGTYPE_Upgrade then
+		LocalCommand_PlayerUpgrade(player, self.pbg--[[@as UpgradePBG]], self.instant, true)
+	elseif self.targetFunc then
+		local result, pos2 = self:targetFunc(player, nil, self.targetParams)
+		if not result then
+			self:CastFailed(player, "target")
+			return false
+		end
+		local stype = scartype(result)
+		if stype == ST_SCARPOS then
+			---@cast result Position
+			if not Player_CanCastAbilityOnPosition(player, self.pbg--[[@as AbilityPBG]], result) then
+				-- The chosen spot is refused; the spot the recharge check vouched for instead.
+				result = AAI_C.EnsureHQTarget(self.pbg--[[@as AbilityPBG]], player)
+				pos2 = nil
+				if not result then
+					self:CastFailed(player, "target")
+					return false
+				end
+			end
+			if pos2 then
+				local dir = VSubtract(pos2, result)
+				AAI_C.NoteLineCast(player, self.pbg--[[@as AbilityPBG]], result, dir)
+				LocalCommand_PlayerPosDirAbility(player, player, result, dir, self.pbg--[[@as AbilityPBG]], false)
+			else
+				LocalCommand_PlayerPosAbility(player, player, result, self.pbg--[[@as AbilityPBG]], false)
+			end
+		else
+			if (stype == ST_ENTITY and not Player_CanCastAbilityOnEntity(player, self.pbg--[[@as AbilityPBG]], result))
+					or (stype == ST_SQUAD and not Player_CanCastAbilityOnSquad(player, self.pbg--[[@as AbilityPBG]], result)) then
+				self:CastFailed(player, "target")
+				return false
+			end
+			LocalCommand_PlayerMultiTargetAbility(player, {result}, self.pbg--[[@as AbilityPBG]], false)
+		end
+	else
+		LocalCommand_PlayerAbility(player, player, self.pbg--[[@as AbilityPBG]], false)
+	end
+	if bpType ~= PBGTYPE_Squad and bpType ~= PBGTYPE_Upgrade and bpType ~= PBGTYPE_Entity then
+		self.castSettleUntil[playerIndex] = World_GetGameTime() + (self.castSettle or AAI_Personality.Economy_CastSettle)
+	end
+	return true
+end

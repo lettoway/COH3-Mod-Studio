@@ -1,0 +1,1421 @@
+-- The match setup: a hold at the start of the match in which the humans settle the lobby's
+-- settings, each AI and each player's handicap, and the commit that applies the result. A vote is
+-- decided by the most opinions among the humans present who hold one, a tie keeping the lobby's
+-- value; a setting that is one human's own is theirs alone. Every click reaches the simulation
+-- through the command stream (GE_BroadcastMessage), so each machine runs the same state and
+-- commits on the same tick. The menu (aai_setupui.scar) reads this and sends; it changes nothing.
+--
+-- Without a hold the lobby applies inside AAI_OnInit, as it always has. A hold keeps every Start
+-- delegate waiting on core's StartMission_Hold and stops the script clock until the commit, so
+-- nothing keyed to match time counts the time spent in the menu.
+
+local floor = math.floor
+local sformat = string.format
+local sfind = string.find
+local ssub = string.sub
+local tconcat = table.concat
+
+local TeamIndex = TEUtils.TeamIndex
+
+---@alias AAI_SetupPhase 'off'|'gather'|'hold'|'countdown'|'committed'
+---@alias AAI_SetupMode 'skip'|'gather'|'menu'
+
+---@class AAI_SetupStateTable
+---@field mode AAI_SetupMode
+---@field phase AAI_SetupPhase
+---@field opinions table<string, table<integer, AAI_SetupValue>> by id, then by player index
+---@field values table<string, AAI_SetupValue> what the commit decided, for the ids someone had an opinion on
+---@field ready table<integer, boolean>
+---@field reported table<integer, boolean>
+---@field ccm table<integer, boolean>? whether each person's machine has CCM, as it reported in the hold
+---@field presetBy table<integer, boolean>? who has a saved preset's choices in, until they withdraw them all
+---@field revision integer
+---@field countdownEnd number? game time the countdown ends
+---@field countdownAll boolean? the countdown is the short one, every human ready
+---@field holdStart number? game time the hold began
+---@field frozenAt number? the script clock while held
+---@field offset number seconds the script clock runs behind the game's
+---@field resources number[][]? each player's resources at the hold's first tick
+---@field aiEnabled table<integer, boolean>? whose game AI was on when the hold began
+---@field popBase table<integer, integer> a player's population cap before its handicap
+---@field waitUntil number? the game's own time the AI slots stand still until, once play has started
+
+AAI_Setup = {
+	__skipsave = true,
+	-- The broadcast type; AAI's own are 10001 and 10002, the precache's 10101.
+	MessageType = 10201,
+	-- Its AAI_Sync channel, which hands each machine's messages over in the order they were sent.
+	Channel = 'setup',
+	-- Seconds from the last ready to the commit: every human ready, or only a majority.
+	CountdownAll = 3.0,
+	CountdownMajority = 10.0,
+	-- Seconds every AI slot stands still and spends nothing once play starts (the commit after a hold, the
+	-- match's start without one), the time a person needs for a first order. None in a match without people.
+	AIStartWait = 1.0,
+	-- A fault guard, not a rule: a machine that never reports its saved setup would hold the match.
+	GatherTimeout = 15.0,
+	-- Lines of the event cue that says what saved setups changed in a gather, before "and N more".
+	AnnounceMax = 8,
+	-- Characters per broadcast; the engine takes about 860.
+	MessageMax = 800,
+	-- How input is held while the menu is up. 'selection' is what Relic's victory screen does,
+	-- whose buttons stay clickable; 'camera' also takes every input but the camera, if the menu
+	-- keeps its clicks under it.
+	HoldInput = 'selection',
+}
+
+---@type AAI_SetupStateTable?
+AAI_SetupState = nil
+
+Core_RegisterModule("AAI_Setup")
+
+-- Steps other modules run at a hold's commit, after the AI's own and before the handicaps.
+---@type fun()[]
+local commitHooks = {}
+
+---@param fn fun()
+function AAI_Setup.OnCommit(fn)
+	commitHooks[#commitHooks + 1] = fn
+end
+
+--#region Clock
+
+-- Installed at load so that a restored hold reads its saved clock from the first call; a match
+-- without a hold gets the game's own back at OnInit.
+local realGameTime = World_GetGameTime
+
+---@return number
+local function setupGameTime()
+	local st = AAI_SetupState
+	if st == nil then return realGameTime() end
+	local frozen = st.frozenAt
+	if frozen then return frozen end
+	return realGameTime() - st.offset
+end
+World_GetGameTime = setupGameTime
+
+local function releaseClock()
+	if World_GetGameTime == setupGameTime then World_GetGameTime = realGameTime end
+end
+
+local shiftOffset = 0.0
+
+---@return number
+local function shiftedGameTime()
+	return realGameTime() - shiftOffset
+end
+
+---Once a hold has ended: the game's clock less the hold, without the saved state's lookups on a
+---call every AI reads constantly.
+---@param seconds number
+local function shiftClock(seconds)
+	shiftOffset = seconds
+	World_GetGameTime = shiftedGameTime
+end
+
+---The game's own clock, which runs through the hold.
+---@return number
+function AAI_Setup.RealTime()
+	return realGameTime()
+end
+
+--#endregion Clock
+
+--#region State
+
+---A human of this match who is still in it and still playing it themselves.
+---@param i integer?
+---@return boolean
+local function present(i)
+	if not i or i < 1 or i > World_GetPlayerCount() then return false end
+	local p = World_GetPlayerAt(i)
+	return AAI_IsHuman(p) and Player_IsAlive(p) and not AAI_Manager.Taken(i)
+end
+
+---@return integer[]
+function AAI_Setup.Humans()
+	local out = {}
+	for i = 1, World_GetPlayerCount() do
+		if present(i) then out[#out + 1] = i end
+	end
+	return out
+end
+
+---@param section string
+---@param items string[]
+---@return string?
+local function lobbyKey(section, items)
+	return AAI_SetupDefs.EnumKey(AAI_Options[section], items)
+end
+
+---The lobby's half of the two switches a saved setup needs; the other is each player's own.
+---@return boolean
+function AAI_Setup.OverridesAllowed()
+	return lobbyKey('setup_overrides', { 'off', 'on' }) == 'on'
+end
+
+---@return AAI_SetupMode
+local function decideMode()
+	local fakes = false
+	for i = 1, World_GetPlayerCount() do
+		if AAI_FakeHumans[i] then fakes = true end
+	end
+	-- A test with fake humans is testing the setup, so debug does not skip it.
+	if (AAI_Debug and not fakes) or #AAI_Setup.Humans() == 0 then return 'skip' end
+	local screen = lobbyKey('setup_screen', { 'show', 'skip' })
+	if screen == 'show' then return 'menu' end
+	if screen == 'skip' and AAI_Setup.OverridesAllowed() then return 'gather' end
+	return 'skip'
+end
+
+---At OnInit: whether the lobby applies now or at a commit after a hold. True when it waits.
+---@return boolean
+function AAI_Setup.Begin()
+	local mode = decideMode()
+	AAI_SetupState = {
+		mode = mode,
+		phase = mode == 'skip' and 'committed' or (mode == 'gather' and 'gather' or 'hold'),
+		opinions = {},
+		values = {},
+		ready = {},
+		reported = {},
+		revision = 0,
+		offset = 0.0,
+		popBase = {},
+	}
+	print('[setup] mode: '..mode)
+	if mode == 'skip' then releaseClock() end
+	return mode ~= 'skip'
+end
+
+---True when the lobby applies at a commit rather than at OnInit.
+---@return boolean
+function AAI_Setup.Deferred()
+	local st = AAI_SetupState
+	return st ~= nil and st.mode ~= 'skip'
+end
+
+---True until the commit.
+---@return boolean
+function AAI_Setup.Pending()
+	local st = AAI_SetupState
+	return st ~= nil and st.phase ~= 'committed'
+end
+
+---True while the menu is up.
+---@return boolean
+function AAI_Setup.Active()
+	local st = AAI_SetupState
+	return st ~= nil and st.mode == 'menu' and st.phase ~= 'committed'
+end
+
+---@return AAI_SetupPhase
+function AAI_Setup.Phase()
+	local st = AAI_SetupState
+	return st and st.phase or 'off'
+end
+
+---@return integer
+function AAI_Setup.Revision()
+	local st = AAI_SetupState
+	return st and st.revision or 0
+end
+
+---The value most of the opinion holders present name; nil on a tie or with nobody.
+---@param ops table<integer, AAI_SetupValue>
+---@return AAI_SetupValue?
+local function majority(ops)
+	local values, counts = {}, {}
+	for i = 1, World_GetPlayerCount() do
+		local v = ops[i]
+		if v ~= nil and present(i) then
+			local k
+			for j = 1, #values do
+				if values[j] == v then k = j break end
+			end
+			if k then
+				counts[k] = counts[k] + 1
+			else
+				values[#values + 1] = v
+				counts[#counts + 1] = 1
+			end
+		end
+	end
+	local best, bestN, tie = nil, 0, false
+	for j = 1, #values do
+		if counts[j] > bestN then
+			best, bestN, tie = values[j], counts[j], false
+		elseif counts[j] == bestN then
+			tie = true
+		end
+	end
+	if tie then return nil end
+	return best
+end
+
+---What the humans have decided for a setting, nil when it falls to the lobby.
+---@param st AAI_SetupStateTable
+---@param def AAI_SetupDef
+---@param index integer?
+---@param id string
+---@return AAI_SetupValue?
+local function decided(st, def, index, id)
+	if st.phase == 'committed' then return st.values[id] end
+	local ops = st.opinions[id]
+	if not ops then return nil end
+	if def.decide == 'self' then
+		if present(index) then return ops[index] end
+		return nil
+	end
+	return majority(ops)
+end
+
+---@param id string
+---@return AAI_SetupValue?
+function AAI_Setup.Decided(id)
+	local st = AAI_SetupState
+	if not st then return nil end
+	local def, index = AAI_SetupDefs.Parse(id)
+	if not def then return nil end
+	return decided(st, def, index, id)
+end
+
+---The value a setting has: what the humans decided, else the lobby's.
+---@param id string
+---@return AAI_SetupValue?
+function AAI_Setup.Effective(id)
+	local def, index = AAI_SetupDefs.Parse(id)
+	if not def then return nil end
+	local st = AAI_SetupState
+	local v = st and decided(st, def, index, id)
+	if v == nil then v = AAI_SetupDefs.Default(def, index) end
+	return AAI_SetupDefs.Resolve(def, index, v, AAI_Setup.Effective)
+end
+
+---The value a setting would have with one human's opinion replaced, nil withdrawing it: what the
+---screen shows for a click of its own player's while the broadcast is on its way.
+---@param id string
+---@param p integer
+---@param value AAI_SetupValue?
+---@return AAI_SetupValue?
+function AAI_Setup.Preview(id, p, value)
+	local def, index = AAI_SetupDefs.Parse(id)
+	if not def then return nil end
+	local st = AAI_SetupState
+	if not st or st.phase == 'committed' then return AAI_Setup.Effective(id) end
+	local ops = {}
+	local current = st.opinions[id]
+	if current then
+		for i = 1, World_GetPlayerCount() do ops[i] = current[i] end
+	end
+	ops[p] = value
+	local v
+	if def.decide == 'self' then
+		v = present(index) and ops[index] or nil
+	else
+		v = majority(ops)
+	end
+	if v == nil then v = AAI_SetupDefs.Default(def, index) end
+	return AAI_SetupDefs.Resolve(def, index, v, AAI_Setup.Effective)
+end
+
+---@param id string
+---@return AAI_SetupValue?
+function AAI_Setup.LobbyValue(id)
+	local def, index = AAI_SetupDefs.Parse(id)
+	if not def then return nil end
+	return AAI_SetupDefs.Default(def, index)
+end
+
+---@param p integer
+---@param id string
+---@return AAI_SetupValue?
+function AAI_Setup.Opinion(p, id)
+	local st = AAI_SetupState
+	local ops = st and st.opinions[id]
+	return ops and ops[p]
+end
+
+---Every present human's opinion on a setting, in player order.
+---@param id string
+---@return {player: integer, value: AAI_SetupValue}[]
+function AAI_Setup.Opinions(id)
+	local out = {}
+	local st = AAI_SetupState
+	local ops = st and st.opinions[id]
+	if ops then
+		for i = 1, World_GetPlayerCount() do
+			if ops[i] ~= nil and present(i) then out[#out + 1] = { player = i, value = ops[i] } end
+		end
+	end
+	return out
+end
+
+---Whether a player has a saved preset's choices in: one loaded by hand or at the start, until they
+---withdraw every choice.
+---@param p integer
+---@return boolean
+function AAI_Setup.LoadedPreset(p)
+	local st = AAI_SetupState
+	return st ~= nil and st.presetBy ~= nil and st.presetBy[p] == true and present(p)
+end
+
+---The settings on which two or more people with a preset loaded hold different choices, in the
+---settings' order.
+---@return string[]
+function AAI_Setup.PresetClashes()
+	local out = {}
+	local st = AAI_SetupState
+	if not (st and st.presetBy) or st.phase == 'committed' then return out end
+	local n = World_GetPlayerCount()
+	local defs = AAI_SetupDefs.List
+	for d = 1, #defs do
+		local def = defs[d]
+		local last = def.scope == 'team' and 2 or (def.scope == 'player' and n or 1)
+		for index = 1, last do
+			local id = AAI_SetupDefs.Id(def, def.scope ~= 'global' and index or nil)
+			local ops = st.opinions[id]
+			if ops then
+				local first = nil
+				for i = 1, n do
+					local v = ops[i]
+					if v ~= nil and AAI_Setup.LoadedPreset(i) then
+						if first == nil then
+							first = v
+						elseif v ~= first then
+							out[#out + 1] = id
+							break
+						end
+					end
+				end
+			end
+		end
+	end
+	return out
+end
+
+---@param p integer
+---@return boolean
+function AAI_Setup.Ready(p)
+	local st = AAI_SetupState
+	return st ~= nil and st.ready[p] == true
+end
+
+---Seconds to the commit, nil without a countdown.
+---@return number?
+function AAI_Setup.CountdownRemaining()
+	local st = AAI_SetupState
+	if not (st and st.countdownEnd) then return nil end
+	local left = st.countdownEnd - realGameTime()
+	return left > 0 and left or 0
+end
+
+local startingKeys = { 'g_start_manpower', 'g_start_munitions', 'g_start_fuel' }
+
+---The manpower, munitions and fuel every player starts with once someone has moved those sliders,
+---else nil and the lobby's own starting resources stand.
+---@return integer[]?
+function AAI_Setup.StartingResources()
+	local set = false
+	for i = 1, #startingKeys do
+		if AAI_Setup.Decided(startingKeys[i]) ~= nil then set = true break end
+	end
+	if not set then return nil end
+	local out = {}
+	for i = 1, #startingKeys do out[i] = tonumber(AAI_Setup.Effective(startingKeys[i])) or 0 end
+	return out
+end
+
+---A setting's integer value for a player, the handicaps' reader.
+---@param key string
+---@param playerIndex integer
+---@return number
+function AAI_Setup.PlayerValue(key, playerIndex)
+	return tonumber(AAI_Setup.Effective(key..'#'..playerIndex)) or 0
+end
+
+---The share of its AIs' bonuses a team gets: 1 is each difficulty's own.
+---@param teamIndex integer
+---@param valueOf (fun(id: string): AAI_SetupValue?)? where settings are read, the decided values by default
+---@return number
+function AAI_Setup.TeamBonusScale(teamIndex, valueOf)
+	return (tonumber((valueOf or AAI_Setup.Effective)('team_bonus@'..teamIndex)) or 100) * 0.01
+end
+
+---The setting that holds a player's personality: their General Mode AI's for a human with one,
+---else the AI player's own.
+---@param playerIndex integer
+---@return string
+function AAI_Setup.PersonalityId(playerIndex)
+	if AAI_IsHuman(World_GetPlayerAt(playerIndex)) and AAI_Setup.Effective('gm_mode#'..playerIndex) ~= 'disabled' then
+		return 'gm_personality#'..playerIndex
+	end
+	return 'ai_personality#'..playerIndex
+end
+
+---@param option any
+---@param def AAI_SetupDef
+---@param value AAI_SetupValue?
+local function writeOption(option, def, value)
+	if option == nil or value == nil then return end
+	if def.type == 'enum' then
+		---@cast option AAI_Options_Enum
+		local items = option.value and option.value.enum_items
+		if items and items[value] ~= nil then option.value.enum_value = items[value] end
+	else
+		option.value = value
+	end
+end
+
+---Writes the setup's values over the lobby's options in the lobby's own shape, so that whatever
+---reads them -- this AAI, TE, the Classic AAI's own copy -- takes them as the lobby's. Classic
+---reads each player's personality from the lobby's slots, which the lobby no longer has.
+function AAI_Setup.WriteOptions()
+	-- Classic's own copy, which only TE loads.
+	---@diagnostic disable-next-line: undefined-global
+	local classic = AAIL_Options
+	local tables = { AAI_Options, classic }
+	local defs = AAI_SetupDefs.List
+	for d = 1, #defs do
+		local def = defs[d]
+		if def.scope == 'global' and def.lobby then
+			local v = AAI_Setup.Effective(def.key)
+			for t = 1, #tables do writeOption(tables[t][def.lobby], def, v) end
+		end
+	end
+	if classic then
+		local keys = AAI_SetupDefs.PersonalityItems
+		local items = {}
+		for k = 1, #keys do items[keys[k]] = k - 1 end
+		classic.personality_override = nil
+		for i = 1, World_GetPlayerCount() do
+			local key = AAI_Setup.Effective(AAI_Setup.PersonalityId(i))
+			classic['personality_'..i] = { value = { enum_value = items[key] or 0, enum_items = items } }
+		end
+	end
+end
+
+---Whether a gather takes an opinion on this setting. With the screen skipped and more than one person
+---in the match, nobody sees the presets meet, so a preset sets only its owner's own settings and
+---everything shared stays the lobby's; one person alone against AIs gets their whole preset.
+---@param def AAI_SetupDef
+---@return boolean
+function AAI_Setup.GatherTakes(def)
+	local st = AAI_SetupState
+	if not st or st.phase ~= 'gather' or def.decide == 'self' then return true end
+	return #AAI_Setup.Humans() <= 1
+end
+
+---Whether a player setting may be voted on or set by this sender at all. Requirements are not
+---checked: a preset sets a kind and its personality in one message.
+---@param sender integer
+---@param def AAI_SetupDef
+---@param index integer?
+---@return boolean
+local function acceptable(sender, def, index)
+	if not AAI_SetupDefs.Offered(def) then return false end
+	if not AAI_Setup.GatherTakes(def) then return false end
+	if def.scope == 'player' then
+		if not index or index < 1 or index > World_GetPlayerCount() then return false end
+		if not AAI_SetupDefs.AppliesTo(def, index) then return false end
+		if def.decide == 'self' and index ~= sender then return false end
+	elseif def.scope == 'team' then
+		if index ~= 1 and index ~= 2 then return false end
+	end
+	return true
+end
+
+-- UI_IsReplay is declared but nil in the game: calling it is fatal (docs/context/ui.md, Replays).
+---@return boolean
+local function replay()
+	return UI_IsLiveOrRecordedReplay() == true
+end
+
+---The people whose machine has no CCM, as each machine reported it in the hold: what CCM does at
+---the start runs on the machines that have it, so anyone listed here would play a different match.
+---With one machine there is nothing to agree on. Fake humans have no machine and are left out.
+---@return integer[]
+function AAI_Setup.WithoutCCM()
+	local machines = {}
+	for i = 1, World_GetPlayerCount() do
+		local p = World_GetPlayerAt(i)
+		if Player_IsHuman(p) and Player_IsAlive(p) then machines[#machines + 1] = i end
+	end
+	if #machines <= 1 then return AAI_CCMActive and {} or machines end
+	local st = AAI_SetupState
+	local reported = st and st.ccm or {}
+	local out = {}
+	for k = 1, #machines do
+		if reported[machines[k]] ~= true then out[#out + 1] = machines[k] end
+	end
+	return out
+end
+
+---True on a machine watching the match, a replay's or a spectator's: what it shows, never what it does.
+---@return boolean
+function AAI_Setup.Watching()
+	return replay()
+end
+
+---True when the local machine may only watch: a replay, a spectator, or the setup decided.
+---@return boolean
+function AAI_Setup.ReadOnly()
+	local st = AAI_SetupState
+	if not st or st.phase == 'committed' or st.phase == 'gather' or replay() then return true end
+	return not present(World_GetPlayerIndex(Game_GetLocalPlayer()))
+end
+
+---@param p integer
+---@param id string
+---@param valueOf (fun(id: string): AAI_SetupValue?)? where the requirement reads other settings, the decided values by default
+---@return boolean
+function AAI_Setup.CanEdit(p, id, valueOf)
+	local st = AAI_SetupState
+	if not st or (st.phase ~= 'hold' and st.phase ~= 'countdown') then return false end
+	if not present(p) then return false end
+	local def, index = AAI_SetupDefs.Parse(id)
+	if not def or not acceptable(p, def, index) then return false end
+	return AAI_SetupDefs.Required(def, index, valueOf or AAI_Setup.Effective)
+end
+
+--#endregion State
+
+--#region Cheats
+
+---The difficulty an AI player's cheats are scaled by, nil when no AI will play it: once the match is
+---under way, the one they went on at, or the manager's while they wait for it; else what the setup
+---now has.
+---@param playerIndex integer
+---@param valueOf (fun(id: string): AAI_SetupValue?)? where settings are read, the decided values by default
+---@return integer?
+function AAI_Setup.CheatDifficulty(playerIndex, valueOf)
+	if not AAI_ApplyCheats then return nil end
+	local st = AAI_SetupState
+	if not st or st.phase == 'committed' then
+		if not AAI_Manager.IsAI(playerIndex) then return nil end
+		return AAI_Manager.CheatDifficulty(playerIndex) or AAI_Manager.Difficulty(playerIndex)
+	end
+	local value = valueOf or AAI_Setup.Effective
+	local player = World_GetPlayerAt(playerIndex)
+	if AAI_IsHuman(player) then
+		if value('gm_mode#'..playerIndex) == 'disabled' then return nil end
+		return AAI_SetupDefs.DifficultyIndex(value('gm_difficulty#'..playerIndex) --[[@as string?]])
+	end
+	if value('ai_kind#'..playerIndex) == 'BaseGame' then return AIDifficulty[playerIndex] end
+	return AAI_SetupDefs.DifficultyIndex(value('ai_difficulty#'..playerIndex) --[[@as string?]])
+end
+
+---The bonus an AI player gets for one cheat: a multiplier, or a flat amount for starting_mp and
+---popcap. Nil when no AI drives the player.
+---@param key string
+---@param playerIndex integer
+---@param valueOf (fun(id: string): AAI_SetupValue?)? where settings are read, the decided values by default
+---@return number?
+function AAI_Setup.CheatValue(key, playerIndex, valueOf)
+	local difficulty = AAI_Setup.CheatDifficulty(playerIndex, valueOf)
+	if not difficulty then return nil end
+	local tbl = AAI_CheatTable(key, valueOf)
+	if not tbl then return nil end
+	return AAI_CheatValue(tbl, key, difficulty, AAI_Setup.TeamBonusScale(TeamIndex(World_GetPlayerAt(playerIndex)), valueOf))
+end
+
+--#endregion Cheats
+
+--#region Messages
+
+---@param s string
+---@param sep string
+---@return string[]
+local function split(s, sep)
+	local out, start = {}, 1
+	while true do
+		local i = sfind(s, sep, start, true)
+		if not i then
+			out[#out + 1] = ssub(s, start)
+			return out
+		end
+		out[#out + 1] = ssub(s, start, i - 1)
+		start = i + 1
+	end
+end
+
+---@param body string
+local function send(body)
+	AAI_Sync.Send(AAI_Setup.Channel, body)
+end
+
+---True once every message this machine sent has been taken: what the screen's own clicks are shown
+---over until then.
+---@return boolean
+function AAI_Setup.Settled()
+	return AAI_Sync.Settled(AAI_Setup.Channel)
+end
+
+---True when this machine may speak for its player: a human of this match, live, before the commit.
+---@return boolean
+local function canSend()
+	local st = AAI_SetupState
+	if not st or st.phase == 'committed' or replay() then return false end
+	return present(World_GetPlayerIndex(Game_GetLocalPlayer()))
+end
+
+-- Each sender returns how many messages it sent, which the screen counts back in as they land.
+
+---@param id string
+---@param value AAI_SetupValue?
+---@return integer
+function AAI_Setup.Send(id, value)
+	if value == nil then return AAI_Setup.SendClear(id) end
+	if not canSend() then return 0 end
+	send('s|'..id..'|'..tostring(value))
+	return 1
+end
+
+---@param id string
+---@return integer
+function AAI_Setup.SendClear(id)
+	if not canSend() then return 0 end
+	send('c|'..id)
+	return 1
+end
+
+---Withdraws every opinion of the local player.
+---@return integer
+function AAI_Setup.SendClearMine()
+	if not canSend() then return 0 end
+	send('x|')
+	return 1
+end
+
+---@param ready boolean
+---@return integer
+function AAI_Setup.SendReady(ready)
+	if not canSend() then return 0 end
+	send(ready and 'r|1' or 'r|0')
+	return 1
+end
+
+---Several opinions at once; a nil value withdraws one.
+---@param list {id: string, value: AAI_SetupValue?}[]
+---@param verb string? 'b' by default; 'p' marks them as a saved preset's
+---@return integer
+function AAI_Setup.SendBatch(list, verb)
+	if not canSend() then return 0 end
+	local head = (verb or 'b')..'|'
+	local parts, size, sent = {}, 2, 0
+	for i = 1, #list do
+		local e = list[i]
+		local part = e.id..'='..(e.value ~= nil and tostring(e.value) or '')
+		if #parts > 0 and size + #part + 1 > AAI_Setup.MessageMax then
+			send(head..tconcat(parts, ';'))
+			sent = sent + 1
+			parts, size = {}, 2
+		end
+		parts[#parts + 1] = part
+		size = size + #part + 1
+	end
+	if #parts > 0 then
+		send(head..tconcat(parts, ';'))
+		sent = sent + 1
+	end
+	return sent
+end
+
+---A preset's opinions (AAI_SetupStore.PresetOpinions: only what it changes from this lobby), sent
+---as the local player's choices in place of every choice they had: loaded, the match is set up as the
+---preset was saved.
+---@param list {id: string, value: AAI_SetupValue?}[]
+---@return integer
+function AAI_Setup.SendPreset(list)
+	local sent = AAI_Setup.SendClearMine()
+	if sent == 0 then return 0 end
+	return sent + AAI_Setup.SendBatch(list, 'p')
+end
+
+---Records one sender's opinion, or withdraws it with a nil raw value. True when the setting's
+---value changed with it.
+---@param st AAI_SetupStateTable
+---@param sender integer
+---@param id string
+---@param raw string?
+---@return boolean
+local function setOpinion(st, sender, id, raw)
+	local def, index = AAI_SetupDefs.Parse(id)
+	if not def or not acceptable(sender, def, index) then return false end
+	local value = nil
+	if raw ~= nil then
+		value = AAI_SetupDefs.Clamp(def, raw)
+		if value == nil then return false end
+	end
+	local before = AAI_Setup.Effective(id)
+	local ops = st.opinions[id]
+	if not ops then
+		if value == nil then return false end
+		ops = {}
+		st.opinions[id] = ops
+	end
+	ops[sender] = value
+	return AAI_Setup.Effective(id) ~= before
+end
+
+---Withdraws every opinion of one sender, walking the settings in their order.
+---@param st AAI_SetupStateTable
+---@param sender integer
+---@return boolean changed
+local function clearSender(st, sender)
+	local changed = false
+	local defs = AAI_SetupDefs.List
+	local n = World_GetPlayerCount()
+	for d = 1, #defs do
+		local def = defs[d]
+		local first, last = 1, 1
+		if def.scope == 'team' then last = 2 elseif def.scope == 'player' then last = n end
+		for index = first, last do
+			local id = AAI_SetupDefs.Id(def, index)
+			local ops = st.opinions[id]
+			if ops and ops[sender] ~= nil and setOpinion(st, sender, id, nil) then changed = true end
+		end
+	end
+	return changed
+end
+
+local advance -- below: the countdown and the commit
+
+---One message of the setup's channel, in the order its sender sent them.
+---@param sender integer
+---@param body string
+local function onMessage(sender, body)
+	local st = AAI_SetupState
+	if not st or st.phase == 'committed' then return end
+	if not present(sender) then return end
+	local verb, rest = ssub(body, 1, 1), ssub(body, 3)
+	local changed = false
+	if verb == 's' then
+		local bar = sfind(rest, '|', 1, true)
+		if not bar then return end
+		changed = setOpinion(st, sender, ssub(rest, 1, bar - 1), ssub(rest, bar + 1))
+	elseif verb == 'c' then
+		changed = setOpinion(st, sender, rest, nil)
+	elseif verb == 'x' then
+		changed = clearSender(st, sender)
+		if st.presetBy then st.presetBy[sender] = nil end
+	elseif verb == 'b' or verb == 'p' then
+		if verb == 'p' then
+			st.presetBy = st.presetBy or {}
+			st.presetBy[sender] = true
+		end
+		local parts = split(rest, ';')
+		for i = 1, #parts do
+			local part = parts[i]
+			local eq = sfind(part, '=', 1, true)
+			if eq then
+				local raw = ssub(part, eq + 1)
+				if setOpinion(st, sender, ssub(part, 1, eq - 1), raw ~= '' and raw or nil) then changed = true end
+			end
+		end
+	elseif verb == 'r' then
+		st.ready[sender] = rest == '1'
+	elseif verb == 'g' then
+		st.reported[sender] = true
+	elseif verb == 'm' then
+		st.ccm = st.ccm or {}
+		st.ccm[sender] = rest == '1'
+	else
+		return
+	end
+	st.revision = st.revision + 1
+	if changed then
+		st.ready = {}
+		st.countdownEnd, st.countdownAll = nil, nil
+	end
+	advance(st, false)
+	if AAI_SetupUI and AAI_SetupUI.Refresh then AAI_SetupUI.Refresh() end
+end
+AAI_Sync.Channel(AAI_Setup.Channel, AAI_Setup.MessageType, onMessage)
+
+---What the local machine says when the hold begins: whether it has CCM, in a lobby with cheats on;
+---its player's saved setup, when the lobby and the player both allow it, as much of it as a gather
+---takes; and in a gather that it has said all it will.
+---@param st AAI_SetupStateTable
+local function sendOpening(st)
+	if not canSend() then return end
+	if AAI_SetupDefs.CheatsKey() then send('m|'..(AAI_CCMActive and '1' or '0')) end
+	if AAI_Setup.OverridesAllowed() and AAI_SetupStore and AAI_SetupStore.AutoOpinions then
+		local ok, list = pcall(AAI_SetupStore.AutoOpinions, World_GetPlayerIndex(Game_GetLocalPlayer()))
+		if ok and list then
+			local taken = {}
+			for i = 1, #list do
+				local def = AAI_SetupDefs.Parse(list[i].id)
+				if def and AAI_Setup.GatherTakes(def) then taken[#taken + 1] = list[i] end
+			end
+			if #taken > 0 then AAI_Setup.SendPreset(taken) end
+		end
+	end
+	if st.phase == 'gather' then send('g|') end
+end
+
+--#endregion Messages
+
+--#region Fake players
+
+-- The console speaks for the dev store's fake humans (AAI_FakeHumans) as their machines would: a
+-- broadcast as that player, numbered on the channel, so it takes the engine's path and AAI_Sync's.
+-- A single-machine match delivers a broadcast sent as any player with that player as its sender.
+
+---The number each fake player's next message carries, by player index.
+---@type table<integer, integer>
+AAI_SetupFakeSeq = {}
+
+---Reserves `count` message numbers for a fake player and returns the first: a test that sends them
+---out of order or twice takes them here.
+---@param playerIndex integer
+---@param count integer?
+---@return integer
+function AAI_Setup.FakeReserve(playerIndex, count)
+	local first = AAI_SetupFakeSeq[playerIndex] or AAI_Sync.Expected(AAI_Setup.Channel, playerIndex)
+	AAI_SetupFakeSeq[playerIndex] = first + (count or 1)
+	return first
+end
+
+---Sends a body on the setup's channel as a fake player, carrying number `seq`.
+---@param playerIndex integer
+---@param seq integer
+---@param body string
+function AAI_Setup.FakeSendAt(playerIndex, seq, body)
+	if not AAI_FakeHumans[playerIndex] then
+		print(sformat('[setup] fake: player %s is not a fake human', tostring(playerIndex)))
+		return
+	end
+	local p = World_GetPlayerAt(playerIndex)
+	Command_PlayerBroadcastMessage(p, p, AAI_Setup.MessageType, AAI_Sync.Wrap(seq, body))
+end
+
+---Sends a body as a player: a fake one's next message, or the local player's own through its
+---machine's numbering, as a click would.
+---@param playerIndex integer
+---@param body string
+function AAI_Setup.FakeSend(playerIndex, body)
+	if playerIndex == World_GetPlayerIndex(Game_GetLocalPlayer()) then
+		AAI_Sync.Send(AAI_Setup.Channel, body)
+		return
+	end
+	AAI_Setup.FakeSendAt(playerIndex, AAI_Setup.FakeReserve(playerIndex, 1), body)
+end
+
+---Prints the setup's state on one `[setup] state` line for a test reading the log: its tag, the
+---phase, the seconds left on a countdown, who is present and who ready, and each id's value.
+---@param tag string
+---@param ids string[]?
+function AAI_Setup.FakeReport(tag, ids)
+	local st = AAI_SetupState
+	local humans, ready = AAI_Setup.Humans(), {}
+	for i = 1, #humans do
+		if st and st.ready[humans[i]] then ready[#ready + 1] = humans[i] end
+	end
+	local left = AAI_Setup.CountdownRemaining()
+	local parts = { sformat('[setup] state %s phase=%s countdown=%s humans=%s ready=%s revision=%d', tag,
+		AAI_Setup.Phase(), left and sformat('%.1f', left) or '-', tconcat(humans, ','),
+		#ready > 0 and tconcat(ready, ',') or '-', AAI_Setup.Revision()) }
+	local list = ids or {}
+	for i = 1, #list do
+		parts[#parts + 1] = sformat('%s=%s', list[i], tostring(AAI_Setup.Effective(list[i])))
+	end
+	print(tconcat(parts, ' '))
+end
+
+--#endregion Fake players
+
+--#region Hold
+
+-- The stock HUD's own hide flags, and the setup's: everything placed against the stock HUD
+-- (AAI_HUDAnchorStyle) hides with it while the menu is up. The minimap stays: it shows where the
+-- camera has gone when a player is picked.
+AAI_Setup.HoldFlag = 'aaiSetupHold'
+local hudFlags = { 'hideCommandCard', 'hideBattleGroup', 'hidePlayerAbilityPanel', 'hideFactionAbilityPanel',
+	'hideGUC', 'hideObjectives', AAI_Setup.HoldFlag }
+
+---@param hide boolean
+local function hideHUD(hide)
+	-- The stock HUD hides its whole bottom-right dock with the command card, and in a replay the
+	-- playback controls are in that dock: a viewer keeps them to speed through the hold, and what
+	-- sits against the dock (the resource panel, the settings tag) stays with it.
+	local keepDock = replay()
+	for i = 1, World_GetPlayerCount() do
+		local entry = Core_GetPlayersTableEntry(World_GetPlayerAt(i))
+		if entry and entry.scarModel then
+			for k = 1, #hudFlags do entry.scarModel[hudFlags[k]] = hide end
+			if keepDock then
+				entry.scarModel.hideCommandCard = false
+				entry.scarModel[AAI_Setup.HoldFlag] = false
+			end
+			UI_SetPlayerDataContext(entry.id, entry.scarModel)
+		end
+	end
+end
+
+---The world shown with the menu over it and nothing to click in the HUD, or back to normal. Core's
+---own hold is fullscreen mode, which hides every scripted presenter with the taskbar.
+---@param hold boolean
+local function holdView(hold)
+	if hold then
+		-- The match loads faded out, and core fades it in only on the way to Start.
+		Game_FadeToBlack(FADE_IN, 0.5)
+		Util_NormalMode()
+		hideHUD(true)
+		if AAI_SettingsUI_ShowForSetup then AAI_SettingsUI_ShowForSetup() end
+		if AAI_Setup.HoldInput == 'camera' then
+			Game_SetInputEnabledFlag(Game_ConvertInputEnabledFlagEnumToInt(IEF_Camera))
+		end
+		Misc_ClearSelection()
+		Misc_SetSelectionInputEnabled(false)
+		Misc_SetDefaultCommandsEnabled(false)
+	else
+		hideHUD(false)
+		-- The unit panel still selects squads through the hold, though they take no orders.
+		Misc_ClearSelection()
+		Misc_SetSelectionInputEnabled(true)
+		Misc_SetDefaultCommandsEnabled(true)
+		if AAI_Setup.HoldInput == 'camera' then
+			Game_SetInputEnabledFlag(Game_ConvertInputEnabledFlagEnumToInt(IEF_All))
+		end
+	end
+end
+
+-- From this index on, resources the game accrues by itself from the first tick: battlegroup XP and
+-- 3.0's ultimate resource. Each turns into a point at a threshold, the ultimate one an upgrade no
+-- reset takes back, so the hold keeps them where its first tick found them on every tick.
+local pinnedFrom = 5
+
+---@return integer[]
+local function resourceTypes()
+	return { RT_Manpower, RT_Munition, RT_Fuel, RT_Command, RT_Action, RT_Ultimate }
+end
+
+---Whose game AI was on when the hold began.
+---@param st AAI_SetupStateTable
+local function snapshot(st)
+	st.aiEnabled = {}
+	for i = 1, World_GetPlayerCount() do
+		st.aiEnabled[i] = AI_IsEnabled(World_GetPlayerAt(i)) == true
+	end
+end
+
+---Each player's resources as the hold's first tick finds them. Not at PreStart: the game hands out
+---the starting resources between PreStart and the first tick, so a PreStart reading is all zeros
+---and putting it back at the commit took the whole start away.
+---@param st AAI_SetupStateTable
+local function snapshotResources(st)
+	local types = resourceTypes()
+	st.resources = {}
+	for i = 1, World_GetPlayerCount() do
+		local p = World_GetPlayerAt(i)
+		local row = {}
+		for k = 1, #types do row[k] = Player_GetResource(p, types[k]) end
+		st.resources[i] = row
+	end
+end
+
+---Everything the hold gave the players back as it was: what they were paid during it, and
+---anything they queued.
+---@param st AAI_SetupStateTable
+local function undoHold(st)
+	local types = resourceTypes()
+	for i = 1, World_GetPlayerCount() do
+		local p = World_GetPlayerAt(i)
+		local eg = Player_GetEntities(p)
+		for j = 1, EGroup_CountSpawned(eg) do
+			local e = EGroup_GetSpawnedEntityAt(eg, j)
+			if Entity_HasProductionQueue(e) then
+				for k = Entity_GetProductionQueueSize(e) - 1, 0, -1 do
+					Entity_CancelProductionQueueItem(e, k)
+				end
+			end
+		end
+		local row = st.resources and st.resources[i]
+		if row then
+			-- A row saved by an older build is shorter.
+			for k = 1, #types do
+				if row[k] then Player_SetResource(p, types[k], row[k]) end
+			end
+		end
+		if st.aiEnabled and st.aiEnabled[i] then AAI_AI_Enable_Orig(p, true) end
+	end
+end
+
+---The self-accruing resources back to the hold's first tick, before either reaches its threshold.
+---@param st AAI_SetupStateTable
+local function pinAccrual(st)
+	local types = resourceTypes()
+	for i = 1, World_GetPlayerCount() do
+		local row = st.resources and st.resources[i]
+		if row then
+			local p = World_GetPlayerAt(i)
+			for k = pinnedFrom, #types do
+				if row[k] then Player_SetResource(p, types[k], row[k]) end
+			end
+		end
+	end
+end
+
+---Whatever an AI slot's squads were ordered, stopped as it lands; a retreat goes on. A person's squads are theirs.
+local function stopAISquads()
+	local sg = SGroup_CreateIfNotFound('AAI_SetupHoldStill')
+	for i = 1, World_GetPlayerCount() do
+		local p = World_GetPlayerAt(i)
+		if not AAI_IsHuman(p) then
+			local squads = Player_GetSquads(p)
+			for k = 1, SGroup_CountSpawned(squads) do
+				local squad = SGroup_GetSpawnedSquadAt(squads, k)
+				if Squad_HasActiveCommand(squad) and not Squad_IsRetreating(squad) then
+					SGroup_Single(sg, squad)
+					Cmd_Stop(sg)
+				end
+			end
+		end
+	end
+end
+
+---Every AI slot stands still through the hold. The game's AI only comes into being on the first tick, after the
+---switch-off at the hold's start, and makes its opening moves there -- a capture walked during the screen -- so it is
+---switched off again and whatever it ordered is stopped.
+local function holdStill()
+	for i = 1, World_GetPlayerCount() do
+		local p = World_GetPlayerAt(i)
+		if not AAI_IsHuman(p) then AAI_AI_Enable_Orig(p, false) end
+	end
+	stopAISquads()
+end
+
+---The AI slots stand still for AIStartWait from the start of play: the script AIs' unit control and spending
+---paused (AAI_C_Pause, through which adoption goes on), and what the game's own AI orders stopped -- it stays
+---on, since it picks the battlegroups. Only for a person playing themselves: a human slot an AI drives (debug, as
+---in a batch, or General Mode) has nobody to wait for.
+---@param st AAI_SetupStateTable
+local function startWait(st)
+	local wait = AAI_Setup.AIStartWait
+	if wait <= 0 then return end
+	local people = 0
+	for i = 1, World_GetPlayerCount() do
+		if present(i) and not AAI_Manager.IsAI(i) then people = people + 1 end
+	end
+	if people == 0 then return end
+	st.waitUntil = realGameTime() + wait
+	AAI_C_Pause = true
+	if not Rule_Exists(AAI_Setup_WaitTick) then Rule_Add(AAI_Setup_WaitTick) end
+	print(sformat('[setup] the AI slots wait %.1f s', wait))
+end
+
+function AAI_Setup_WaitTick()
+	local st = AAI_SetupState
+	if st and st.waitUntil and realGameTime() < st.waitUntil then
+		stopAISquads()
+		return
+	end
+	if st then st.waitUntil = nil end
+	AAI_C_Pause = false
+	Rule_RemoveMe()
+end
+
+local function listen()
+	AAI_Sync.Open(AAI_Setup.Channel)
+	if not Rule_Exists(AAI_Setup_Tick) then Rule_Add(AAI_Setup_Tick) end
+end
+
+local function stopListening()
+	AAI_Sync.Close(AAI_Setup.Channel)
+	if Rule_Exists(AAI_Setup_Tick) then Rule_Remove(AAI_Setup_Tick) end
+end
+
+---@param st AAI_SetupStateTable
+local function openMenu(st)
+	if st.mode ~= 'menu' then return end
+	holdView(true)
+	if AAI_SetupCCM then AAI_SetupCCM.Hold(true) end
+	if AAI_SetupUI and AAI_SetupUI.Open then AAI_SetupUI.Open() end
+end
+
+--#endregion Hold
+
+--#region Commit
+
+---The handicaps, after the lobby's starting resources and before the AI's own starting manpower.
+---@param st AAI_SetupStateTable
+local function applyHandicaps(st)
+	local income = { { 'hc_manpower', RT_Manpower }, { 'hc_munitions', RT_Munition }, { 'hc_fuel', RT_Fuel } }
+	for i = 1, World_GetPlayerCount() do
+		local p = World_GetPlayerAt(i)
+		for k = 1, #income do
+			local v = AAI_Setup.PlayerValue(income[k][1], i)
+			if v ~= 100 then Modify_PlayerResourceRate(p, income[k][2], v * 0.01, MUT_Multiplication) end
+		end
+		local start = AAI_Setup.PlayerValue('hc_start', i)
+		if start ~= 100 then
+			for k = 1, #income do
+				local rt = income[k][2]
+				Player_SetResource(p, rt, floor(Player_GetResource(p, rt) * start * 0.01))
+			end
+		end
+		local upkeep = AAI_Setup.PlayerValue('hc_upkeep', i)
+		if upkeep ~= 100 then AAI_ScaleUpkeep(p, upkeep * 0.01) end
+		local accuracy = AAI_Setup.PlayerValue('hc_received_acc', i)
+		if accuracy ~= 100 then AAI_ScaleInfantryReceivedAccuracy(p, accuracy * 0.01) end
+		if AAI_Setup.PlayerValue('hc_popcap', i) ~= 0 then
+			if not (AAI_Options.g_custom_popcap and AAI_Options.g_custom_popcap.value) then
+				st.popBase[i] = Player_GetMaxPopulationCap(p, CT_Personnel)
+			end
+			AAI_Setup.SetPopcap(p, 0)
+		end
+		print(sformat('[setup] player %d handicap: income %d/%d/%d%%, upkeep %d%%, start %d%%, popcap %+d, received accuracy %d%%', i,
+			AAI_Setup.PlayerValue('hc_manpower', i), AAI_Setup.PlayerValue('hc_munitions', i),
+			AAI_Setup.PlayerValue('hc_fuel', i), upkeep, start, AAI_Setup.PlayerValue('hc_popcap', i), accuracy))
+	end
+end
+
+---A player's population cap: the lobby's, or the game's own, plus an AI bonus and the handicap.
+---@param player Player
+---@param extra integer the AI's bonus, 0 for none
+function AAI_Setup.SetPopcap(player, extra)
+	local i = World_GetPlayerIndex(player)
+	local st = AAI_SetupState
+	local base
+	local option = AAI_Options.g_custom_popcap
+	if option and option.value then
+		base = option.value
+	elseif st and st.popBase[i] then
+		base = st.popBase[i]
+	else
+		base = Player_GetMaxPopulationCap(player, CT_Personnel)
+	end
+	Player_SetPopCapOverride(player, base + extra + AAI_Setup.PlayerValue('hc_popcap', i))
+end
+
+---Every decided setting, written so that nothing after the commit depends on who is still here.
+---@param st AAI_SetupStateTable
+local function decideAll(st)
+	local values = {}
+	local defs = AAI_SetupDefs.List
+	local n = World_GetPlayerCount()
+	for d = 1, #defs do
+		local def = defs[d]
+		local last = 1
+		if def.scope == 'team' then last = 2 elseif def.scope == 'player' then last = n end
+		for index = 1, last do
+			local id = AAI_SetupDefs.Id(def, index)
+			local v = decided(st, def, index, id)
+			if v ~= nil then values[id] = v end
+		end
+	end
+	st.values = values
+end
+
+---Every setting the commit moved off the lobby's value and that applies, in the settings' order.
+---@param st AAI_SetupStateTable
+---@return {def: AAI_SetupDef, index: integer?, id: string, value: AAI_SetupValue, lobby: AAI_SetupValue?}[]
+local function changedFromLobby(st)
+	local out = {}
+	local defs = AAI_SetupDefs.List
+	local n = World_GetPlayerCount()
+	for d = 1, #defs do
+		local def = defs[d]
+		local last = def.scope == 'team' and 2 or (def.scope == 'player' and n or 1)
+		for k = 1, last do
+			local index = def.scope ~= 'global' and k or nil
+			local id = AAI_SetupDefs.Id(def, index)
+			if st.values[id] ~= nil and AAI_SetupDefs.Required(def, index, AAI_Setup.Effective) then
+				local value = AAI_Setup.Effective(id)
+				local lobby = AAI_SetupDefs.Resolve(def, index, AAI_SetupDefs.Default(def, index), AAI_Setup.Effective)
+				if value ~= nil and value ~= lobby then
+					out[#out + 1] = { def = def, index = index, id = id, value = value, lobby = lobby }
+				end
+			end
+		end
+	end
+	return out
+end
+
+local sectionTitles = {}
+for i = 1, #AAI_SetupDefs.Sections do
+	local s = AAI_SetupDefs.Sections[i]
+	sectionTitles[s.id] = s.title
+end
+
+---Tells everyone what the saved setups changed in a gather, where no screen showed it: a log line by
+---player index, and an event cue on each machine naming humans by name and AIs as the local player
+---knows them from the setup screen. Only the cue's words differ between machines.
+---@param st AAI_SetupStateTable
+local function announce(st)
+	local list = changedFromLobby(st)
+	if #list == 0 then return end
+	local logParts, lines = {}, {}
+	local localIndex = World_GetPlayerIndex(Game_GetLocalPlayer())
+	for i = 1, #list do
+		local c = list[i]
+		local def = c.def
+		local value, lobby = AAI_SetupDefs.Format(def, c.value), AAI_SetupDefs.Format(def, c.lobby)
+		logParts[i] = sformat('%s=%s (lobby %s)', c.id, value, lobby)
+		if i <= AAI_Setup.AnnounceMax then
+			local who = ''
+			if def.scope == 'team' then
+				who = sformat('Team %d: ', c.index)
+			elseif def.scope == 'player' then
+				local p = World_GetPlayerAt(c.index)
+				local name
+				if AAI_IsHuman(p) then
+					name = Loc_ToAnsi(Player_GetDisplayName(p))
+				elseif AAI_SetupStore and localIndex then
+					name = AAI_SetupStore.RelationLabel(localIndex, c.index)
+				else
+					name = sformat('玩家 %d', c.index)
+				end
+				who = sformat('%s: ', tostring(name))
+			end
+			lines[#lines + 1] = sformat('%s%s > %s: %s (lobby %s)', who, sectionTitles[def.section] or def.section,
+				def.label, value, lobby)
+		end
+	end
+	if #list > AAI_Setup.AnnounceMax then lines[#lines + 1] = sformat('……还有 %d 项', #list - AAI_Setup.AnnounceMax) end
+	print('[setup] presets changed: '..tconcat(logParts, '; '))
+	local title, text = TEUtils.AnsiToLoc('已应用已保存的设置'), TEUtils.AnsiToLoc('相比大厅的改动：\n'..tconcat(lines, '\n'))
+	-- Declared with string texts and without ECV_Queue; the engine takes LocStrings and has the constant.
+	---@diagnostic disable-next-line: param-type-mismatch, undefined-global
+	UI_CreateEventCue(title, text, 'high_priority', 'icons/objectives/threat_group', '', ECV_Queue, 60.0)
+end
+
+local function commit()
+	local st = AAI_SetupState
+	if not st or st.phase == 'committed' then return end
+	decideAll(st)
+	st.phase = 'committed'
+	st.revision = st.revision + 1
+	st.countdownEnd, st.countdownAll = nil, nil
+	local now = realGameTime()
+	st.offset = now - (st.holdStart or now)
+	st.frozenAt = nil
+	shiftClock(st.offset)
+	print(sformat('[setup] commit after %.1f s', st.offset))
+	stopListening()
+	if st.mode == 'menu' then holdView(false) end
+	undoHold(st)
+	AAI_CommitSetup()
+	for i = 1, #commitHooks do commitHooks[i]() end
+	applyHandicaps(st)
+	if AAI_SetupCCM then
+		AAI_SetupCCM.Hold(false)
+		AAI_SetupCCM.Apply()
+	end
+	if AAI_SetupUI and AAI_SetupUI.Close then AAI_SetupUI.Close() end
+	if st.mode == 'gather' then announce(st) end
+	startWait(st)
+	---@diagnostic disable-next-line: undefined-global
+	StartMission_ReleaseHold()
+end
+
+---The countdown, kept to who is ready now, and the commit when it ends or a gather completes. A
+---message only moves the countdown: the commit is the tick rule's, so nothing removes the message
+---event from inside its own handler.
+---@param st AAI_SetupStateTable
+---@param mayCommit boolean
+advance = function(st, mayCommit)
+	local now = realGameTime()
+	local humans = AAI_Setup.Humans()
+	if st.phase == 'gather' then
+		for i = 1, #humans do
+			if not st.reported[humans[i]] then
+				if now - (st.holdStart or now) < AAI_Setup.GatherTimeout then return end
+				if mayCommit then
+					print('[setup] WARNING: player '..humans[i]..' never reported its saved setup; committing without it')
+				end
+				break
+			end
+		end
+		if mayCommit then commit() end
+		return
+	end
+	if st.phase ~= 'hold' and st.phase ~= 'countdown' then return end
+	local n = #humans
+	if n == 0 then
+		if mayCommit then commit() end
+		return
+	end
+	local ready = 0
+	for i = 1, n do
+		if st.ready[humans[i]] then ready = ready + 1 end
+	end
+	local phase = st.phase
+	if ready == n then
+		local target = now + AAI_Setup.CountdownAll
+		if not st.countdownEnd or st.countdownEnd > target then st.countdownEnd = target end
+		st.countdownAll = true
+	elseif ready * 2 > n then
+		if not st.countdownEnd or st.countdownAll then st.countdownEnd = now + AAI_Setup.CountdownMajority end
+		st.countdownAll = false
+	else
+		st.countdownEnd, st.countdownAll = nil, nil
+	end
+	st.phase = st.countdownEnd and 'countdown' or 'hold'
+	if st.phase ~= phase then st.revision = st.revision + 1 end
+	if mayCommit and st.countdownEnd and now >= st.countdownEnd then commit() end
+end
+
+-- The lobby's AI difficulties as last seen: they arrive by event during the hold, after the
+-- menu has drawn the default.
+local seenDifficulties = ''
+
+function AAI_Setup_Tick()
+	local st = AAI_SetupState
+	if not st then return end
+	if st.phase ~= 'committed' then
+		if st.resources then pinAccrual(st) else snapshotResources(st) end
+		holdStill()
+	end
+	local seen = AIDifficulty and tconcat(AIDifficulty, ',') or ''
+	if seen ~= seenDifficulties then
+		seenDifficulties = seen
+		st.revision = st.revision + 1
+	end
+	advance(st, true)
+end
+
+--#endregion Commit
+
+--#region Delegates
+
+---The hold begins where core would start the match: every Start delegate waits for the commit. Without one, play
+---starts here.
+function AAI_Setup_PreStart()
+	local st = AAI_SetupState
+	if not st then return end
+	if st.phase == 'committed' then
+		startWait(st)
+		return
+	end
+	---@diagnostic disable-next-line: undefined-global
+	StartMission_Hold()
+	local now = realGameTime()
+	st.holdStart = now
+	st.frozenAt = now
+	snapshot(st)
+	AAI_AI_EnableAll_Orig(false)
+	listen()
+	openMenu(st)
+	sendOpening(st)
+end
+
+function AAI_Setup_OnGameRestore()
+	local st = AAI_SetupState
+	if st and st.waitUntil and not Rule_Exists(AAI_Setup_WaitTick) then Rule_Add(AAI_Setup_WaitTick) end
+	if not st or st.mode == 'skip' then
+		releaseClock()
+		return
+	end
+	if st.phase == 'committed' then
+		shiftClock(st.offset)
+		if AAI_SetupCCM then AAI_SetupCCM.Restore() end
+		return
+	end
+	print('[setup] restored during the hold: '..st.mode)
+	listen()
+	openMenu(st)
+end
+
+--#endregion Delegates

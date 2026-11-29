@@ -1,0 +1,791 @@
+-- Where a unit stands (docs/context/aai.md, *The positioning layer*). The terms every placement weighs, in one place:
+-- the anti-tank and machine-gun lanes, the set-up paths and their sidesteps, the towed guns' sites, the vehicles' spots
+-- and the contact stand each keep their own candidates and their own formula, and read these through here -- the
+-- claims the team's other assets hold and the crowd they make, how far enemy artillery widens it, the screen of the
+-- team's own infantry ahead, the enemy believed to see a spot, how much of a lane a spot covers, what a move costs, and
+-- how exposed the end of a walk is.
+
+AAI_Pos = {}
+
+local max = math.max
+local min = math.min
+local sqrt = math.sqrt
+local abs = math.abs
+local eps = 0.0001
+-- A walk's polyline segment shorter than this is a point.
+local walkEps = 0.001
+
+-- Rebuilt within a game instant, never saved.
+local pos_claims = { at = { {}, {} }, hmg = { {}, {} } }
+local pos_near = {}
+local pos_pt = World_Pos(0.0, 0.0, 0.0)
+
+--#region Lines
+
+---Whether two points see each other on the lattice; unknown (the map not built) counts as seen, the
+---wider spacing.
+---@param ax number
+---@param az number
+---@param bx number
+---@param bz number
+---@return boolean
+function AAI_Pos.Sees(ax, az, bx, bz)
+	return AAI_CoverMap.Line(ax, az, bx, bz, true) ~= false
+end
+
+---Whether a gun at (ax, az) has its line to (bx, bz): no shot blocker on it and, with LOS_SightCells, no sight
+---blocker either (AAI_C.LatticeSees); unknown counts as clear.
+---@param ax number
+---@param az number
+---@param bx number
+---@param bz number
+---@return boolean
+function AAI_Pos.Clear(ax, az, bx, bz)
+	if AAI_CoverMap.Line(ax, az, bx, bz) == false then return false end
+	return not AAI_Personality.LOS_SightCells or AAI_CoverMap.Line(ax, az, bx, bz, true) ~= false
+end
+
+--#endregion
+
+--#region Claims and the crowd
+
+---The team's assets of a class as the spacing and the recorder read them: a towed gun where it is set
+---up, a casemate where it stands still, either where the last AI order sends it while it goes, else
+---where it stands. Read once per team per game-time instant.
+---A class's ("at" when nil): an anti-tank asset is one whose profile targets armour, a machine gun one of
+---AAI_C.GunClass "hmg".
+---@param teamIndex integer
+---@param cls string?
+---@return table claims { n, id = SquadID[], x = number[], z = number[], setUp = boolean[], towed = boolean[] }
+function AAI_Pos.Claims(teamIndex, cls)
+	cls = cls or "at"
+	local byTeam = pos_claims[cls]
+	local c = byTeam[teamIndex]
+	if not c then c = {}; byTeam[teamIndex] = c end
+	local now = World_GetGameTime()
+	if c.t == now then return c end
+	c.t = now
+	c.id, c.x, c.z, c.setUp, c.towed = c.id or {}, c.x or {}, c.z or {}, c.setUp or {}, c.towed or {}
+	local n = 0
+	AAI_C.ForEachSquadInfo(function(si)
+		local s = si.squad
+		local uc = si.ucSetting
+		local isAT = cls == "at" and AAI_Pos.ATAsset(si)
+		if (isAT or cls == "hmg" and uc) and Squad_IsValid(si.squadID) and Squad_Count(s) > 0
+				and (isAT or uc ~= nil and not uc.targetsArmor and AAI_C.GunClass(s) == "hmg")
+				and TEUtils.TeamIndex(Squad_GetPlayerOwner(s)) == teamIndex and not Squad_IsRetreating(s) then
+			local towed = Squad_HasTeamWeapon(s) and not TEUtils.IsSquadVehicle(s)
+			local p = Squad_GetPosition(s)
+			local x, z = p.x, p.z
+			local up
+			if towed then
+				up = not si.towCarrier and not Squad_IsInHoldSquad(s) and Squad_HasSetupTeamWeapon(s)
+			else
+				up = not Squad_IsMoving(s)
+			end
+			local d = not up and AAI_Pos.Destination(si)
+			if d then x, z = d.x, d.z end
+			n = n + 1
+			c.id[n], c.x[n], c.z[n], c.setUp[n], c.towed[n] = si.squadID, x, z, up, towed
+		end
+	end)
+	for i = #c.id, n + 1, -1 do
+		c.id[i], c.x[i], c.z[i], c.setUp[i], c.towed[i] = nil, nil, nil, nil, nil
+	end
+	c.n = n
+	return c
+end
+
+---Whether a squad is an anti-tank asset to the spacing, a line's gun slot and a push: a unit-control profile that
+---targets armour, or a vehicle setting that says so (`atAsset`) for a vehicle under vehicle control.
+---@param si AAI_SquadInfo
+---@return boolean
+function AAI_Pos.ATAsset(si)
+	local uc = si.ucSetting
+	if uc then return uc.targetsArmor == true end
+	local vc = si.vcSetting
+	return vc ~= nil and vc.atAsset == true
+end
+
+---Where a squad is walking to: the engine's destination, else the last AI order's spot while its
+---queued movement runs; nil when it is going nowhere.
+---@param si AAI_SquadInfo
+---@return Position?
+function AAI_Pos.Destination(si)
+	local s = si.squad
+	if si.towCarrier then
+		local carrier = AAI_C.GetSquadInfo(si.towCarrier)
+		if carrier and carrier.towJob then return carrier.towJob.dest end
+	end
+	if Squad_HasDestination(s) then return Squad_GetDestination(s) end
+	if si.movePos and QueuedMovement_SquadIDHasWaypoints(si.squadID) then return si.movePos end
+	return nil
+end
+
+---What one other asset `d` metres off costs a spot, on the lane-value scale: Cover_CrowdWeight on top
+---of it, nothing at the radius -- Cover_SpaceLOS with a sightline between the two, Cover_SpaceBlocked
+---without, times `mult` -- as (1 - d / radius) ^ Cover_SpaceExp.
+---@param d number
+---@param sees boolean
+---@param mult number? how far the enemy widens the spacing (AAI_Pos.Punish)
+---@return number
+function AAI_Pos.CrowdOf(d, sees, mult)
+	local P = AAI_Personality
+	local r = (sees and P.Cover_SpaceLOS or P.Cover_SpaceBlocked) * (mult or 1.0)
+	if r <= 0.0 or d >= r then return 0.0 end
+	return P.Cover_CrowdWeight * (1.0 - d / r) ^ P.Cover_SpaceExp
+end
+
+---How far the enemy widens the spacing at a spot by what punishes a clump there: 1 + Cover_ArtySpread times the
+---Indirect weight believed within Cover_ArtyRadius over Cover_ArtyRef, at most 1.
+---@param x number
+---@param z number
+---@param enemyTeam integer
+---@return number
+function AAI_Pos.Punish(x, z, enemyTeam)
+	local P = AAI_Personality
+	if P.Cover_ArtySpread <= 0.0 then return 1.0 end
+	pos_pt.x, pos_pt.z = x, z
+	local w = AAI_POI.WeightNear(pos_pt, enemyTeam, P.Cover_ArtyRadius, AAI_D_WeightType.Indirect)
+	return 1.0 + P.Cover_ArtySpread * min(1.0, w / max(eps, P.Cover_ArtyRef))
+end
+
+---The crowd at a spot: every other asset of the class ("at" when nil) of the team, towed gun or casemate,
+---where AAI_Pos.Claims puts it, each by AAI_Pos.CrowdOf. `skip` leaves out the guns a plan is about to
+---place.
+---@param teamIndex integer
+---@param x number
+---@param z number
+---@param exceptID SquadID?
+---@param mult number?
+---@param skip table<SquadID, boolean>?
+---@param cls string?
+---@return number
+function AAI_Pos.Crowd(teamIndex, x, z, exceptID, mult, skip, cls)
+	local P = AAI_Personality
+	local c = AAI_Pos.Claims(teamIndex, cls)
+	local reach = max(P.Cover_SpaceLOS, P.Cover_SpaceBlocked) * (mult or 1.0)
+	local r2 = reach * reach
+	local total = 0.0
+	for i = 1, c.n do
+		local id = c.id[i]
+		if id ~= exceptID and not (skip and skip[id]) then
+			local dx, dz = c.x[i] - x, c.z[i] - z
+			local d2 = dx * dx + dz * dz
+			if d2 < r2 then
+				total = total + AAI_Pos.CrowdOf(sqrt(d2), AAI_Pos.Sees(x, z, c.x[i], c.z[i]), mult)
+			end
+		end
+	end
+	return total
+end
+
+---Where a vehicle has decided to stand, so a team-mate choosing its own spot keeps clear of it. Kept in the
+---tasking's saved state.
+---@param teamIndex integer
+---@param squadID integer
+---@param x number
+---@param z number
+function AAI_Pos.ClaimSpot(teamIndex, squadID, x, z)
+	local v = AAI_Tasking_Var
+	if not v.spots then v.spots = { {}, {} } end
+	local claims = v.spots[teamIndex]
+	if not claims then return end
+	claims[squadID] = { x = x, z = z, till = World_GetGameTime() + AAI_Personality.VehicleSpot_ClaimSeconds }
+end
+
+---How many team-mates stand at or have claimed a spot near this one.
+---@param teamIndex integer
+---@param x number
+---@param z number
+---@param exceptID integer
+---@return integer
+function AAI_Pos.SpotCrowd(teamIndex, x, z, exceptID)
+	local claims = AAI_Tasking_Var.spots and AAI_Tasking_Var.spots[teamIndex]
+	if not claims then return 0 end
+	local now = World_GetGameTime()
+	local r = AAI_Personality.VehicleSpot_CrowdRadius
+	local n = 0
+	for id, c in pairs(claims) do
+		if c.till < now then
+			claims[id] = nil
+		elseif id ~= exceptID and (c.x - x) ^ 2 + (c.z - z) ^ 2 <= r * r then
+			n = n + 1
+		end
+	end
+	return n
+end
+
+--#endregion
+
+--#region The screen and being seen
+
+---The team's line squads in a corridor -- within Cover_LaneWidth either side of the way from (px, pz)
+---along (ex, ez), from Cover_ClusterRadius behind it to Cover_LaneReach out -- and how far out the most
+---forward of them stands (nil with none).
+---@param teamIndex integer
+---@param px number
+---@param pz number
+---@param ex number unit direction
+---@param ez number
+---@return integer n
+---@return number? fwd
+function AAI_Pos.Corridor(teamIndex, px, pz, ex, ez)
+	local P = AAI_Personality
+	local line = AAI_C.TeamAnchors(teamIndex).line
+	local n, fwd = 0, nil
+	local width, back, reach = P.Cover_LaneWidth, -P.Cover_ClusterRadius, P.Cover_LaneReach
+	for i = 1, #line do
+		local u = line[i]
+		local dx, dz = u.x - px, u.z - pz
+		local along = dx * ex + dz * ez
+		if along >= back and along <= reach and abs(dx * ez - dz * ex) <= width then
+			n = n + 1
+			if not fwd or along > fwd then fwd = along end
+		end
+	end
+	return n, fwd
+end
+
+---The screen a gun at (x, z) facing (ex, ez) stands behind: how far it may go forward (or must go back)
+---to stand Cover_DepthSafe behind the most forward of the team's own infantry in the corridor ahead of it
+---(AAI_Pos.Corridor). Nil with no infantry there to screen it.
+---@param teamIndex integer
+---@param x number
+---@param z number
+---@param ex number unit direction toward what it faces
+---@param ez number
+---@return number? room metres along (ex, ez), negative to step back
+function AAI_Pos.Screen(teamIndex, x, z, ex, ez)
+	local n, fwd = AAI_Pos.Corridor(teamIndex, x, z, ex, ez)
+	if n == 0 or not fwd then return nil end
+	return fwd - AAI_Personality.Cover_DepthSafe
+end
+
+---How much of the enemy the team believes could see a spot, in mainline squads (Stress_WeightRef):
+---the believed concentrations within UnitControl_SightStandoff, each at Cover_SightBlockedShare when
+---the lattice's sight blockers stand between.
+---@param x number
+---@param z number
+---@param enemyTeam integer
+---@return number
+function AAI_Pos.SightExposure(x, z, enemyTeam)
+	local P = AAI_Personality
+	pos_pt.x, pos_pt.z = x, z
+	AAI_POI.Near(pos_near, pos_pt, P.UnitControl_SightStandoff, AAI_POI_Kind_Concentration, enemyTeam, false)
+	local total = 0.0
+	for i = 1, #pos_near do
+		local g = pos_near[i]
+		local share = AAI_Pos.Sees(g.x, g.z, x, z) and 1.0 or P.Cover_SightBlockedShare
+		total = total + (g.believed or 0.0) * share
+	end
+	return total / max(eps, P.Stress_WeightRef)
+end
+
+--#endregion
+
+--#region Covering ground
+
+---How much of a lane a gun covers from `d` metres off its point: all of it with Cover_DepthSafe to spare in
+---its range, fading to nothing at the range itself -- a vehicle stopping short of the point is still in
+---reach -- and, on the gun's own lane, a Cover_DepthSafe further, so a front swaying about does not re-site
+---it each time.
+---@param d number
+---@param range number
+---@param own boolean?
+---@return number
+function AAI_Pos.ReachShare(d, range, own)
+	local P = AAI_Personality
+	local fade = max(eps, P.Cover_DepthSafe)
+	return max(0.0, min(1.0, (range + (own and fade or 0.0) - d) / fade))
+end
+
+---What a spot at (x, z) covers of the ground at (px, pz): its reach share there (AAI_Pos.ReachShare), at
+---Cover_BlockedSee where the line between them is not clear (AAI_Pos.Clear). The line is read only where the reach
+---covers anything.
+---@param x number
+---@param z number
+---@param px number
+---@param pz number
+---@param range number
+---@param own boolean?
+---@return number
+function AAI_Pos.Covers(x, z, px, pz, range, own)
+	local reach = AAI_Pos.ReachShare(sqrt((x - px) ^ 2 + (z - pz) ^ 2), range, own)
+	if reach <= 0.0 then return 0.0 end
+	return reach * (AAI_Pos.Clear(x, z, px, pz) and 1.0 or AAI_Personality.Cover_BlockedSee)
+end
+
+---The contact band a stand sits in, 0..1: 1 from `near` to `far` metres from the believed enemy, falling to 0 over
+---`fade` either side.
+---@param d number metres from the believed enemy
+---@param near number
+---@param far number
+---@param fade number
+---@return number
+function AAI_Pos.Band(d, near, far, fade)
+	return d < near and 1.0 - (near - d) / fade or d > far and 1.0 - (d - far) / fade or 1.0
+end
+
+--#endregion
+
+--#region Moving
+
+---What moving costs a gun, in seconds out of action: the walk at DPS_InfantrySpeed, and
+---Cover_PackSeconds to pack and unpack when it is set up, half of it (the unpack) when it is not.
+---@param walk number metres
+---@param setUp boolean
+---@return number seconds
+function AAI_Pos.MoveSeconds(walk, setUp)
+	local P = AAI_Personality
+	return walk / max(eps, P.DPS_InfantrySpeed) + (setUp and P.Cover_PackSeconds or P.Cover_PackSeconds * 0.5)
+end
+
+---The weight an option nets: its spot's score s, earned for the horizon less the seconds it takes
+---to get there (Cover_Horizon): s x (1 - T / Cover_Horizon); a spot that costs more than it earns costs
+---more for the time it takes, s x (1 + T / Cover_Horizon).
+---@param s number
+---@param seconds number
+---@return number
+function AAI_Pos.Net(s, seconds)
+	local f = seconds / max(eps, AAI_Personality.Cover_Horizon)
+	if s <= 0.0 then return s * (1.0 + f) end
+	return s * max(0.0, 1.0 - f)
+end
+
+---How exposed the end of a walk is to a believed enemy at (ex, ez): the last PreContact_ApproachLen metres of the
+---polyline (xs, zs; its last point the stand), a sample every PreContact_ApproachStep, each counting its step where it
+---lies within PreContact_ExposureReach of the enemy, its coarse block scores under PreContact_CoverQ against him
+---(AAI_CoverMap.BlockScore) and he sees it (AAI_CoverMap.Line, shots and, with LOS_SightCells, sight), the nearer him
+---counting up to twice. 0 before the blocks are in.
+---@param xs number[]
+---@param zs number[]
+---@param n integer
+---@param ex number
+---@param ez number
+---@return number metres
+---@return integer samples
+function AAI_Pos.ApproachExposure(xs, zs, n, ex, ez)
+	local P = AAI_Personality
+	if n < 2 or not AAI_CoverMap.BlocksReady() then return 0.0, 0 end
+	local len, step = P.PreContact_ApproachLen, max(1.0, P.PreContact_ApproachStep)
+	local reach, coverQ, sight = P.PreContact_ExposureReach, P.PreContact_CoverQ, P.LOS_SightCells
+	local exposed, samples = 0.0, 0
+	local want, walked = step * 0.5, 0.0
+	local i = n
+	while i > 1 and want <= len do
+		local ax, az, bx, bz = xs[i], zs[i], xs[i - 1], zs[i - 1]
+		local seg = sqrt((bx - ax) ^ 2 + (bz - az) ^ 2)
+		while want <= walked + seg and want <= len do
+			local f = seg > walkEps and (want - walked) / seg or 0.0
+			local px, pz = ax + (bx - ax) * f, az + (bz - az) * f
+			samples = samples + 1
+			local d = sqrt((px - ex) ^ 2 + (pz - ez) ^ 2)
+			if d < reach and (AAI_CoverMap.BlockScore(px, pz, ex, ez) or 0.0) < coverQ then
+				local clear = AAI_CoverMap.Line(ex, ez, px, pz)
+				if clear ~= false and sight then clear = AAI_CoverMap.Line(ex, ez, px, pz, true) end
+				if clear ~= false then exposed = exposed + step * (1.0 + (reach - d) / reach) end
+			end
+			want = want + step
+		end
+		walked = walked + seg
+		i = i - 1
+	end
+	return exposed, samples
+end
+
+--#endregion
+
+--#region The press
+
+-- Per squad: its last press read and when its timed swap last went. Rebuilt from play, never saved; emptied whole
+-- at PRESS_MAX entries, since squads that died are never asked again.
+local pos_press, pos_pressN = {}, 0
+local PRESS_MAX = 512
+-- What the press reads have charged since the vehicle branch last took it (AAI_Pos.TakeSpent).
+local pos_spent = 0.0
+-- Scratch for one read, overwritten from index 1: the infantry it fights, the remembered guns and the vehicles
+-- it scans.
+local pr_t = { x = {}, z = {}, d = {}, dh = {}, lh = {}, side = {}, val = {}, vis = {}, sdmg = {}, sreach = {} }
+local pr_g = { x = {}, z = {}, hx = {}, hz = {}, cos = {}, side = {}, share = {} }
+local pr_v = { x = {}, z = {}, side = {}, val = {} }
+local pr_sides = { main = {}, mainMove = {}, he = {}, heMove = {} }
+-- Per blueprint, the squad row with its swap's weapon in its place.
+local pr_swapRows = {}
+
+---The row a squad fires while its swap is on: the swap's weapon row, with the squad row's veterancy over it.
+---@param bpName string
+---@param row table the squad's table row
+---@param alt string the swap's weapon, by its table key
+---@return table?
+local function pos_swapRow(bpName, row, alt)
+	local c = pr_swapRows[bpName]
+	if c and c.base == row then return c.row end
+	local w = AAI_DPS.Weapon(alt)
+	if not w then return nil end
+	local r = setmetatable({ vet = row.vet, bvet = row.bvet }, { __index = w })
+	pr_swapRows[bpName] = { base = row, row = r }
+	return r
+end
+
+---A side as AAI_DPS.Side reads one, into `s`: the row, and the rest from `from`.
+local function pos_sideAs(s, from, row, moving)
+	s.row, s.hp, s.cover, s.vet, s.strength, s.state, s.retreating = row, from.hp, from.cover, from.vet, from.strength,
+		from.state, from.retreating
+	s.moving = moving
+	return s
+end
+
+---What reaches a vehicle at (x, z) per second from what the read holds: the remembered guns in arc (else at
+---VehicleControl_OffArcATShare) through a clear line (else VehicleSpot_BlockedShare), at what the team still believes
+---of each; the vehicles it scans through a clear line; the infantry it scans, at what it sees of each.
+local function pos_rateAt(me, x, z, ng, nv, nt)
+	local P = AAI_Personality
+	local rate = 0.0
+	for i = 1, ng do
+		local gx, gz = pr_g.x[i], pr_g.z[i]
+		local dx, dz = x - gx, z - gz
+		local d = sqrt(dx * dx + dz * dz)
+		local k = AAI_DPS.HullDamage(pr_g.side[i], me, d)
+		if k > 0.0 then
+			local hx, hz = pr_g.hx[i], pr_g.hz[i]
+			if hx and hz and d >= 1.0 and (dx * hx + dz * hz) / d < pr_g.cos[i] then k = k * P.VehicleControl_OffArcATShare end
+			if not AAI_Pos.Clear(gx, gz, x, z) then k = k * P.VehicleSpot_BlockedShare end
+			rate = rate + k * pr_g.share[i]
+		end
+	end
+	for i = 1, nv do
+		local vx, vz = pr_v.x[i], pr_v.z[i]
+		local k = AAI_DPS.HullDamage(pr_v.side[i], me, sqrt((x - vx) ^ 2 + (z - vz) ^ 2))
+		if k > 0.0 and not AAI_Pos.Clear(vx, vz, x, z) then k = k * P.VehicleSpot_BlockedShare end
+		rate = rate + k
+	end
+	for i = 1, nt do
+		rate = rate + AAI_DPS.HullDamage(pr_t.side[i], me, sqrt((x - pr_t.x[i]) ^ 2 + (z - pr_t.z[i]) ^ 2)) * pr_t.vis[i]
+	end
+	return rate
+end
+
+---What `fire` deals the vehicles the read scans over `H` seconds from where the vehicle stands, through a clear line
+---(else VehicleSpot_BlockedShare), in AAI_Retreat.Worth.
+local function pos_armourWorth(ctx, fire, H)
+	local P = AAI_Personality
+	local worth = 0.0
+	for i = 1, ctx.nv do
+		local vx, vz = pr_v.x[i], pr_v.z[i]
+		local k = AAI_DPS.HullDamage(fire, pr_v.side[i], sqrt((ctx.px - vx) ^ 2 + (ctx.pz - vz) ^ 2))
+		if k > 0.0 then
+			if not AAI_Pos.Clear(ctx.px, ctx.pz, vx, vz) then k = k * P.VehicleSpot_BlockedShare end
+			worth = worth + AAI_Retreat.Worth(pr_v.val[i], k * H)
+		end
+	end
+	return worth
+end
+
+---What one place nets over `H` seconds: what the side fires there deals the infantry (hits and blast, after the drive,
+---firing on the move during it), less what reaches it there and on the way, less the crowd of the team's vehicles;
+---each target's and its own in AAI_Retreat.Worth.
+local function pos_pressValue(ctx, cx, cz, T, H, fire, drive)
+	local P = AAI_Personality
+	local nt = ctx.nt
+	local stay, go = max(0.0, H - T), min(T, H)
+	local gain = 0.0
+	for i = 1, nt do
+		local tx, tz, side = pr_t.x[i], pr_t.z[i], pr_t.side[i]
+		local dc = sqrt((cx - tx) ^ 2 + (cz - tz) ^ 2)
+		local dealt = 0.0
+		if stay > 0.0 then
+			local line = AAI_Pos.Clear(cx, cz, tx, tz) and 1.0 or P.VehicleSpot_BlockedShare
+			dealt = (AAI_DPS.Damage(fire, side, dc) + AAI_DPS.SquadBlast(fire, side, dc)) * stay * line
+		end
+		if go > 0.0 then
+			local dh = pr_t.dh[i]
+			dealt = dealt + (AAI_DPS.Damage(drive, side, dh) + AAI_DPS.SquadBlast(drive, side, dh)) * go * pr_t.lh[i]
+		end
+		gain = gain + AAI_Retreat.Worth(pr_t.val[i], dealt * pr_t.vis[i])
+	end
+	local rc = T > 0.0 and pos_rateAt(ctx.me, cx, cz, ctx.ng, ctx.nv, nt) or ctx.rateHere
+	local snares = 0.0
+	for i = 1, nt do
+		local r = pr_t.sreach[i]
+		if r > 0.0 and (cx - pr_t.x[i]) ^ 2 + (cz - pr_t.z[i]) ^ 2 <= r * r then snares = snares + pr_t.sdmg[i] * pr_t.vis[i] end
+	end
+	local taken = rc * stay + 0.5 * (ctx.rateHere + rc) * go + snares
+	local loss = AAI_Retreat.Worth(ctx.val, taken) * P.Pos_PressLossWeight
+	local crowd = P.Pos_PressCrowdValue * AAI_Pos.SpotCrowd(ctx.team, cx, cz, ctx.id)
+	return gain - loss - crowd, gain, loss
+end
+
+---Of standing where it is and the press's depths on the line from the anchor, the best over `H`: its depth, value,
+---gain, loss, spot and drive seconds, and which it was (0 where it stands).
+local function pos_pressBest(ctx, H, fire, drive)
+	local bestD, bestV, bestG, bestL, bestX, bestZ, bestT, bestK = nil, nil, 0.0, 0.0, ctx.px, ctx.pz, 0.0, 0
+	for k = 0, ctx.nd do
+		local D = k == 0 and ctx.dist or ctx.depths[k]
+		local cx, cz, T = ctx.px, ctx.pz, 0.0
+		if k > 0 then
+			cx, cz = ctx.ax + ctx.ux * D, ctx.az + ctx.uz * D
+			T = abs(ctx.dist - D) / ctx.speed + AAI_Personality.Pos_PressTurnSeconds
+		end
+		local v, g, l = pos_pressValue(ctx, cx, cz, T, H, fire, drive)
+		if not bestV or v > bestV then bestD, bestV, bestG, bestL, bestX, bestZ, bestT, bestK = D, v, g, l, cx, cz, T, k end
+	end
+	return bestD, bestV, bestG, bestL, bestX, bestZ, bestT, bestK
+end
+
+---Where a vehicle that presses (its setting's `press`) stands against the infantry it closes on: of standing where it is,
+---Pos_PressDepths from the anchor (its closest enemy) on the line to it with its gun's reach less TD_RangeMargin, and
+---Pos_PressBackSteps further back than it stands:
+---the place where what it deals the infantry over the horizon, less what reaches it there and on the way, less the
+---crowd of the team's vehicles, is worth most (each in AAI_Retreat.Worth: the wipe, and its own loss, counted whole).
+---What it deals: the tables' hits and blast (AAI_DPS.Damage, AAI_DPS.SquadBlast) at the place, on the move at the
+---distance it stands for the drive. What reaches it: the set-up anti-tank guns the team remembers, each by its own row
+---(else Pos_PressRefGun at its gun equivalents), fading with its memory (Danger_ATGunMemory); the nearest
+---Pos_PressVehicles vehicles and Pos_PressTargets infantry squads it scans, unseen ones at Pos_PressBeliefShare; and the
+---infantry's likeliest snares (AAI_Snare.Likeliest) in their reach. No place ahead past `cut`.
+---Its swap (`pressAbility`, a toggle) puts the swap's weapon (`pressAlt`) in the main gun's place. Where the toggle can
+---be switched, the press with the swap and without are both read over the longer of Pos_PressHorizon and the toggle's
+---lock (`pressLock`), less what the main gun deals the vehicles it scans beyond the swap's weapon; the swap is wanted
+---where that nets Pos_PressSwapBar more, and dropped once it nets Pos_PressSwapBar less. Switching it on waits for the
+---drive to come within Pos_PressSwapLead seconds of its place (AAI_Pos.PressCast); switching off does not. A read is
+---kept Pos_PressInterval seconds while the anchor stays within VehicleSpot_MarkRadius and the swap is as it was.
+---@param si AAI_SquadInfo
+---@param setting AAI_C_VehicleSetting
+---@param pos Position the vehicle
+---@param anchor Position its closest enemy
+---@param enemies SGroup the update's scan of enemy squads
+---@param player Player
+---@param teamIndex integer
+---@param cut number? metres it may advance at most
+---@param now number
+---@return number? depth metres from the anchor; nil where the tables cannot price it
+function AAI_Pos.Press(si, setting, pos, anchor, enemies, player, teamIndex, cut, now)
+	local P = AAI_Personality
+	local squad = si.squad
+	local id = si.squadID
+	local c = pos_press[id]
+	local ax, az = anchor.x, anchor.z
+	local bp = setting.pressAbility
+	local on = bp and Squad_IsDoingAbility(squad, bp) or false
+	if c and c.depth and now - c.t < P.Pos_PressInterval and (c.ax - ax) ^ 2 + (c.az - az) ^ 2 < P.VehicleSpot_MarkRadius ^ 2
+			and c.on == on then
+		return c.depth
+	end
+	local row = AAI_DPS.Row(si.bpName)
+	local own = row and AAI_DPS.Side(squad, si.bpName, true)
+	if not row or not own then return nil end
+	pos_spent = pos_spent + P.Pos_PressCost
+	if not c then
+		if pos_pressN >= PRESS_MAX then pos_press, pos_pressN = {}, 0 end
+		pos_pressN = pos_pressN + 1
+		c = {}
+		pos_press[id] = c
+	end
+	local S = pr_sides
+	local main, mainMove = pos_sideAs(S.main, own, row, false), pos_sideAs(S.mainMove, own, row, true)
+	local srow = setting.pressAlt and pos_swapRow(si.bpName, row, setting.pressAlt)
+	local he = srow and pos_sideAs(S.he, own, srow, false)
+	local heMove = srow and pos_sideAs(S.heMove, own, srow, true)
+	local px, pz = pos.x, pos.z
+	local dist = sqrt((px - ax) ^ 2 + (pz - az) ^ 2)
+	local ux, uz = 1.0, 0.0
+	if dist > eps then ux, uz = (px - ax) / dist, (pz - az) / dist end
+	-- The infantry it fights and the vehicles it scans, the nearest to the anchor.
+	local nt, nv = 0, 0
+	local maxT, maxV = P.Pos_PressTargets, P.Pos_PressVehicles
+	for i = 1, SGroup_CountSpawned(enemies) do
+		local e = SGroup_GetSpawnedSquadAt(enemies, i)
+		if Squad_Count(e) > 0 and not Squad_IsRetreating(e) then
+			local bp = BP_GetName(Squad_GetBlueprint(e))
+			local side = AAI_DPS.Side(e, bp)
+			if side then
+				local p = Squad_GetPosition(e)
+				if TEUtils.IsSquadVehicle(e) then
+					if nv < maxV then
+						nv = nv + 1
+						pr_v.x[nv], pr_v.z[nv], pr_v.side[nv] = p.x, p.z, side
+						pr_v.val[nv] = AAI_Retreat.Value(e, side)
+					end
+				else
+					local d = sqrt((p.x - ax) ^ 2 + (p.z - az) ^ 2)
+					local j = nt < maxT and nt + 1 or nil
+					if not j and d < pr_t.d[nt] then j = nt end
+					if j then
+						if j > nt then nt = j end
+						while j > 1 and pr_t.d[j - 1] > d do
+							pr_t.x[j], pr_t.z[j], pr_t.d[j], pr_t.side[j] = pr_t.x[j - 1], pr_t.z[j - 1], pr_t.d[j - 1], pr_t.side[j - 1]
+							pr_t.val[j], pr_t.vis[j], pr_t.sdmg[j], pr_t.sreach[j] = pr_t.val[j - 1], pr_t.vis[j - 1], pr_t.sdmg[j - 1],
+								pr_t.sreach[j - 1]
+							j = j - 1
+						end
+						local sdmg, _, sreach = 0.0, 0.0, 0.0
+						if AAI_SnareData then sdmg, _, sreach = AAI_Snare.Likeliest(e, bp, now) end
+						pr_t.x[j], pr_t.z[j], pr_t.d[j], pr_t.side[j] = p.x, p.z, d, side
+						pr_t.val[j] = AAI_Retreat.Value(e, side)
+						pr_t.vis[j] = Player_CanSeeSquad(player, e, false) and 1.0 or P.Pos_PressBeliefShare
+						pr_t.sdmg[j], pr_t.sreach[j] = sdmg, sreach
+					end
+				end
+			end
+		end
+	end
+	for i = 1, nt do
+		local tx, tz = pr_t.x[i], pr_t.z[i]
+		pr_t.dh[i] = sqrt((px - tx) ^ 2 + (pz - tz) ^ 2)
+		pr_t.lh[i] = AAI_Pos.Clear(px, pz, tx, tz) and 1.0 or P.VehicleSpot_BlockedShare
+	end
+	-- The anti-tank guns the team remembers within their reach of the line the press runs along, the nearest.
+	local ng, gd = 0, {}
+	local list = AAI_Tasking_Var.danger and AAI_Tasking_Var.danger[teamIndex]
+	if list then
+		local memory = max(eps, P.Danger_ATGunMemory)
+		local ref = AAI_DPS.Row(P.Pos_PressRefGun)
+		for _, e in otable_pairs(list) do
+			if e.kind == "atgun" and e.till >= now then
+				local r = (e.range or P.Breakthrough_TeamWeaponFallbackRange) + dist
+				local d2 = (e.x - px) ^ 2 + (e.z - pz) ^ 2
+				local seen = e.bp and AAI_DPS.Row(e.bp)
+				local grow = seen or ref
+				if grow and d2 < r * r and (ng < P.Pos_PressGuns or d2 < gd[ng]) then
+					local j = ng < P.Pos_PressGuns and ng + 1 or ng
+					if j > ng then ng = j end
+					while j > 1 and gd[j - 1] > d2 do
+						gd[j], pr_g.x[j], pr_g.z[j], pr_g.hx[j], pr_g.hz[j] = gd[j - 1], pr_g.x[j - 1], pr_g.z[j - 1], pr_g.hx[j - 1], pr_g.hz[j - 1]
+						pr_g.cos[j], pr_g.side[j], pr_g.share[j] = pr_g.cos[j - 1], pr_g.side[j - 1], pr_g.share[j - 1]
+						j = j - 1
+					end
+					local strength = seen and 1.0
+						or (e.w or P.VehicleControl_GunEquivalentWeight) / max(eps, P.VehicleControl_GunEquivalentWeight)
+					gd[j], pr_g.x[j], pr_g.z[j], pr_g.hx[j], pr_g.hz[j] = d2, e.x, e.z, e.hx, e.hz
+					pr_g.cos[j] = math.cos(e.ha or P.Danger_ATGunHalfAngle)
+					pr_g.side[j] = { row = grow, hp = grow.hp or 1.0, cover = 0, moving = false, vet = 0, strength = strength, state = 0 }
+					pr_g.share[j] = max(0.0, min(1.0, (e.till - now) / memory))
+				end
+			end
+		end
+	end
+	local speedInfo = TEUtils.GetSpeedInfo(squad)
+	local depths = c.depths or {}
+	c.depths = depths
+	local nd = 0
+	local reach = (row.rmax or 0.0) - P.TD_RangeMargin
+	local want = P.Pos_PressDepths
+	for k = 0, #want do
+		local D = k == 0 and reach or want[k]
+		if D > 0.0 and (D >= dist or not cut or dist - D <= cut) then
+			nd = nd + 1
+			depths[nd] = D
+		end
+	end
+	local back = P.Pos_PressBackSteps
+	for k = 1, #back do
+		nd = nd + 1
+		depths[nd] = dist + back[k]
+	end
+	for k = #depths, nd + 1, -1 do depths[k] = nil end
+	local ctx = c.ctx or {}
+	c.ctx = ctx
+	ctx.me, ctx.val, ctx.team, ctx.id = main, AAI_Retreat.Value(squad, main), teamIndex, id
+	ctx.nt, ctx.ng, ctx.nv, ctx.nd, ctx.depths = nt, ng, nv, nd, depths
+	ctx.px, ctx.pz, ctx.ax, ctx.az, ctx.ux, ctx.uz, ctx.dist = px, pz, ax, az, ux, uz, dist
+	ctx.speed = max(0.5, speedInfo and speedInfo.speed_max or 4.0)
+	ctx.rateHere = pos_rateAt(main, px, pz, ng, nv, nt)
+	-- The press with the swap on and with it off where it can be switched, else as the swap stands. Each side of the
+	-- switch holds for at least the swap's lock, and what the main gun deals the vehicles scanned counts against the swap.
+	local D, V, G, L, cx, cz, T, K
+	local worth, bar, want = nil, nil, on
+	local free = he and bp and Squad_HasAbility(squad, bp) and Squad_CanCastAbilityOnSquad(squad, bp, squad)
+	if free then
+		local H = max(P.Pos_PressHorizon, setting.pressLock or 0.0)
+		local d1, v1, g1, l1, x1, z1, t1, k1 = pos_pressBest(ctx, H, he, on and heMove or mainMove)
+		D, V, G, L, cx, cz, T, K = pos_pressBest(ctx, H, main, mainMove)
+		worth = v1 - V - (pos_armourWorth(ctx, main, H) - pos_armourWorth(ctx, he, H))
+		bar = P.Pos_PressSwapBar
+		want = worth >= (on and -bar or bar)
+		if want then D, V, G, L, cx, cz, T, K = d1, v1, g1, l1, x1, z1, t1, k1 end
+	elseif on and he then
+		D, V, G, L, cx, cz, T, K = pos_pressBest(ctx, P.Pos_PressHorizon, he, heMove)
+	else
+		D, V, G, L, cx, cz, T, K = pos_pressBest(ctx, P.Pos_PressHorizon, main, mainMove)
+	end
+	c.t, c.ax, c.az, c.on, c.depth = now, ax, az, on, D
+	c.cx, c.cz, c.speed = cx, cz, ctx.speed
+	c.cast = free and want ~= on or false
+	c.want = want
+	c.v, c.g, c.l, c.k, c.worth, c.bar, c.nt, c.ng, c.nv = V, G, L, K, worth, bar, nt, ng, nv
+	return D
+end
+
+---Whether the press last read for this vehicle (AAI_Pos.Press) wants its swap switched: off at once, on once the
+---drive to its place is within Pos_PressSwapLead seconds. The toggle's requirement. A swap left on with no press read
+---in twice Pos_PressInterval is switched off: another branch drives the vehicle (a tank in its scan takes it to the
+---destroyer's stand), and nothing there reads the swap's weapon.
+---@param si AAI_SquadInfo
+---@return boolean
+function AAI_Pos.PressCast(si)
+	local P = AAI_Personality
+	local c = pos_press[si.squadID]
+	local age = c and World_GetGameTime() - c.t
+	if not c or age > 2.0 * P.Pos_PressInterval then
+		local bp = si.vcSetting and si.vcSetting.pressAbility
+		return bp ~= nil and Squad_IsDoingAbility(si.squad, bp)
+	end
+	if not c.cast or age > P.Pos_PressInterval then return false end
+	if not c.want then return true end
+	local p = Squad_GetPosition(si.squad)
+	return sqrt((p.x - c.cx) ^ 2 + (p.z - c.cz) ^ 2) / max(0.5, c.speed) <= P.Pos_PressSwapLead
+end
+
+---Notes a switch of a pressing vehicle's swap, so its next press reads the swap as it now stands.
+---@param si AAI_SquadInfo
+---@param action table the action cast (an AAI_Ability)
+---@param now number
+function AAI_Pos.PressCasted(si, action, now)
+	local setting = si.vcSetting
+	if not setting or not setting.press or not action or action.blueprint ~= setting.pressAbility then return end
+	local c = pos_press[si.squadID]
+	if c then c.cast, c.t = false, now - AAI_Personality.Pos_PressInterval end
+end
+
+---The last press read's terms on the vehicle's row.
+---@param log table
+---@param si AAI_SquadInfo
+function AAI_Pos.PressLog(log, si)
+	local c = pos_press[si.squadID]
+	if not c or not c.depth then return end
+	log.ps_d, log.ps_v, log.ps_g, log.ps_l, log.ps_k = c.depth, c.v, c.g, c.l, c.k
+	log.ps_sw, log.ps_nt, log.ps_ng, log.ps_nv = c.on and 1 or 0, c.nt, c.ng, c.nv
+	if c.worth then log.ps_pw, log.ps_pb = c.worth, c.bar end
+	if c.cast then log.ps_cast = 1 end
+end
+
+---What the press reads charged since the last call, for the vehicle branch's cost.
+---@return number
+function AAI_Pos.TakeSpent()
+	local s = pos_spent
+	pos_spent = 0.0
+	return s
+end
+
+--#endregion
+
+--#region Save restore
+
+-- A save hands this table's functions back without the file-scope locals they closed over, as with
+-- AAI_ATPos: the load's own closures are put back.
+local aai_pos_freshMethods = {}
+for name, value in pairs(AAI_Pos) do
+	if type(value) == "function" then
+		aai_pos_freshMethods[name] = value
+	end
+end
+
+function AAI_Pos_OnGameRestore()
+	for name, value in pairs(aai_pos_freshMethods) do
+		AAI_Pos[name] = value
+	end
+end
+
+Core_RegisterModule("AAI_Pos")
+
+--#endregion

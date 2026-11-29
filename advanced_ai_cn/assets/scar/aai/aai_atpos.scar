@@ -1,0 +1,861 @@
+-- Anti-tank gun positioning (docs/context/aai.md, *Anti-tank gun positioning*). The sidestep every
+-- placement of a towed anti-tank gun takes to keep its spacing (AAI_ATPos.Spread, on AAI_Pos.Crowd), a casemate's reach
+-- (AAI_ATPos.Reach), and the lane plan: out of combat a gun stands where it covers the ground enemy
+-- vehicles would drive into ours, or would use to counter a push of ours (AAI_ATPos.Plan,
+-- AAI_ATPos.Control). Every number is a weight on one scale, a lane's value: moving, crowding and
+-- being seen are charged on it, and the best net wins. Machine guns are placed by the same plan, as a
+-- class of their own ("hmg"): their lanes are worth the enemy infantry believed near them, and they crowd
+-- each other, not the anti-tank guns (docs/team-weapons.md).
+
+AAI_ATPos = {}
+
+local max = math.max
+local min = math.min
+local sqrt = math.sqrt
+local eps = 0.0001
+
+-- Saved: per team, each lane's smoothed value and front by its key -- the anti-tank lanes in `lane`, the machine
+-- guns' in `mlane`.
+---@type { lane: table[], mlane: table[] }?
+AAI_ATPos_Var = nil
+local atp_var = nil
+
+-- Rebuilt within a refresh, never saved.
+local atp_plans = { at = { {}, {} }, hmg = { {}, {} } }
+local atp_inf = {}
+local atp_near = {}
+local atp_counts = {}
+local atp_armor = {}
+local atp_pos = World_Pos(0.0, 0.0, 0.0)
+
+--#region Spacing
+
+---Where an anti-tank asset about to take a spot stands instead: the spot, or one Cover_SpreadStep
+---steps sideways across its facing (up to Cover_SpreadTries each way), whichever has the least crowd
+---plus Cover_TimeCost for every second the shift adds (AAI_Pos.MoveSeconds' walk, and the pack-up
+---when `setUpHere`: the gun stands set up on the spot). `ok`, when given, must accept a candidate.
+---@param teamIndex integer
+---@param x number
+---@param z number
+---@param fx number what the gun faces
+---@param fz number
+---@param squadID SquadID
+---@param ok (fun(p: Position): boolean)?
+---@param setUpHere boolean?
+---@return Position spot
+---@return number crowd there
+---@return number shift metres, signed along the tangent
+---@return number crowd0 at the spot asked for
+function AAI_ATPos.Spread(teamIndex, x, z, fx, fz, squadID, ok, setUpHere)
+	local P = AAI_Personality
+	local mult = AAI_Pos.Punish(x, z, TEUtils.EnemyTeamIndex(teamIndex))
+	local crowd0 = AAI_Pos.Crowd(teamIndex, x, z, squadID, mult)
+	local here = World_Pos(x, 0.0, z)
+	local dx, dz = fx - x, fz - z
+	local len = sqrt(dx * dx + dz * dz)
+	if crowd0 <= 0.0 or len < eps or P.Cover_SpreadTries <= 0 then return here, crowd0, 0.0, crowd0 end
+	local sx, sz = -dz / len, dx / len
+	local perSecond = P.Cover_TimeCost
+	local fixed = setUpHere and perSecond * P.Cover_PackSeconds or 0.0
+	local best, bestC, bestShift, bestScore = here, crowd0, 0.0, crowd0
+	for k = 1, P.Cover_SpreadTries do
+		local off = P.Cover_SpreadStep * k
+		local shiftCost = fixed + perSecond * off / max(eps, P.DPS_InfantrySpeed)
+		-- Nothing further out can do better than its walk alone.
+		if shiftCost >= bestScore then break end
+		for s = 1, 2 do
+			local d = s == 1 and off or -off
+			local cand = World_GetNearestInteractablePoint(World_Pos(x + sx * d, 0.0, z + sz * d))
+			local cc = AAI_Pos.Crowd(teamIndex, cand.x, cand.z, squadID, mult)
+			local score = cc + shiftCost
+			if score < bestScore - eps and (not ok or ok(cand)) then
+				best, bestC, bestShift, bestScore = cand, cc, d, score
+			end
+		end
+	end
+	return best, bestC, bestShift, crowd0
+end
+
+---Where an anti-tank asset about to stand at `pos`, facing `face`, stands instead (AAI_ATPos.Spread);
+---`pos` for anything else.
+---@param squadInfo AAI_SquadInfo
+---@param pos Position
+---@param face Position
+---@return Position
+function AAI_ATPos.SpreadAsset(squadInfo, pos, face)
+	if not AAI_Pos.ATAsset(squadInfo) then return pos end
+	local team = TEUtils.TeamIndex(Squad_GetPlayerOwner(squadInfo.squad))
+	local spot, crowd, shift, crowd0 = AAI_ATPos.Spread(team, pos.x, pos.z, face.x, face.z, squadInfo.squadID)
+	if crowd0 > 0.0 then AAI_ATPos.LogSpread(squadInfo, "home", crowd, shift, crowd0) end
+	if shift == 0.0 then return pos end
+	return spot
+end
+
+---Records a spread on the updated squad's row: where it came from, the crowd it left and the shift.
+---@param squadInfo AAI_SquadInfo
+---@param src string
+---@param crowd number
+---@param shift number
+---@param crowd0 number
+function AAI_ATPos.LogSpread(squadInfo, src, crowd, shift, crowd0)
+	local log = AAI_CombatLog
+	if not log or log.sq ~= squadInfo.squadID then return end
+	log.sp_src, log.sp_c0, log.sp_cr, log.sp_sh = src, crowd0, crowd, shift
+end
+
+---The nearest other set-up anti-tank asset of the team (AAI_Pos.Claims): its id, distance, and
+---whether the lattice sees between the two (nil before the map is built).
+---@param teamIndex integer
+---@param x number
+---@param z number
+---@param exceptID SquadID
+---@return SquadID?, number?, boolean?
+function AAI_ATPos.Nearest(teamIndex, x, z, exceptID)
+	local c = AAI_Pos.Claims(teamIndex)
+	local best, bestD2 = nil, nil
+	for i = 1, c.n do
+		if c.setUp[i] and c.id[i] ~= exceptID then
+			local dx, dz = c.x[i] - x, c.z[i] - z
+			local d2 = dx * dx + dz * dz
+			if not bestD2 or d2 < bestD2 then best, bestD2 = i, d2 end
+		end
+	end
+	if not best then return nil, nil, nil end
+	return c.id[best], sqrt(bestD2), AAI_CoverMap.Line(x, z, c.x[best], c.z[best], true)
+end
+
+--#endregion
+
+--#region Casemates
+
+---A casemate's reach: its gun's range from the baked DPS table, else the engine's effective range.
+---The engine's is no guide on a vehicle: a StuG III G, whose gun reaches 40 m, kept its set-up out to
+---60 m on it -- the profile's 45 plus the keep margin -- with the tank out of its reach.
+---@param squad Squad
+---@param bpName string
+---@return number
+function AAI_ATPos.Reach(squad, bpName)
+	local row = AAI_DPS and AAI_DPS.Row(bpName)
+	if row and row.rmax and row.rmax > eps then return row.rmax end
+	local r = Squad_GetEffectiveMaxWeaponRange(squad)
+	if r and r > eps then return r end
+	return AAI_Personality.Breakthrough_TeamWeaponFallbackRange
+end
+
+--#endregion
+
+--#region Lanes
+
+---A lane's worth: what it protects times the threat of armour using it -- Cover_ThreatFloor, plus the
+---enemy Armor weight the team believes within Cover_ArmorRadius of its point over Cover_ArmorRef, up to
+---Cover_ArmorCap. A machine gun's lane reads the enemy infantry instead, over `ref` (Cover_InfRef).
+---@param stake number
+---@param armor number
+---@param ref number? Cover_ArmorRef when nil
+---@return number
+function AAI_ATPos.LaneValue(stake, armor, ref)
+	local P = AAI_Personality
+	return stake * (P.Cover_ThreatFloor + min(P.Cover_ArmorCap, armor / max(eps, ref or P.Cover_ArmorRef)))
+end
+
+local function atp_nearHome(teamIndex, x, z, r2)
+	for p = 1, World_GetPlayerCount() do
+		local hq = AAI_D_Var.HQPositions[p]
+		if hq and AAI_C.TeamAt(p) == teamIndex and (hq.x - x) ^ 2 + (hq.z - z) ^ 2 < r2 then
+			return true
+		end
+	end
+	return false
+end
+
+local function atp_enemyHQ(teamIndex, x, z)
+	local best, bx, bz = nil, nil, nil
+	for p = 1, World_GetPlayerCount() do
+		local hq = AAI_D_Var.HQPositions[p]
+		if hq and TEUtils.TeamIndex(World_GetPlayerAt(p)) ~= teamIndex then
+			local d = (hq.x - x) ^ 2 + (hq.z - z) ^ 2
+			if not best or d < best then best, bx, bz = d, hq.x, hq.z end
+		end
+	end
+	return bx, bz
+end
+
+---A lane's line: its squads in the corridor from the point, and its front's distance out from the point,
+---never less than 0. A lane is struck from in front of its infantry, and the infantry fights out ahead of
+---the point it holds.
+local function atp_lineOn(teamIndex, px, pz, ex, ez)
+	local n, fwd = AAI_Pos.Corridor(teamIndex, px, pz, ex, ez)
+	return n, max(0.0, fwd or 0.0)
+end
+
+---Adds a lane whose front is `fwd` out from (px, pz) along (ex, ez), the way a vehicle comes, with its
+---point Cover_Front beyond the front. The front is smoothed over refreshes (Cover_LaneSmooth, `was`). One
+---whose point lies within Cover_LaneMerge of a lane of the same kind joins it instead, adding its stake
+----- or, a counter-lane to the same push, taking the larger.
+---@param owner string? the push a counter-lane belongs to
+local function atp_addLane(lanes, was, key, px, pz, ex, ez, fwd, stake, push, owner)
+	local P = AAI_Personality
+	if stake <= 0.0 then return end
+	local w = was[key]
+	if w and w.f then fwd = w.f + (fwd - w.f) * P.Cover_LaneSmooth end
+	local fx, fz = px + ex * fwd, pz + ez * fwd
+	local lx, lz = fx + ex * P.Cover_Front, fz + ez * P.Cover_Front
+	local merge2 = P.Cover_LaneMerge * P.Cover_LaneMerge
+	for i = 1, #lanes do
+		local l = lanes[i]
+		if l.push == push and (l.x - lx) ^ 2 + (l.z - lz) ^ 2 < merge2 then
+			if owner and l.owner == owner then l.stake = max(l.stake, stake) else l.stake = l.stake + stake end
+			return
+		end
+	end
+	lanes[#lanes + 1] = { key = key, x = lx, z = lz, fx = fx, fz = fz, dx = -ex, dz = -ez, fwd = fwd,
+		stake = stake, push = push, owner = owner, i = #lanes + 1 }
+end
+
+---The way enemy vehicles come to a point: its approach route's first node Cover_Front out, else the
+---nearest enemy HQ. A unit direction from the point, or nil.
+local function atp_approach(teamIndex, mp, pos)
+	local P = AAI_Personality
+	local tx, tz = nil, nil
+	local path = AAI_C.ApproachRoute(teamIndex, mp)
+	if path then
+		local front2 = P.Cover_Front * P.Cover_Front
+		for k = 2, #path do
+			local np = path[k].data and path[k].data.pos
+			if np then
+				tx, tz = np.x, np.z
+				if (np.x - pos.x) ^ 2 + (np.z - pos.z) ^ 2 >= front2 then break end
+			end
+		end
+	end
+	if not tx then tx, tz = atp_enemyHQ(teamIndex, pos.x, pos.z) end
+	if not tx then return nil end
+	local ex, ez = tx - pos.x, tz - pos.z
+	local l = sqrt(ex * ex + ez * ez)
+	if l < eps then return nil end
+	return ex / l, ez / l
+end
+
+---atp_approach, for the vehicle hold facing (AAI_C.VehicleHoldFacing).
+---@param teamIndex integer
+---@param mp AAI_C_MilitaryPoint
+---@param pos Position
+---@return number? ex
+---@return number? ez
+function AAI_ATPos.Approach(teamIndex, mp, pos)
+	return atp_approach(teamIndex, mp, pos)
+end
+
+---The counter-lanes to a push of ours whose leading edge is (fx, fz), going (ex, ez), with `n` squads:
+---straight ahead, and toward each believed enemy concentration carrying armour within Cover_CounterRadius.
+local function atp_pushLanes(lanes, was, enemyTeam, key, fx, fz, ex, ez, n)
+	local P = AAI_Personality
+	local stake = P.Cover_PushWeight * min(1.0, n / max(1, P.Cover_PushRef))
+	if stake <= 0.0 then return end
+	atp_addLane(lanes, was, key, fx, fz, ex, ez, 0.0, stake, true, key)
+	atp_pos.x, atp_pos.z = fx, fz
+	AAI_POI.Near(atp_near, atp_pos, P.Cover_CounterRadius, AAI_POI_Kind_Concentration, enemyTeam, false)
+	local A = AAI_D_WeightType.Armor
+	for i = 1, #atp_near do
+		local g = atp_near[i]
+		if (g.weights and g.weights[A] or 0.0) > 0.0 then
+			local gx, gz = g.x - fx, g.z - fz
+			local l = sqrt(gx * gx + gz * gz)
+			if l > eps then
+				atp_addLane(lanes, was, key .. ":" .. tostring(g.id), fx, fz, gx / l, gz / l, 0.0, stake, true, key)
+			end
+		end
+	end
+end
+
+---Whether a line is a push of ours: an offensive line, or a detachment's line on its way to its target.
+---A detachment still forming at its rally is not: it comes and goes, and a gun sent after it walked for
+---nothing.
+local function atp_pushing(f)
+	if f.kind == AAI_FormationKind.Offensive then return true end
+	if not f.detachment then return false end
+	local det = AAI_Tasking.ByFormation(f)
+	return det ~= nil and det.state == "moving"
+end
+
+---The team's lanes: every point it holds or its line stands by, outside Cover_HomeRadius of its HQs, on
+---the enemy's way to it, fronted by the line in its corridor (atp_lineOn); and the counter-lanes to each
+---push of ours -- an offensive line, a detachment on its way, a push under way -- from its leading edge;
+---and the contact lanes, from the line squad nearest each enemy vehicle believed near the line toward it.
+---Each carries its stake, value and artillery widening, best first, at most Cover_MaxLanes. A lane's
+---front and value are smoothed over refreshes by Cover_LaneSmooth, by key. A machine gun's lanes ("hmg")
+---have no counter-lanes to pushes, take their contact lanes from the enemy infantry believed near the line
+---(Cover_InfContactWeight) and their threat from the infantry within Cover_InfRadius over Cover_InfRef.
+---@param teamIndex integer
+---@param enemyTeam integer
+---@param cls string "at" or "hmg"
+---@return table[] lanes
+---@return integer nPush
+---@return integer nContact
+---@return { made: integer, merged: integer, best: number?, cut: number? } contact the contact lanes made, merged into
+---another lane, the best one's value and the value of the last lane kept, before the cut
+local function atp_lanes(teamIndex, enemyTeam, cls)
+	local P = AAI_Personality
+	local mg = cls == "hmg"
+	local mem = mg and "mlane" or "lane"
+	local cPrefix = mg and "i" or "v"
+	local lanes = {}
+	local was = atp_var and atp_var[mem][teamIndex] or {}
+	local points = AAI_C_MilitaryPoints or {}
+	local home2 = P.Cover_HomeRadius * P.Cover_HomeRadius
+	local owned, maxWorth = {}, 0.0
+	for i = 1, #points do
+		local e = points[i].entity
+		owned[i] = e ~= nil and not World_OwnsEntity(e) and TEUtils.TeamIndex(Entity_GetPlayerOwner(e)) == teamIndex
+		if owned[i] then
+			local w = points[i].defWorth and points[i].defWorth[teamIndex] or 0.0
+			if w > maxWorth then maxWorth = w end
+		end
+	end
+	for i = 1, #points do
+		local mp = points[i]
+		if mp.entity then
+			local pos = Entity_GetPosition(mp.entity)
+			if not atp_nearHome(teamIndex, pos.x, pos.z, home2) then
+				local ex, ez = atp_approach(teamIndex, mp, pos)
+				if ex then
+					local n, fwd = atp_lineOn(teamIndex, pos.x, pos.z, ex, ez)
+					if owned[i] or n > 0 then
+						local worth = owned[i] and maxWorth > eps and (mp.defWorth[teamIndex] or 0.0) / maxWorth or 0.0
+						local need = owned[i] and mp.defNeed and mp.defNeed[teamIndex] or 0.0
+						local stake = P.Cover_PointWeight * worth * (P.Cover_DefendFloor + need)
+							+ P.Cover_LineWeight * min(P.Cover_LineCap, n)
+						atp_addLane(lanes, was, mp.entityID or i, pos.x, pos.z, ex, ez, fwd, stake, false)
+					end
+				end
+			end
+		end
+	end
+	-- Contact lanes: enemy armour believed within Cover_ContactReach of the team's line, the way it comes to
+	-- the nearest line squad, worth the squads in that squad's corridor and fading with the sighting.
+	local cMade, cMerged = 0, 0
+	local contactWeight = mg and P.Cover_InfContactWeight or P.Cover_ContactWeight
+	if contactWeight > 0.0 then
+		local line = AAI_C.TeamAnchors(teamIndex).line
+		if #line > 0 then
+			local units = mg and AAI_POI.InfantryUnits(atp_inf, enemyTeam) or AAI_POI.ArmorUnits(atp_armor, enemyTeam)
+			for k = 1, #units do
+				local a = units[k]
+				local best, bx, bz = nil, 0.0, 0.0
+				for i = 1, #line do
+					local u = line[i]
+					local d2 = (u.x - a.x) ^ 2 + (u.z - a.z) ^ 2
+					if not best or d2 < best then best, bx, bz = d2, u.x, u.z end
+				end
+				local d = sqrt(best)
+				local near = min(1.0, (P.Cover_ContactReach - d) / max(eps, P.Cover_ContactFade))
+				if near > 0.0 and d > eps then
+					local ex, ez = (a.x - bx) / d, (a.z - bz) / d
+					local n = AAI_Pos.Corridor(teamIndex, bx, bz, ex, ez)
+					local stake = contactWeight * near * a.trust * min(P.Cover_LineCap, max(1, n)) / max(1, P.Cover_LineCap)
+					local before = #lanes
+					atp_addLane(lanes, was, cPrefix .. tostring(a.id), bx, bz, ex, ez, 0.0, stake, false)
+					if #lanes > before then cMade = cMade + 1 else cMerged = cMerged + 1 end
+				end
+			end
+		end
+	end
+	local lines = AAI_C_Var and AAI_C_Var.formation and AAI_C_Var.formation[teamIndex]
+	for i = 1, lines and not mg and #lines or 0 do
+		local f = lines[i]
+		if f.x and f.dirX and atp_pushing(f) then
+			local n = AAI_Tasking.Counts(f, atp_counts).total or 0
+			atp_pushLanes(lanes, was, enemyTeam, "f" .. tostring(f.id), f.x, f.z, -f.dirX, -f.dirZ, n)
+		end
+	end
+	local sx, sz, n, px, pz = 0.0, 0.0, 0, {}, {}
+	AAI_C.ForEachSquadInfo(function(si)
+		if si.breakthrough and Squad_IsValid(si.squadID) and Squad_Count(si.squad) > 0
+				and TEUtils.TeamIndex(Squad_GetPlayerOwner(si.squad)) == teamIndex and not Squad_IsRetreating(si.squad) then
+			local p = Squad_GetPosition(si.squad)
+			sx, sz, n = sx + p.x, sz + p.z, n + 1
+			px[n], pz[n] = p.x, p.z
+		end
+	end)
+	if n > 0 and not mg then
+		local cx, cz = sx / n, sz / n
+		atp_pos.x, atp_pos.z = cx, cz
+		AAI_POI.Near(atp_near, atp_pos, P.Cover_CounterRadius, AAI_POI_Kind_Concentration, enemyTeam, false)
+		local tx, tz, best = nil, nil, nil
+		for i = 1, #atp_near do
+			local g = atp_near[i]
+			local d = (g.x - cx) ^ 2 + (g.z - cz) ^ 2
+			if not best or d < best then tx, tz, best = g.x, g.z, d end
+		end
+		if not tx then tx, tz = atp_enemyHQ(teamIndex, cx, cz) end
+		if tx then
+			local ex, ez = tx - cx, tz - cz
+			local l = sqrt(ex * ex + ez * ez)
+			if l > eps then
+				ex, ez = ex / l, ez / l
+				local fwd = 0.0
+				for k = 1, n do fwd = max(fwd, (px[k] - cx) * ex + (pz[k] - cz) * ez) end
+				atp_pushLanes(lanes, was, enemyTeam, "b", cx + ex * fwd, cz + ez * fwd, ex, ez, n)
+			end
+		end
+	end
+	local A = AAI_D_WeightType.Armor
+	local now = {}
+	for i = 1, #lanes do
+		local l = lanes[i]
+		atp_pos.x, atp_pos.z = l.x, l.z
+		if mg then
+			l.armor = AAI_POI.WeightNear(atp_pos, enemyTeam, P.Cover_InfRadius, AAI_D_WeightType.Base, nil, nil, nil, A)
+			l.value = AAI_ATPos.LaneValue(l.stake, l.armor, P.Cover_InfRef)
+		else
+			l.armor = AAI_POI.WeightNear(atp_pos, enemyTeam, P.Cover_ArmorRadius, A)
+				+ AAI_Backoff.CallArmor(teamIndex, l.x, l.z, P.Cover_ArmorRadius)
+			l.value = AAI_ATPos.LaneValue(l.stake, l.armor)
+		end
+		-- A lane new this refresh ramps up from nothing: one that lasts a refresh or two draws no gun.
+		local w = was[l.key]
+		l.value = (w and w.v or 0.0) + (l.value - (w and w.v or 0.0)) * P.Cover_LaneSmooth
+		now[l.key] = { v = l.value, f = l.fwd }
+		l.mult = AAI_Pos.Punish(l.x, l.z, enemyTeam)
+	end
+	-- Only the lanes of this refresh are remembered, so a lane gone and back starts afresh.
+	if atp_var then atp_var[mem][teamIndex] = now end
+	table.sort(lanes, function(a, b)
+		if a.value ~= b.value then return a.value > b.value end
+		return a.i < b.i
+	end)
+	-- Before the cut: the best contact lane's value and the value the last lane kept had.
+	local cBest, vCut = nil, lanes[P.Cover_MaxLanes] and lanes[P.Cover_MaxLanes].value or nil
+	for i = 1, #lanes do
+		local l = lanes[i]
+		if type(l.key) == "string" and string.sub(l.key, 1, 1) == cPrefix and (not cBest or l.value > cBest) then cBest = l.value end
+	end
+	for i = #lanes, P.Cover_MaxLanes + 1, -1 do lanes[i] = nil end
+	local nPush, nContact = 0, 0
+	for i = 1, #lanes do
+		if lanes[i].push then nPush = nPush + 1 end
+		if type(lanes[i].key) == "string" and string.sub(lanes[i].key, 1, 1) == cPrefix then nContact = nContact + 1 end
+	end
+	return lanes, nPush, nContact, { made = cMade, merged = cMerged, best = cBest, cut = vCut }
+end
+
+---The spots that cover a lane: a row Cover_DepthSafe behind its front (Cover_DepthPush behind a push's
+---leading edge), and a row halfway from there to the deepest the gun's reach less
+---UnitControl_SetupRangeMargin still covers the lane's point from, each with 2 Cover_SpotSteps + 1 spots
+---spread across the lane as wide as that reach allows. On the lattice. Each carries what its shot down the lane sees (Cover_BlockedSee when blocked),
+---its exposure and its flank share.
+local function atp_spots(l, range, enemyTeam)
+	local P = AAI_Personality
+	local R = range - P.UnitControl_SetupRangeMargin
+	local steps = max(0, P.Cover_SpotSteps)
+	local gridded = AAI_CoverMap_Var and AAI_CoverMap_Var.grid ~= nil
+	local tx, tz = -l.dz, l.dx
+	local near = l.push and P.Cover_DepthPush or P.Cover_DepthSafe
+	local out = {}
+	for row = 1, 2 do
+		local depth = row == 1 and near or (near + R - P.Cover_Front) * 0.5
+		if row == 1 or depth > near + 1.0 then
+			local lat = sqrt(max(0.0, R * R - (P.Cover_Front + depth) ^ 2))
+			local n = lat >= 1.0 and steps or 0
+			local bx, bz = l.fx + l.dx * depth, l.fz + l.dz * depth
+			for k = -n, n do
+				local off = n > 0 and lat * k / n or 0.0
+				local x, z = bx + tx * off, bz + tz * off
+				if not gridded or AAI_CoverMap.Index(x, z) then
+					out[#out + 1] = { x = x, z = z, see = AAI_Pos.Covers(x, z, l.x, l.z, range, false),
+						exp = AAI_Pos.SightExposure(x, z, enemyTeam), lat = AAI_C.LateralShare(x, z) }
+				end
+			end
+		end
+	end
+	return out
+end
+
+---A spot's penalty for being seen and for standing out on a flank: Cover_ExposureWeight per mainline
+---squad believed to see it (Cover_PushExposureShare of that on a push's counter-lane) and
+---Cover_FlankWeight times its flank share.
+local function atp_penalty(exp, lat, push)
+	local P = AAI_Personality
+	return P.Cover_ExposureWeight * exp * (push and P.Cover_PushExposureShare or 1.0) + P.Cover_FlankWeight * lat
+end
+
+---The team's lane plan (the Cover_ settings), recomputed every Cover_Refresh: for each free towed
+---anti-tank gun (AAI_C.CoverGuns), the spot it holds or goes to and the lane it covers. A gun's options
+---are the spot it holds -- where it stands, or where it was sent and is walking -- and every lane spot
+---within Cover_MaxWalk, each scored as the lane's value times what the spot sees down it, less its penalty
+---and its crowd, and netted over the seconds it takes to get there (AAI_Pos.Net). A gun the last plan
+---placed is committed: its lane stays its own while the spot it holds still reaches it, it keeps its place
+---among the lane's guns (a lane's first gun earns it all, each after Cover_SecondGunShare of the one
+---before, newcomers after the committed), and leaving for another spot takes a whole Cover_PackSeconds
+---however it stands and costs Cover_TimeCost for each second it takes, in the measure the spot it holds
+---still covers its lane (AAI_Pos.ReachShare). That is the minimum hold: a gun trades like for like only for a gain
+---worth the walk, and lets go as its front walks out of the held spot's reach. The best net across the team is taken first, and its spot crowds the rest; a gun
+---whose best nets nothing is left to point tasking, unless it holds a lane already. One plan a class ("at" when
+---nil, "hmg" with Cover_MGLanes), each over its own guns and lanes.
+---@param teamIndex integer
+---@param cls string?
+---@return table plan { t, byGun = table<SquadID, table>, lanes, push, contact, covered, held, sent }
+---@return number cost
+function AAI_ATPos.Plan(teamIndex, cls)
+	local P = AAI_Personality
+	cls = cls or "at"
+	if not atp_var then AAI_ATPos_InitLocals() end
+	local byTeam = atp_plans[cls]
+	local plan = byTeam[teamIndex]
+	if not plan then plan = {}; byTeam[teamIndex] = plan end
+	local now = World_GetGameTime()
+	if plan.t and now - plan.t < P.Cover_Refresh then return plan, 0.0 end
+	plan.t, plan.byGun, plan.lanes, plan.push, plan.covered, plan.held, plan.sent = now, {}, 0, 0, 0, 0, 0
+	plan.contact = 0
+	plan.sourceLanes = {}
+	if not (cls == "hmg" and P.Cover_MGLanes or cls == "at" and P.Cover_Lanes) then return plan, 0.0 end
+	local cost = P.Cover_PlanCost
+	local guns = AAI_C.CoverGuns(teamIndex, cls)
+	local free, skip, range = {}, {}, nil
+	for i = 1, #guns do
+		local g = guns[i]
+		if g.free then
+			free[#free + 1] = g
+			skip[g.id] = true
+			local r = g.reach + P.UnitControl_SetupRangeMargin
+			if not range or r < range then range = r end
+		end
+	end
+	local enemyTeam = TEUtils.EnemyTeamIndex(teamIndex)
+	local lanes, nPush, nContact, contact = atp_lanes(teamIndex, enemyTeam, cls)
+	plan.sourceLanes = lanes
+	plan.lanes, plan.push, plan.contact = #lanes, nPush, nContact
+	cost = cost + #lanes * P.Cover_LaneCost
+	if #free == 0 then return plan, cost end
+	---@cast range number
+	if #lanes == 0 then return plan, cost end
+	local spots, laneOf = {}, {}
+	for li = 1, #lanes do
+		spots[li] = atp_spots(lanes[li], range, enemyTeam)
+		laneOf[lanes[li].key] = li
+		cost = cost + #spots[li] * P.Cover_SpotCost
+	end
+	-- Each lane's committed guns (squadInfo.coverLane, set by AAI_ATPos.Control), in the order they were
+	-- placed on it.
+	local committed = {}
+	for gi = 1, #free do
+		local si = AAI_C.GetSquadInfo(free[gi].id)
+		local key = si and si.coverLane
+		local li = key ~= nil and laneOf[key]
+		if li then
+			local c = committed[li]
+			if not c then c = {}; committed[li] = c end
+			c[#c + 1] = { gi = gi, rank = si.coverRank or 1 }
+		end
+	end
+	local rankOf = {}
+	for li = 1, #lanes do
+		local c = committed[li]
+		if c then
+			table.sort(c, function(a, b)
+				if a.rank ~= b.rank then return a.rank < b.rank end
+				return free[a.gi].id < free[b.gi].id
+			end)
+			for k = 1, #c do rankOf[c[k].gi] = { li = li, k = k } end
+		end
+	end
+	local maxWalk2 = P.Cover_MaxWalk * P.Cover_MaxWalk
+	local keep2 = P.UnitControl_KeepSetupDistance * P.UnitControl_KeepSetupDistance
+	-- Each gun's options, with the crowd from the guns the plan does not place.
+	local opts = {}
+	for gi = 1, #free do
+		local g = free[gi]
+		local si = AAI_C.GetSquadInfo(g.id)
+		local list = {}
+		local mine = rankOf[gi]
+		-- The spot it holds: where it was sent, while it walks there; else where another order takes it;
+		-- else where it stands.
+		local hx, hz, hT, walking = g.x, g.z, 0.0, false
+		local dest = si and si.coverAt or si and AAI_Pos.Destination(si)
+		if dest and (dest.x - g.x) ^ 2 + (dest.z - g.z) ^ 2 > keep2 then
+			hx, hz, walking = dest.x, dest.z, true
+			hT = AAI_Pos.MoveSeconds(sqrt((dest.x - g.x) ^ 2 + (dest.z - g.z) ^ 2), false)
+		end
+		local hold = { x = hx, z = hz, T = hT, hold = true, walking = walking, lane = nil, v = 0.0, see = 0.0 }
+		for li = 1, #lanes do
+			local l = lanes[li]
+			local d2 = (l.x - hx) ^ 2 + (l.z - hz) ^ 2
+			-- Its own lane first, while it covers any of it.
+			local own = mine and mine.li == li
+			local reach = AAI_Pos.ReachShare(sqrt(d2), range, own)
+			if reach > 0.0 then
+				local see = reach * (AAI_Pos.Clear(hx, hz, l.x, l.z) and 1.0 or P.Cover_BlockedSee)
+				if not hold.lane or own or not hold.own and l.value * see > hold.v * hold.see then
+					hold.lane, hold.v, hold.see, hold.own = li, l.value, see, own
+				end
+			end
+		end
+		local hl = hold.lane and lanes[hold.lane]
+		hold.exp = AAI_Pos.SightExposure(hx, hz, enemyTeam)
+		hold.pen = atp_penalty(hold.exp, AAI_C.LateralShare(hx, hz), hl and hl.push)
+		hold.mult = hl and hl.mult or AAI_Pos.Punish(hx, hz, enemyTeam)
+		hold.crowd = AAI_Pos.Crowd(teamIndex, hx, hz, g.id, hold.mult, skip, cls)
+		list[1] = hold
+		-- Leaving a commitment is a pack-up and a turn-around, however it stands, and the time it takes is
+		-- charged besides (below).
+		local leave = (mine or walking) and P.Cover_PackSeconds or nil
+		for li = 1, #lanes do
+			local l = lanes[li]
+			local ls = spots[li]
+			for si2 = 1, #ls do
+				local s = ls[si2]
+				local w2 = (s.x - g.x) ^ 2 + (s.z - g.z) ^ 2
+				if w2 <= maxWalk2 then
+					local walk = sqrt(w2)
+					list[#list + 1] = { x = s.x, z = s.z, lane = li, v = l.value, see = s.see, exp = s.exp,
+						pen = atp_penalty(s.exp, s.lat, l.push), mult = l.mult,
+						T = leave and walk / max(eps, P.DPS_InfantrySpeed) + leave or AAI_Pos.MoveSeconds(walk, g.setUp),
+						crowd = AAI_Pos.Crowd(teamIndex, s.x, s.z, g.id, l.mult, skip, cls) }
+				end
+			end
+		end
+		list.committed = leave ~= nil
+		opts[gi] = list
+		cost = cost + #list * P.Cover_OptionCost
+	end
+	-- A gun's share of a lane: its committed place, or after the lane's committed guns and the newcomers
+	-- already placed.
+	local newcomers = {}
+	local function share(gi, li)
+		local mine = rankOf[gi]
+		local k
+		if mine and mine.li == li then k = mine.k - 1
+		else k = (committed[li] and #committed[li] or 0) + (newcomers[li] or 0) end
+		return P.Cover_SecondGunShare ^ k
+	end
+	-- Greedy over the team: the best net first; its spot crowds every option left. The committed guns go
+	-- first, so a newcomer's spot is weighed against where they stand rather than landing beside one and
+	-- moving it on. A gun that nets nothing anywhere is placed only while it holds a lane already: it takes
+	-- the least bad of its options.
+	local placed = {}
+	local phase = 1
+	while true do
+		local bestNet, bestG, bestO = nil, nil, nil
+		for gi = 1, #free do
+			if not placed[gi] and (phase == 2 or rankOf[gi] or opts[gi][1].walking) then
+				local list = opts[gi]
+				local h = list[1]
+				-- A committed gun pays Cover_TimeCost for every second a move takes, in the measure the spot it
+				-- holds still covers its lane: the friction that keeps it from trading like for like, gone as
+				-- its front walks out of reach.
+				local friction = list.committed and h.lane and P.Cover_TimeCost * h.see or 0.0
+				local gNet, gO = nil, nil
+				for oi = 1, #list do
+					local o = list[oi]
+					if o.lane then
+						local net = AAI_Pos.Net(o.v * share(gi, o.lane) * o.see - o.pen - o.crowd, o.T)
+						if not o.hold then net = net - friction * o.T end
+						if not gNet or net > gNet + eps then gNet, gO = net, oi end
+					end
+				end
+				if gNet and (gNet > 0.0 or list[1].lane) and (not bestNet or gNet > bestNet + eps) then
+					bestNet, bestG, bestO = gNet, gi, gO
+				end
+			end
+		end
+		if not bestNet then
+			if phase == 2 then break end
+			phase = 2
+		else
+			local g, o = free[bestG], opts[bestG][bestO]
+			placed[bestG] = true
+			local s = share(bestG, o.lane)
+			local mine = rankOf[bestG]
+			local rank
+			if mine and mine.li == o.lane then
+				rank = mine.k
+			else
+				newcomers[o.lane] = (newcomers[o.lane] or 0) + 1
+				rank = (committed[o.lane] and #committed[o.lane] or 0) + newcomers[o.lane]
+			end
+			local l = lanes[o.lane]
+			plan.byGun[g.id] = { x = o.x, z = o.z, fx = l.x, fz = l.z, lane = l.key, rank = rank, push = l.push,
+				hold = o.hold == true, walking = o.walking == true, net = bestNet, v = o.v * s, see = o.see,
+				exp = o.exp, crowd = o.crowd, T = o.T, fwd = l.fwd, inc = mine and mine.li == o.lane or false }
+			plan.covered = plan.covered + 1
+			if o.hold then plan.held = plan.held + 1 else plan.sent = plan.sent + 1 end
+			for gi = 1, #free do
+				if not placed[gi] then
+					local list = opts[gi]
+					for oi = 1, #list do
+						local q = list[oi]
+						local d = sqrt((q.x - o.x) ^ 2 + (q.z - o.z) ^ 2)
+						local add = AAI_Pos.CrowdOf(d, d < max(P.Cover_SpaceLOS, P.Cover_SpaceBlocked) * (q.mult or 1.0)
+							and AAI_Pos.Sees(q.x, q.z, o.x, o.z), q.mult)
+						q.crowd = q.crowd + add
+					end
+				end
+			end
+		end
+	end
+	if AAI_CombatLog then
+		local onPush = 0
+		for gi = 1, #free do
+			local a = plan.byGun[free[gi].id]
+			if a and a.push then onPush = onPush + 1 end
+		end
+		AAI_CombatLog_Detachment(teamIndex, "lanes", nil, nil, "cls", cls, "lanes", #lanes, "push", nPush, "contact", nContact,
+			"cmade", contact.made, "cmerge", contact.merged, "cbest", contact.best, "vcut", contact.cut, "guns", #free,
+			"held", plan.held, "sent", plan.sent, "onpush", onPush, "vtop", lanes[1] and lanes[1].value,
+			"atop", lanes[1] and lanes[1].armor)
+	end
+	return plan, cost
+end
+
+---Where a towed gun the lane plan holds walks on to when contact finds it short of its spot (unit
+---control's set-up, AAI_C.FUnitControl): the spot, while it still lies behind the screen of the gun's own
+---infantry toward the enemy (AAI_Pos.Screen). Nil when the plan does not hold it, it is at its spot, or
+---the spot has come to lie past the screen. Without it, the first enemy in reach set the gun up
+---wherever the walk had got to.
+---@param squadInfo AAI_SquadInfo
+---@param x number where it stands
+---@param z number
+---@param ex number unit direction to the enemy
+---@param ez number
+---@return Position?
+function AAI_ATPos.WalkOn(squadInfo, x, z, ex, ez)
+	local at = squadInfo.coverAt
+	if not at or not AAI_ATPos.Holds(squadInfo) then return nil end
+	local dx, dz = at.x - x, at.z - z
+	if dx * dx + dz * dz <= AAI_Personality.UnitControl_KeepSetupDistance ^ 2 then return nil end
+	local room = AAI_Pos.Screen(TEUtils.TeamIndex(Squad_GetPlayerOwner(squadInfo.squad)), x, z, ex, ez)
+	if not room or dx * ex + dz * ez > room then return nil end
+	return World_Pos(at.x, 0.0, at.z)
+end
+
+---Whether the lane plan holds this gun: it placed it on its last pass here (AAI_ATPos.Control). A line
+---neither takes such a gun nor keeps one the plan has taken: a line member whose hold lapsed went to
+---the plan, and the line walked it back to its slot, about once a minute.
+---@param squadInfo AAI_SquadInfo
+---@return boolean
+function AAI_ATPos.Holds(squadInfo)
+	return AAI_Personality.Cover_Lanes == true and squadInfo.coverLane ~= nil
+end
+
+---Out of combat, a towed anti-tank gun or a machine gun the lane plan of its class places: held where it
+---stands (set up facing its lane when it stands packed), left to finish the walk it is on, or sent to a new
+---spot, set up on arrival facing the lane and locked for the walk and the unpack. Nil when the plan has
+---nothing for it, and the point tasking goes on as before.
+---@param squadInfo AAI_SquadInfo
+---@param time number
+---@return string? why "cover" when sent, "cover_hold" when held or walking on
+---@return number cost
+function AAI_ATPos.Control(squadInfo, time)
+	local P = AAI_Personality
+	local squad = squadInfo.squad
+	local player = Squad_GetPlayerOwner(squad)
+	local cls = AAI_C.GunClass(squad) == "hmg" and "hmg" or "at"
+	local plan, cost = AAI_ATPos.Plan(TEUtils.TeamIndex(player), cls)
+	local a = plan.byGun and plan.byGun[squadInfo.squadID]
+	local log = AAI_CombatLog
+	if log and log.sq ~= squadInfo.squadID then log = nil end
+	if log then
+		log.cov_g = plan.lanes
+		log.cov_c = plan.covered
+	end
+	if not a then
+		squadInfo.coverAt, squadInfo.coverLane, squadInfo.coverRank = nil, nil, nil
+		return nil, cost
+	end
+	squadInfo.coverLane, squadInfo.coverRank = a.lane, a.rank
+	local pos = Squad_GetPosition(squad)
+	local face = World_Pos(a.fx, 0.0, a.fz)
+	if log then
+		log.cov_v, log.cov_net, log.cov_t, log.cov_x, log.cov_cr = a.v, a.net, a.T, a.exp, a.crowd
+		log.cov_see, log.cov_ag, log.cov_lane = a.see, a.push and 1 or 0, a.lane
+		log.cov_d = sqrt((pos.x - a.x) ^ 2 + (pos.z - a.z) ^ 2)
+		log.cov_lx, log.cov_lz, log.cov_fwd, log.cov_inc = a.fx, a.fz, a.fwd, a.inc and 1 or 0
+	end
+	local moving = Squad_IsMoving(squad) or QueuedMovement_SquadIDHasWaypoints(squadInfo.squadID)
+	-- Walking to the spot it holds, or sent there already (the spot is the one the order searched cover
+	-- round): on its way, or arrived and setting up. A walk that died short is ordered again (cov 4).
+	local spot = nil
+	local at = squadInfo.coverAt
+	if a.hold and not a.walking then
+		squadInfo.coverAt = nil
+		if not moving then AAI_C.DeployFacing(squadInfo, squad, player, face) end
+		if log then log.cov = 2 end
+		return "cover_hold", cost
+	elseif a.hold or at and (at.x - a.x) ^ 2 + (at.z - a.z) ^ 2 < P.Cover_Resite * P.Cover_Resite then
+		local tx, tz = a.x, a.z
+		if not a.hold then tx, tz = at.x, at.z end
+		if moving or (pos.x - tx) ^ 2 + (pos.z - tz) ^ 2 <= P.UnitControl_KeepSetupDistance ^ 2 then
+			if not moving then AAI_C.DeployFacing(squadInfo, squad, player, face) end
+			if log then log.cov = 1 end
+			return "cover_hold", cost
+		end
+		spot = World_Pos(tx, 0.0, tz)
+	end
+	local reorder = spot ~= nil
+	if squadInfo.task then AAI_MilitaryPoint_TaskAway(squadInfo.task, squadInfo, "lane") end
+	if not spot then
+		spot = World_GetNearestInteractablePoint(World_Pos(a.x, 0.0, a.z))
+		if P.Cover_CoverSearch > 0.0 then
+			spot = GetBestCoverPosition(spot, P.Cover_CoverSearch, face, player, squad, AAI_CoverSearchParams_noDistanceMod) or spot
+			cost = cost + 0.05
+		end
+	end
+	QueuedMovement_ClearForSquadID(squadInfo.squadID)
+	if cls == "at" then AAI_Towing.Request(squadInfo, spot, face) end
+	QueuedMovement_Move(squad, spot, face, false, P.AcceptableMoveCommandRadius)
+	QueuedMovement_SetComplete(squad, AAI_C.QMDeployFacing,
+		{ id = squadInfo.squadID, p = World_GetPlayerIndex(player), x = face.x, z = face.z })
+	squadInfo.movePos = spot
+	squadInfo.coverAt = { x = spot.x, z = spot.z }
+	squadInfo:Lock(AAI_LockStatus.OOCCustomPositioning, false)
+	squadInfo.taskArrivalLockTime = time + a.T
+	if log then log.cov, log.cov_sx, log.cov_sz = reorder and 4 or 3, spot.x, spot.z end
+	return "cover", cost + 0.05
+end
+
+--#endregion
+
+-- The old names of what moved to AAI_Pos, for callers not yet moved there.
+AAI_ATPos.Claims, AAI_ATPos.Destination, AAI_ATPos.CrowdOf = AAI_Pos.Claims, AAI_Pos.Destination, AAI_Pos.CrowdOf
+AAI_ATPos.ArtyMult, AAI_ATPos.Crowd, AAI_ATPos.MoveSeconds = AAI_Pos.Punish, AAI_Pos.Crowd, AAI_Pos.MoveSeconds
+AAI_ATPos.Exposure, AAI_ATPos.Net, AAI_ATPos.Screen = AAI_Pos.SightExposure, AAI_Pos.Net, AAI_Pos.Screen
+
+--#region Save restore
+
+---Binds the saved lane values, building whatever part of them a save does not carry.
+function AAI_ATPos_InitLocals()
+	if type(AAI_ATPos_Var) ~= "table" then AAI_ATPos_Var = {} end
+	local v = AAI_ATPos_Var
+	if type(v.lane) ~= "table" then v.lane = {} end
+	if type(v.mlane) ~= "table" then v.mlane = {} end
+	for team = 1, 2 do
+		if type(v.lane[team]) ~= "table" then v.lane[team] = {} end
+		if type(v.mlane[team]) ~= "table" then v.mlane[team] = {} end
+	end
+	atp_var = v
+end
+
+function AAI_ATPos_OnInit()
+	AAI_ATPos_Var = { lane = { {}, {} }, mlane = { {}, {} } }
+	AAI_ATPos_InitLocals()
+end
+
+-- A save hands this table's functions back without the file-scope locals they closed over, as with
+-- AAI_Flank: the load's own closures are put back.
+local aai_atpos_freshMethods = {}
+for name, value in pairs(AAI_ATPos) do
+	if type(value) == "function" then
+		aai_atpos_freshMethods[name] = value
+	end
+end
+
+function AAI_ATPos_OnGameRestore()
+	for name, value in pairs(aai_atpos_freshMethods) do
+		AAI_ATPos[name] = value
+	end
+	AAI_ATPos_InitLocals()
+end
+
+Core_RegisterModule("AAI_ATPos")
+
+--#endregion

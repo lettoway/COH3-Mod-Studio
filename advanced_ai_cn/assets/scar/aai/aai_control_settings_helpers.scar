@@ -1,0 +1,3460 @@
+local max = math.max
+local min = math.min
+local ceil = math.ceil
+local floor = math.floor
+local cos, sin = math.cos, math.sin
+local abs = math.abs
+local sqrt = math.sqrt
+local sformat = string.format
+
+local eps = 0.0005
+local sqrt2 = sqrt(2)
+local toRad = math.pi / 180.0
+
+local interactableWidth, interactableHeight
+local interactableHalfWidth, interactableHalfHeight
+
+local maxDistSq
+local maxDist
+local maxDistDiv
+
+local zeroPos = World_Pos(0.0, 0.0, 0.0)
+
+Core_RegisterModule("AAI_C_Settings_Helpers")
+
+--------------------------------------------------------------
+
+---@param pos Position
+---@return number
+local function getHQDistSq(pos)
+	local minDistFromHQs = maxDistSq or 99999.0
+	local time = World_GetGameTime()
+	for i=1,World_GetPlayerCount() do
+		local teamIndex = TEUtils.TeamIndex(World_GetPlayerAt(i))
+		local hqPos = AAI_D_Var.HQPositions[i]
+		local teamWeightThreshold = AAI_D_Var.TeamTotalWeights[teamIndex][AAI_D_WeightType.Base] * 0.015
+		if time > 30.0 and AAI_D_Var.TotalWeightsCur[i][AAI_D_WeightType.Base] < teamWeightThreshold then
+			-- Looks like our army and HQ are obliterated, try using another friendly HQ as our HQ position
+			for j=1,World_GetPlayerCount() do
+				if i ~= j then
+					local teamIndex2 = TEUtils.TeamIndex(World_GetPlayerAt(j))
+					if teamIndex2 == teamIndex and AAI_D_Var.TotalWeightsCur[j][AAI_D_WeightType.Base] > teamWeightThreshold then
+						hqPos = AAI_D_Var.HQPositions[j]
+						break
+					end
+				end
+			end
+		end
+		local distSq = World_DistanceSquaredPointToPoint(pos, hqPos)
+		if distSq < minDistFromHQs then
+			minDistFromHQs = distSq
+		end
+	end
+	return minDistFromHQs
+end
+
+---@type AAI_UnitAction_Requirement
+local function req_mines(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+
+	if Rand(1, max(2, ceil(6.5-AAI_PlayerCount*0.5))) ~= 1 then return false end
+
+	local squad = unitInfo.squad
+	local player = Squad_GetPlayerOwner(squad)
+	local teamIndex = TEUtils.TeamIndex(player)
+	local enemyTeamIndex = TEUtils.EnemyTeamIndex(teamIndex)
+
+	if Player_CanSeeSquad(AAI_FirstPlayers[enemyTeamIndex], squad, false) then return false end
+	if unitInfo.lastClosestEnemyDistance < 45.0 then return false end
+
+	local extraMunitions = min(200, Player_GetResource(player, RT_Munition) - 45.0)
+	if extraMunitions < 0.0 then return false end
+
+	local pos = Squad_GetPosition(squad)
+	local hqDist = getHQDistSq(pos)
+	if hqDist < 4225.0 then return false end
+	hqDist = sqrt(hqDist)
+
+	local eg = EGroup_CreateIfNotFound("aai_req_mines")
+	World_GetEntitiesNearPoint(player, eg, pos, 25.0, OT_Ally)
+	for i=1,EGroup_CountSpawned(eg) do
+		if Entity_IsOfType(EGroup_GetSpawnedEntityAt(eg, i), "mine") then
+			return false
+		end
+	end
+
+	local capturing = false
+	for i=1,#AAI_C_MilitaryPoints do
+		local e = AAI_C_MilitaryPoints[i].entity
+		if Squad_CanCaptureStrategicPoint(squad, e) and (World_OwnsEntity(e) or teamIndex ~= TEUtils.TeamIndex(Entity_GetPlayerOwner(e))) then
+			local distSq = World_DistanceSquaredPointToPoint(pos, Entity_GetPosition(e))
+			if distSq < 81.0 then
+				capturing = true
+				break
+			end
+		end
+	end
+
+	local x, y = AAI_D.GetXY(pos)
+	local historyValue = min(10.0, (AAI_D_Var.DataHistory[AAI_D.GetGridIndex(x, y, enemyTeamIndex)] or 0.0) / max(0.125, World_GetGameTime())) / max(0.125, World_GetGameTime()) * 0.035
+
+	local threshold = AAI_Personality.MineThreshold + Rand(0, 10) * 0.025 + max(0.0, 100.0 - extraMunitions) * 0.00125 - extraMunitions * 0.0005 - 0.365 * min(0.5, hqDist * maxDistDiv) - historyValue
+	if capturing then threshold = threshold + 0.2 end
+
+	--DText(unitInfo.squadID.."_mines", sformat('Mines: %.2f (%.2f)', threshold, historyValue), pos, 12.0)
+
+	return threshold < 0.0
+end
+
+--------------------------------------------------------------
+
+---@class AAI_C_Settings_Helpers_Ability_Requirement
+ability_req = {
+	__skipsave = true,
+}
+
+---@class AAI_C_Settings_Helpers_Ability_Filter
+ability_f = {
+	__skipsave = true,
+}
+
+---@class AAI_C_Settings_Helpers_Ability_Validation
+ability_validation = {
+	__skipsave = true,
+}
+
+---@class AAI_C_Settings_Helpers_Economy_General
+economy_general = {
+	__skipsave = true,
+}
+
+---@class AAI_C_Settings_Helpers_Economy_Requirement
+economy_req = {
+	__skipsave = true,
+}
+
+---@class AAI_C_Settings_Helpers_ConstructAction_Requirement
+constructAction_req = {
+	__skipsave = true,
+}
+
+---@class AAI_C_Settings_Helpers_ConstructAction_Filter
+constructAction_f = {
+	__skipsave = true,
+}
+
+AAI_C_Settings_Helpers = {
+	__skipsave = true,
+
+	---@class AAI_C_Settings_Helpers_Ability
+	ability = {
+		requirement = ability_req,
+		filter = ability_f,
+		validation = ability_validation,
+	},
+	---@class AAI_C_Settings_Helpes_Economy
+	economy = {
+		general = economy_general,
+		requirement = economy_req,
+	},
+	---@class AAI_C_Settings_Helpers_ConstructAction
+	constructAction = {
+		requirement = constructAction_req,
+		filter = constructAction_f,
+	},
+}
+
+--#region Ability Requirements
+
+ability_req.mines = req_mines
+
+---@type AAI_UnitAction_Requirement
+ability_req.vet = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	return Squad_GetVeterancyRank(unitInfo.squad) == (action.requirementParams.level or 1)
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.vet0 = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	return Squad_GetVeterancyRank(unitInfo.squad) == 0
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.vet1 = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	return Squad_GetVeterancyRank(unitInfo.squad) > 0
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.vet2 = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	return Squad_GetVeterancyRank(unitInfo.squad) > 1
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.vet3 = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	return Squad_GetVeterancyRank(unitInfo.squad) > 2
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.vet4 = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	return Squad_GetVeterancyRank(unitInfo.squad) > 3
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.vetlt1 = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	return Squad_GetVeterancyRank(unitInfo.squad) < 1
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.vetlt2 = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	return Squad_GetVeterancyRank(unitInfo.squad) < 2
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.vetlt3 = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	return Squad_GetVeterancyRank(unitInfo.squad) < 3
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.vetlt4 = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	return Squad_GetVeterancyRank(unitInfo.squad) < 4
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.vet1a = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	return Squad_HasUpgrade(unitInfo.squad, BP_GetUpgradeBlueprint('veterancy_1_unlock_a'))
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.vet1b = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	return Squad_HasUpgrade(unitInfo.squad, BP_GetUpgradeBlueprint('veterancy_1_unlock_b'))
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.vet1unlock = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	return Squad_GetVeterancyRank(unitInfo.squad) >= 1
+		and not ability_req.vet1a(action, unitInfo)
+		and not ability_req.vet1b(action, unitInfo)
+end
+
+---params: wanted_cover
+---@type AAI_UnitAction_Requirement
+ability_req.in_cover = function(action, unitInfo, params)
+	---@cast unitInfo AAI_SquadInfo
+	if not params then params = {} end
+	return Squad_GetCoverLevel(unitInfo.squad) > (params.wanted_cover or 0.3)
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.under_attack = function(action, unitInfo)
+	if unitInfo.type == ST_SQUAD then
+		---@cast unitInfo AAI_SquadInfo
+		return Squad_IsUnderAttack(unitInfo.squad, 6.0)
+	end
+	return Entity_IsUnderAttack(unitInfo.unit--[[@as Entity]], 6.0)
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.on = function(action, unitInfo)
+	if unitInfo.type == ST_SQUAD then
+		---@cast unitInfo AAI_SquadInfo
+		return Squad_IsDoingAbility(unitInfo.squad, action--[[@as AAI_Ability]].blueprint)
+	end
+	return Entity_IsDoingAbility(unitInfo.unit--[[@as Entity]], action--[[@as AAI_Ability]].blueprint)
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.off = function(action, unitInfo)
+	if unitInfo.type == ST_SQUAD then
+		---@cast unitInfo AAI_SquadInfo
+		return not Squad_IsDoingAbility(unitInfo.squad, action--[[@as AAI_Ability]].blueprint)
+	end
+	return not Entity_IsDoingAbility(unitInfo.unit--[[@as Entity]], action--[[@as AAI_Ability]].blueprint)
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.recharge = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	---@cast action AAI_Ability
+	local squad = unitInfo.squad
+	for _=1,5 do
+		local pos = World_GetNearestInteractablePoint(TEUtils.RandomOffset(zeroPos, 100.0))
+		if Squad_CanCastAbilityOnPosition(squad, action.blueprint, pos) then
+			return true
+		end
+	end
+	local squadPos = Squad_GetPosition(squad)
+	for _=1,20 do
+		local pos = World_GetNearestInteractablePoint(TEUtils.RandomOffset(squadPos, 100.0))
+		if Squad_CanCastAbilityOnPosition(squad, action.blueprint, pos) then
+			return true
+		end
+	end
+	return false
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.recharge_self = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	---@cast action AAI_Ability
+	local squad = unitInfo.squad
+	return Squad_CanCastAbilityOnSquad(squad, action.blueprint, squad)
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.medpack = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	return ability_req.recharge_self(action, unitInfo)
+		and Squad_GetHealthPercentage(unitInfo.squad, true) < 0.85
+		and not Squad_IsAttacking(unitInfo.squad, 6.0)
+		and not Squad_IsUnderAttack(unitInfo.squad, 6.0)
+end
+
+---params: range, min_range, starting_position
+---@type AAI_UnitAction_Requirement
+ability_req.nadetoggle = function(action, unitInfo, params)
+	if not params then params = {} end
+	if not params.range then params.range = 12.5 end
+	return ability_f.nade(action--[[@as AAI_Ability]], unitInfo, params) ~= nil
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.supporting_fire = function(action, unitInfo)
+	return Rand(1, 3) == 1 and ability_req.in_cover(action, unitInfo)
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.in_supply = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	return World_IsInSupply(Squad_GetPlayerOwner(unitInfo.squad), Squad_GetPosition(unitInfo.squad))
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.concealing_smoke = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	return Rand(1, 2) == 1 and ability_req.recharge_self(action, unitInfo)
+		and Squad_IsSuppressed(unitInfo.squad)
+end
+
+---params: range, ownerType
+---@type AAI_UnitAction_Requirement
+ability_req.any_nearby = function(action, unitInfo, params)
+	if not params then params = {} end
+	local range = params.range or 25.0
+	local ownerType = params.ownerType or OT_Enemy
+
+	local sg = SGroup_CreateIfNotFound('ability_req.infantry_nearby')
+	if unitInfo.type == ST_SQUAD then
+		---@cast unitInfo AAI_SquadInfo
+		local squad = unitInfo.squad
+		local player = Squad_GetPlayerOwner(squad)
+		local squadID = unitInfo.squadID
+		local pos = Squad_GetPosition(squad)
+		World_GetSquadsNearPoint(player, sg, pos, range, ownerType)
+		for i=1,SGroup_CountSpawned(sg) do
+			local s = SGroup_GetSpawnedSquadAt(sg, i)
+			if Squad_GetID(s) ~= squadID and not Squad_IsRetreating(s) and Player_CanSeeSquad(player, s, false) then
+				return true
+			end
+		end
+		return false
+	end
+	local entity = unitInfo.unit--[[@as Entity]]
+	local player = Entity_GetPlayerOwner(entity)
+	local pos = Entity_GetPosition(entity)
+	World_GetSquadsNearPoint(player, sg, pos, range, ownerType)
+	for i=1,SGroup_CountSpawned(sg) do
+		local s = SGroup_GetSpawnedSquadAt(sg, i)
+		if not Squad_IsRetreating(s) and Player_CanSeeSquad(player, s, false) then
+			return true
+		end
+	end
+	return false
+end
+
+---params: range, ownerType
+---@type AAI_UnitAction_Requirement
+ability_req.infantry_nearby = function(action, unitInfo, params)
+	if not params then params = {} end
+	local range = params.range or 30.0
+	local ownerType = params.ownerType or OT_Enemy
+
+	local sg = SGroup_CreateIfNotFound('ability_req.infantry_nearby')
+	if unitInfo.type == ST_SQUAD then
+		---@cast unitInfo AAI_SquadInfo
+		local squad = unitInfo.squad
+		local player = Squad_GetPlayerOwner(squad)
+		local squadID = unitInfo.squadID
+		local pos = Squad_GetPosition(squad)
+		World_GetSquadsNearPoint(player, sg, pos, range, ownerType)
+		for i=1,SGroup_CountSpawned(sg) do
+			local s = SGroup_GetSpawnedSquadAt(sg, i)
+			if Squad_GetID(s) ~= squadID and not Squad_IsRetreating(s) and Player_CanSeeSquad(player, s, false) and not TEUtils.IsSquadVehicle(s) then
+				return true
+			end
+		end
+		return false
+	end
+	local entity = unitInfo.unit--[[@as Entity]]
+	local player = Entity_GetPlayerOwner(entity)
+	local pos = Entity_GetPosition(entity)
+	World_GetSquadsNearPoint(player, sg, pos, range, ownerType)
+	for i=1,SGroup_CountSpawned(sg) do
+		local s = SGroup_GetSpawnedSquadAt(sg, i)
+		if not Squad_IsRetreating(s) and Player_CanSeeSquad(player, s, false) and not TEUtils.IsSquadVehicle(s) then
+			return true
+		end
+	end
+	return false
+end
+
+---params: range, ownerType, minArmor
+---@type AAI_UnitAction_Requirement
+ability_req.vehicle_nearby = function(action, unitInfo, params)
+	if not params then params = {} end
+	local range = params.range or 35.0
+	local ownerType = params.ownerType or OT_Enemy
+	local minArmor = params.minArmor
+
+	local sg = SGroup_CreateIfNotFound('ability_req.infantry_nearby')
+	if unitInfo.type == ST_SQUAD then
+		---@cast unitInfo AAI_SquadInfo
+		local squad = unitInfo.squad
+		local player = Squad_GetPlayerOwner(squad)
+		local squadID = unitInfo.squadID
+		local pos = Squad_GetPosition(squad)
+		World_GetSquadsNearPoint(player, sg, pos, range, ownerType)
+		for i=1,SGroup_CountSpawned(sg) do
+			local s = SGroup_GetSpawnedSquadAt(sg, i)
+			if Squad_GetID(s) ~= squadID and not Squad_IsRetreating(s) and Player_CanSeeSquad(player, s, false) and TEUtils.IsSquadVehicle(s) then
+				return true
+			end
+		end
+		return false
+	end
+	local entity = unitInfo.unit--[[@as Entity]]
+	local player = Entity_GetPlayerOwner(entity)
+	local pos = Entity_GetPosition(entity)
+	World_GetSquadsNearPoint(player, sg, pos, range, ownerType)
+	for i=1,SGroup_CountSpawned(sg) do
+		local s = SGroup_GetSpawnedSquadAt(sg, i)
+		if not Squad_IsRetreating(s) and Player_CanSeeSquad(player, s, false) and TEUtils.IsSquadVehicle(s) then
+			return true
+		end
+	end
+	return false
+end
+
+---params: range
+---@type AAI_UnitAction_Requirement
+ability_req.switch_at = function(action, unitInfo, params)
+	---@cast unitInfo AAI_SquadInfo
+	if not params then params = {} end
+	local vehicle_nearby = ability_req.vehicle_nearby(action, unitInfo, {range=params.range or 32.0})
+	if Squad_IsDoingAbility(unitInfo.squad, action--[[@as AAI_Ability]].blueprint) then
+		return not vehicle_nearby
+	else
+		return vehicle_nearby
+	end
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.merge = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	return Squad_AliveCount(unitInfo.squad) > 3
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.dropcrate = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	local squad = unitInfo.squad
+	return Rand(1,3) == 1 and ability_req.recharge(action, unitInfo) and World_DistanceSquaredPointToPoint(Squad_GetPosition(squad), AAI_D_Var.HQPositions[World_GetPlayerIndex(Squad_GetPlayerOwner(squad))]) < 3500.0
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.us_engineer_salvage = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	local player = Squad_GetPlayerOwner(unitInfo.squad)
+	local playerIndex = World_GetPlayerIndex(player)
+	return AAI_D.CalcPBGCount(playerIndex, {EBP.AMERICAN.MECHANIZED_SUPPORT_CENTER_US}) > 0 and Player_HasUpgrade(player, BP_GetUpgradeBlueprint('engineer_salvage_us'))
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.dak_grenade = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	local player = Squad_GetPlayerOwner(unitInfo.squad)
+	local ebpCount = AAI_D_Var.EBPCountCur[World_GetPlayerIndex(player)]
+	return (ebpCount[BP_GetName(EBP.AFRIKA_KORPS.MECHANIZED_KOMPANIE_AK)] or 0) > 0
+		or Player_HasUpgrade(player, BP_GetUpgradeBlueprint('t1_unit_unlock_ak'))
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.dak_advrepair = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	return Player_HasUpgrade(Squad_GetPlayerOwner(unitInfo.squad), BP_GetUpgradeBlueprint("armored_support_advanced_repair_ak")) and Rand(0, 6) == 0
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.dak_advrepair_not = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	return not Player_HasUpgrade(Squad_GetPlayerOwner(unitInfo.squad), BP_GetUpgradeBlueprint("armored_support_advanced_repair_ak")) and Rand(0, 6) == 0
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.dak_salvage = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	return Player_HasUpgrade(Squad_GetPlayerOwner(unitInfo.squad), BP_GetUpgradeBlueprint('armored_support_auto_salvage_ak'))
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.dak_plunder = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	return Player_HasUpgrade(Squad_GetPlayerOwner(unitInfo.squad), BP_GetUpgradeBlueprint('subterfuge_right_2a_plunder_ak'))
+end
+
+---@type AAI_UnitAction_Requirement
+ability_req.dak_boobytrap = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	return Player_HasUpgrade(Squad_GetPlayerOwner(unitInfo.squad), BP_GetUpgradeBlueprint('italian_infantry_territory_booby_traps_ak')) and ability_req.mines(action, unitInfo)
+end
+
+ability_req.can_cast = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	return Squad_CanCastAbilityOnPosition(unitInfo.squad, action.blueprint--[[@as AbilityPBG]], VTowardsAngle(World_Pos(0,0,0), Rand(0, 360) / 180.0 * math.pi, Rand(0, 100)))
+end
+
+
+---params: upgrade
+---@type AAI_UnitAction_Requirement
+ability_req.tulip = function(action, unitInfo, params)
+	---@cast unitInfo AAI_SquadInfo
+	local squad = unitInfo.squad
+	return Squad_GetHealthPercentage(squad, true) >= 0.7 and Squad_HasUpgrade(squad, BP_GetUpgradeBlueprint(params.upgrade))
+end
+
+--#endregion Ability Requirement
+
+--#region Ability Filters
+
+---params: range, ownerType
+---@type AAI_AbilityFilterFunc
+ability_f.buff = function(action, unitInfo, params)
+	if not params then params = {} end
+	local range = params.range or 40.0
+	local ownerType = params.ownerType or OT_Player
+
+	local player
+	local selfPos
+	if unitInfo.type == ST_SQUAD then
+		---@cast unitInfo AAI_SquadInfo
+		local squad = unitInfo.squad
+		player = Squad_GetPlayerOwner(squad)
+		selfPos = Squad_GetPosition(squad)
+	else
+		local entity = unitInfo.unit--[[@as Entity]]
+		player = Entity_GetPlayerOwner(entity)
+		selfPos = Entity_GetPosition(entity)
+	end
+	local sg = SGroup_CreateIfNotFound('ability_f.infantry')
+	World_GetSquadsNearPoint(player, sg, selfPos, range, ownerType)
+	local closestDist = range*range+5
+	local closestSquad = nil
+	for i=1,SGroup_CountSpawned(sg) do
+		local s = SGroup_GetSpawnedSquadAt(sg, i)
+		if Squad_IsAttacking(s, 10.0) and not Squad_IsRetreating(s) and Player_CanSeeSquad(player, s, false) then
+			local pos = Squad_GetPosition(s)
+			local dist = World_DistanceSquaredPointToPoint(selfPos, pos)
+			if dist < closestDist then
+				closestDist = dist
+				closestSquad = s
+			end
+		end
+	end
+	return closestSquad
+end
+
+---params: range, ownerType
+---@type AAI_AbilityFilterFunc
+ability_f.infantry = function(action, unitInfo, params)
+	if not params then params = {} end
+	local range = params.range or 25.0
+	local ownerType = params.ownerType or OT_Enemy
+
+	local player
+	local selfPos
+	if unitInfo.type == ST_SQUAD then
+		---@cast unitInfo AAI_SquadInfo
+		local squad = unitInfo.squad
+		player = Squad_GetPlayerOwner(squad)
+		selfPos = Squad_GetPosition(squad)
+	else
+		local entity = unitInfo.unit--[[@as Entity]]
+		player = Entity_GetPlayerOwner(entity)
+		selfPos = Entity_GetPosition(entity)
+	end
+	local sg = SGroup_CreateIfNotFound('ability_f.infantry')
+	World_GetSquadsNearPoint(player, sg, selfPos, range, ownerType)
+	local closestDist = range*range+5
+	local closestSquad = nil
+	for i=1,SGroup_CountSpawned(sg) do
+		local s = SGroup_GetSpawnedSquadAt(sg, i)
+		if not TEUtils.IsSquadVehicle(s) and not Squad_IsRetreating(s) and Player_CanSeeSquad(player, s, false) then
+			local pos = Squad_GetPosition(s)
+			local dist = World_DistanceSquaredPointToPoint(selfPos, pos)
+			if dist < closestDist then
+				closestDist = dist
+				closestSquad = s
+			end
+		end
+	end
+	return closestSquad
+end
+
+---params: range, vehicleRange, ownerType, ignoreRange, fowMinThreat, mustSee, preferBlob
+---@type AAI_AbilityFilterFunc
+ability_f.tulip = function(action, unitInfo, params)
+	---@cast unitInfo AAI_SquadInfo
+
+	if not params then params = {} end
+	if not params.range then params.range = 32.0 end
+
+	local target = ability_f.nade(action, unitInfo, params)
+	if target then return target end
+
+	local range = params.vehicleRange or 32.0
+	local ownerType = params.ownerType or OT_Enemy
+
+	local squad = unitInfo.squad
+
+	local player = Squad_GetPlayerOwner(squad)
+	local selfPos = Squad_GetPosition(squad)
+	local sg = SGroup_CreateIfNotFound('ability_f.tulip')
+	World_GetSquadsNearPoint(player, sg, selfPos, range, ownerType)
+	local closestDist = range*range+5
+	local closestSquad = nil
+	for i=1,SGroup_CountSpawned(sg) do
+		local s = SGroup_GetSpawnedSquadAt(sg, i)
+		if TEUtils.IsSquadVehicle(s) and AAI_D.CanSeeSquad(player, s) then
+			local pos = Squad_GetPosition(s)
+			local dist = World_DistanceSquaredPointToPoint(selfPos, pos)
+			if dist < closestDist then
+				closestDist = dist
+				closestSquad = s
+			end
+		end
+	end
+
+	return closestSquad
+end
+
+---params: range
+---@type AAI_AbilityFilterFunc
+ability_f.vehicle = function(action, unitInfo, params)
+	---@cast unitInfo AAI_SquadInfo
+
+	if not params then params = {} end
+	local range = params.range or 25.0
+
+	local squad = unitInfo.squad
+	local player = Squad_GetPlayerOwner(squad)
+	local selfPos = Squad_GetPosition(squad)
+	local sg = SGroup_CreateIfNotFound('ability_f.vehicle')
+	World_GetSquadsNearPoint(player, sg, selfPos, range, OT_Enemy)
+	local closestDist = range*range+5
+	local closestSquad = nil
+	for i=1,SGroup_CountSpawned(sg) do
+		local s = SGroup_GetSpawnedSquadAt(sg, i)
+		if Squad_CanCastAbilityOnSquad(squad, action.blueprint, s) and TEUtils.IsSquadVehicle(s) and AAI_D.CanSeeSquad(player, s, false) then
+			local pos = Squad_GetPosition(s)
+			local dist = World_DistanceSquaredPointToPoint(selfPos, pos)
+			if dist < closestDist then
+				closestDist = dist
+				closestSquad = s
+			end
+		end
+	end
+	return closestSquad
+end
+
+---params: range
+---@type AAI_AbilityFilterFunc
+ability_f.merge = function(action, unitInfo, params)
+	---@cast unitInfo AAI_SquadInfo
+
+	if not params then params = {} end
+	local range = params.range or 22.0
+
+	local squad = unitInfo.squad
+
+	local selfCount = Squad_AliveCount(squad) - 2
+
+	local selfPos = Squad_GetPosition(squad)
+	local sg = SGroup_CreateIfNotFound('ability_f.merge')
+	World_GetSquadsNearPoint(Squad_GetPlayerOwner(squad), sg, selfPos, range, OT_Player)
+	local closestValidSquad = nil
+	local closestValidSquadDistSq = range * range
+	for i=1,SGroup_CountSpawned(sg) do
+		local s = SGroup_GetSpawnedSquadAt(sg, i)
+		if Squad_CanCastAbilityOnSquad(squad, action.blueprint, s) then
+			local missingMembers = Squad_GetMax(s) - Squad_AliveCount(s)
+			if missingMembers > 1 and missingMembers < selfCount then
+				local pos = Squad_GetPosition(s)
+				local distSq = World_DistanceSquaredPointToPoint(selfPos, pos)
+				if distSq < closestValidSquadDistSq then
+					closestValidSquad = s
+					closestValidSquadDistSq = distSq
+				end
+			end
+		end
+	end
+	return closestValidSquad
+end
+
+---params: range, range_entity, range_bridge
+---@type AAI_AbilityFilterFunc
+ability_f.repair = function(action, unitInfo, params)
+	---@cast unitInfo AAI_SquadInfo
+
+	if not params then params = {} end
+	local range = params.range or 80.0
+	local range_entity = params.range_entity or 45.0
+	local range_bridge = params.range_bridge or 150.0
+	local range_scorchedearth = params.range_scorchedearth or 150.0
+
+	local squad = unitInfo.squad
+
+	local closestTarget = nil
+	local closestTargetDistSq = 999999.0
+
+	local pos = Squad_GetPosition(squad)
+	local player = Squad_GetPlayerOwner(squad)
+	local teamIndex = TEUtils.TeamIndex(player)
+	local enemyTeamIndex = TEUtils.EnemyTeamIndex(teamIndex)
+
+	local sg = SGroup_CreateIfNotFound('ability_f.repair1')
+	local sg_nearby = SGroup_CreateIfNotFound('ability_f.repair2')
+	World_GetSquadsNearPoint(player, sg, pos, range, OT_Ally)
+	for i=1,SGroup_CountSpawned(sg) do
+		local s = SGroup_GetSpawnedSquadAt(sg, i)
+		local otherSquadInfo = AAI_C.GetSquadInfo(Squad_GetID(s))
+		-- Not one its team's pounce, dive or raid drives (AAI_PounceAction): the repair stops it and takes its lock.
+		if otherSquadInfo and #otherSquadInfo.repairSquads < 2
+				and not AAI_Pounce.Holds(otherSquadInfo, World_GetGameTime()) then
+			-- A vehicle out of contact is mended where it stands: its retreat demand reads the threat, and one resting out
+			-- of combat almost never has any, so asking for it left most hurt vehicles to their own trip to an engineer.
+			local passedInCombatChecks = not Squad_IsAttacking(s, 10.0) and not Squad_IsUnderAttack(s, 10.0)
+			if passedInCombatChecks and Squad_CanCastAbilityOnSquad(squad, action.blueprint, s) and Squad_GetHealthPercentage(s, true) < 0.95 then
+				World_GetSquadsNearPoint(player, sg_nearby, Squad_GetPosition(s), 45.0, OT_Enemy)
+				for j=1,SGroup_CountSpawned(sg_nearby) do
+					local nearbySquad = SGroup_GetSpawnedSquadAt(sg_nearby, j)
+					if not TEUtils.IsSquadPlane(nearbySquad) then
+						passedInCombatChecks = false
+					end
+				end
+				if passedInCombatChecks then
+					local distSq = World_DistanceSquaredPointToPoint(pos, Squad_GetPosition(s))
+					if distSq < closestTargetDistSq then
+						closestTarget = s
+						closestTargetDistSq = distSq
+					end
+				end
+			end
+		end
+	end
+	if closestTarget then
+		range = sqrt(closestTargetDistSq)
+		range_entity = min(range_entity, range)
+	end
+
+	if closestTarget then
+		range_scorchedearth = min(range_scorchedearth, range)
+	end
+	local ourHQPos = AAI_C.GetClosestEnemyHQPos(enemyTeamIndex, pos)
+	local enemyHQPos = AAI_C.GetClosestEnemyHQPos(teamIndex, pos)
+	local closestDamagedStrategicPoint, closestDamagedStrategicPointDist = AAI_C_MilPtQT:Closest(pos, range_scorchedearth, function(militaryPoint)
+		---@cast militaryPoint AAI_C_MilitaryPoint
+		local entity = militaryPoint.entity
+		return World_OwnsEntity(entity) and Squad_CanCastAbilityOnEntity(squad, action.blueprint, entity) and TEUtils.GetScorchedEarthDamage(entity) > 0.0
+			and not AAI_C.ScorchedEarthCheck(militaryPoint, ourHQPos, enemyHQPos, teamIndex)
+	end)
+	if closestDamagedStrategicPoint then
+		---@cast closestDamagedStrategicPointDist number
+		range = closestDamagedStrategicPointDist
+		closestTarget = closestDamagedStrategicPoint.entity
+	end
+
+	local eg = EGroup_CreateIfNotFound('ability_f.repair')
+	local gotNewTarget = false
+	World_GetEntitiesNearPoint(player, eg, pos, range_entity, OT_Ally)
+	for i=1,EGroup_CountSpawned(eg) do
+		local e = EGroup_GetSpawnedEntityAt(eg, i)
+		if Entity_GetHealthPercentage(e) < 0.75 and Squad_CanCastAbilityOnEntity(squad, action.blueprint, e) then
+			local distSq = World_DistanceSquaredPointToPoint(pos, Entity_GetPosition(e))
+			if distSq < closestTargetDistSq then
+				gotNewTarget = true
+				closestTarget = e
+				closestTargetDistSq = distSq
+			end
+		end
+	end
+	if gotNewTarget then
+		range = sqrt(closestTargetDistSq)
+	end
+
+	if closestTarget then
+		range_bridge = min(range_bridge, range)
+	end
+	AAI_D_Var.QT_Bridges:Query_ForEach(function(entityID, _)
+		if Entity_IsValid(entityID) then
+			local e = Entity_FromID(entityID)
+			if Entity_IsInvulnerable(e) --[[only way to check if it's destroyed]] and Squad_CanCastAbilityOnEntity(squad, action.blueprint, e) then
+				local distSq = World_DistanceSquaredPointToPoint(pos, Entity_GetPosition(e))
+				if distSq < closestTargetDistSq then
+					closestTarget = e
+					closestTargetDistSq = distSq
+				end
+			end
+		end
+	end, pos, range_bridge)
+
+	return closestTarget
+end
+
+---params: range
+---@type AAI_AbilityFilterFunc
+ability_f.vital = function(action, unitInfo, params)
+	---@cast unitInfo AAI_SquadInfo
+
+	if not params then params = {} end
+	local range = params.range or 35.0
+
+	local squad = unitInfo.squad
+
+	local player = Squad_GetPlayerOwner(squad)
+	local selfPos = Squad_GetPosition(squad)
+	local sg = SGroup_CreateIfNotFound('ability_f.vital')
+	World_GetSquadsNearPoint(player, sg, selfPos, range, OT_Enemy)
+	local closestDist = range*range+eps
+	local closestSquad = nil
+	for i=1,SGroup_CountSpawned(sg) do
+		local s = SGroup_GetSpawnedSquadAt(sg, i)
+		if not TEUtils.IsSquadVehicle(s)
+				and Player_CanSeeSquad(player, s, false)
+				and (not Squad_IsRetreating(s) or Squad_AliveCount(s) == 1)
+				and (Squad_GetMax(s) <= 4 or Squad_AliveCount(s)/Squad_GetMax(s) < 0.6)
+				and AAI_C.WorthFireFor(squad, "vital", s) then
+			local dist = World_DistanceSquaredPointToPoint(selfPos, Squad_GetPosition(s))
+			if dist < closestDist then
+				closestDist = dist
+				closestSquad = s
+			end
+		end
+	end
+	if closestSquad and AAI_CombatLog then AAI_CombatLog_ForceAttack(squad, "vital", closestSquad, true) end
+	return closestSquad
+end
+
+---params: range
+---@type AAI_AbilityFilterFunc
+ability_f.pinningshot = function(action, unitInfo, params)
+	---@cast unitInfo AAI_SquadInfo
+
+	if not params then params = {} end
+	local range = params.range or 50.0
+
+	local squad = unitInfo.squad
+
+	local player = Squad_GetPlayerOwner(squad)
+	local selfPos = Squad_GetPosition(squad)
+	local sg = SGroup_CreateIfNotFound('ability_f.pinningshot')
+	World_GetSquadsNearPoint(player, sg, selfPos, range, OT_Enemy)
+	local closestDist = range*range+eps
+	local closestSquad = nil
+	for i=1,SGroup_CountSpawned(sg) do
+		local s = SGroup_GetSpawnedSquadAt(sg, i)
+		if not TEUtils.IsSquadVehicle(s)
+				and not Squad_IsRetreating(s)
+				and Squad_GetMax(s) > 3
+				and Player_CanSeeSquad(player, s, false)
+				and Squad_AliveCount(s)/Squad_GetMax(s) > 0.8
+				and AAI_C.WorthFireFor(squad, "pinning", s) then
+			local dist = World_DistanceSquaredPointToPoint(selfPos, Squad_GetPosition(s))
+			if dist < closestDist then
+				closestDist = dist
+				closestSquad = s
+			end
+		end
+	end
+	if closestSquad and AAI_CombatLog then AAI_CombatLog_ForceAttack(squad, "pinning", closestSquad, true) end
+	return closestSquad
+end
+
+---params: range, starting_position
+---@type AAI_AbilityFilterFunc
+ability_f.breach = function(action, unitInfo, params)
+	---@cast unitInfo AAI_SquadInfo
+
+	if not params then params = {} end
+
+	local squad = unitInfo.squad
+
+	local range = params.range or 30.0
+	local starting_position = params.starting_position or Squad_GetPosition(squad)
+
+	local player = Squad_GetPlayerOwner(squad)
+	local sg = SGroup_CreateIfNotFound('ability_f.breach')
+	World_GetSquadsNearPoint(player, sg, starting_position, range, OT_Enemy)
+	local closestDist = range*range+5
+	local closestSquad = nil
+	for i=1,SGroup_CountSpawned(sg) do
+		local s = SGroup_GetSpawnedSquadAt(sg, i)
+		if not TEUtils.IsSquadVehicle(s)
+				and Squad_IsInHoldEntity(s)
+				and Player_CanSeeSquad(player, s, false)
+				and Squad_AliveCount(s) > 1 then
+			local pos = Squad_GetPosition(s)
+			local dist = World_DistanceSquaredPointToPoint(starting_position, pos)
+			if dist < closestDist then
+				closestDist = dist
+				closestSquad = s
+			end
+		end
+	end
+	if closestSquad then
+		return Squad_GetHoldEntity(closestSquad)
+	end
+end
+
+---params: range, ignoreRange, fowMinThreat, mustSee (default true), preferBlob, allowNearRecentBarrage (default true)
+---@type AAI_AbilityFilterFunc
+ability_f.clump = function(action, unitInfo, params)
+	if not params then params = {} end
+	local range = params.range or 50.0
+	local ignoreRange = params.ignoreRange or 0.0
+	local fowMinThreat = params.fowMinThreat or 10.0
+	local mustSee = params.mustSee
+	if mustSee == nil then mustSee = true end
+	local preferBlob = params.preferBlob or false
+	local allowNearRecentBarrage = params.allowNearRecentBarrage
+	if allowNearRecentBarrage == nil then allowNearRecentBarrage = true end
+
+	local player
+	local pos
+	if unitInfo.type == ST_SQUAD then
+		---@cast unitInfo AAI_SquadInfo
+		local squad = unitInfo.squad
+		player = Squad_GetPlayerOwner(squad)
+		pos = Squad_GetPosition(squad)
+	else
+		local entity = unitInfo.unit--[[@as Entity]]
+		player = Entity_GetPlayerOwner(entity)
+		pos = Entity_GetPosition(entity)
+	end
+
+	return AAI_C.GetBarrageTarget(player, pos, range, ignoreRange, mustSee, preferBlob, params.targetKind ~= "infantry",
+		false, false, false, params.friendlySearchRadius, fowMinThreat, allowNearRecentBarrage, params.targetKind)
+end
+
+---A squad that suppresses: the squad type, or a heavy machine gun, since some drop the type from their own list
+---(the DAK MG34 Team).
+---@param squad Squad
+---@return boolean
+local function isSuppressionSource(squad)
+	return Squad_IsOfType(squad, "suppression") or AAI_Personality.HMGBlueprints[BP_GetName(Squad_GetBlueprint(squad))] ~= nil
+end
+
+---params: range, distanceInFront, distanceInFrontRandMax, dropPosRand
+---@type AAI_AbilityFilterFunc
+ability_f.smoke = function(action, unitInfo, params)
+	if not params then params = {} end
+	local range = params.range or 20.0
+	local distanceInFrontRandMax = params.distanceInFrontRandMax or 12.0
+	local distanceInFront = Rand(params.distanceInFront or 7.0, distanceInFrontRandMax)
+	local dropPosRand = params.dropPosRand or 5.0
+
+	local rangeSq = range^2
+	local rangeExtraSq = (range*1.25)^2
+
+	local player
+	local pos
+	if unitInfo.type == ST_SQUAD then
+		---@cast unitInfo AAI_SquadInfo
+		local squad = unitInfo.squad
+		player = Squad_GetPlayerOwner(squad)
+		pos = Squad_GetPosition(squad)
+	else
+		local entity = unitInfo.unit--[[@as Entity]]
+		player = Entity_GetPlayerOwner(entity)
+		pos = Entity_GetPosition(entity)
+	end
+
+	local sg1 = SGroup_CreateIfNotFound('ability_f.smoke - 1')
+	local sg2 = SGroup_CreateIfNotFound('ability_f.smoke - 2')
+
+	World_GetSquadsNearPoint(player, sg1, pos, range, OT_Ally)
+	for i=1,SGroup_CountSpawned(sg1) do
+		local s = SGroup_GetSpawnedSquadAt(sg1, i)
+		if Squad_GetHealthPercentage(s, true) > 0.8 and (Squad_IsSuppressed(s) or Squad_IsPinned(s)) and Squad_AliveCount(s) > 2 then
+			local friendlySquadPos = Squad_GetPosition(s)
+			Squad_GetLastAttackers(s, sg2, 15.0)
+			for j=1,SGroup_CountSpawned(sg2) do
+				local s2 = SGroup_GetSpawnedSquadAt(sg2, j)
+				if isSuppressionSource(s2) then
+					local enemySquadPos = Squad_GetPosition(s2)
+					local distSq = World_DistanceSquaredPointToPoint(pos, enemySquadPos)
+					if distSq < rangeSq then
+						return enemySquadPos
+					elseif distSq < rangeExtraSq then
+						World_GetSquadsNearPoint(player, sg2, friendlySquadPos, 15.0, OT_Ally)
+						if SGroup_CountSpawned(sg2) > 1 then
+							return enemySquadPos
+						end
+					end
+					return TEUtils.RandomOffset(VTowards(friendlySquadPos, enemySquadPos, 5.0), dropPosRand)
+				end
+			end
+		end
+	end
+
+	--local sg3 = SGroup_CreateIfNotFound('ability_f.smoke - 3')
+
+	World_GetSquadsNearPoint(player, sg1, pos, range, OT_Enemy)
+	for i=1,SGroup_CountSpawned(sg1) do
+		local s = SGroup_GetSpawnedSquadAt(sg1, i)
+		if AAI_D.CanSeeSquad(player, s, false) and Squad_GetHealthPercentage(s, true) > 0.8 and not Squad_IsSuppressed(s) and not Squad_IsPinned(s)
+				and not Squad_IsMoving(s) and Squad_AliveCount(s) > 2 then
+			local squadPos = Squad_GetPosition(s)
+			if isSuppressionSource(s) then
+				local heading = nil
+				for j=0,Squad_AliveCount(s)-1 do
+					local e = Squad_EntityAt(s, j)
+					if Entity_IsSyncWeapon(e) then
+						heading = Entity_GetHeading(e)
+						break
+					end
+				end
+				if not heading then
+					heading = Squad_GetHeading(s)
+				end
+				local dropPos = TEUtils.RandomOffset(VAddMult(squadPos, heading, distanceInFront), dropPosRand)
+				local finalPos = World_Pos(dropPos.x, dropPos.y, dropPos.z)
+				World_GetSquadsNearPoint(player, sg2, dropPos, 37.5, OT_Ally)
+				local nearbyFriendlyCount = SGroup_CountSpawned(sg2)
+				if nearbyFriendlyCount > 0 then
+					local nearbyFriendlyCountDiv = 1.0/nearbyFriendlyCount
+					for j=1,nearbyFriendlyCount do
+						local s2 = SGroup_GetSpawnedSquadAt(sg2, j)
+						squadPos = Squad_GetPosition(s2)
+						local posDiff = World_Pos(squadPos.x - dropPos.x, 0.0, squadPos.z - dropPos.z)
+						finalPos.x = finalPos.x + posDiff.x * nearbyFriendlyCountDiv
+						finalPos.z = finalPos.z + posDiff.z * nearbyFriendlyCountDiv
+					end
+					return finalPos
+				end
+				return VAddMult(squadPos, heading, distanceInFront)
+			--[[else
+				World_GetSquadsNearPoint(player, sg2, Squad_GetPosition(s), 10.0, OT_Enemy)
+				for j=1,SGroup_CountSpawned(sg2) do
+					local s2 = SGroup_GetSpawnedSquadAt(sg2, j)
+					if Squad_GetID(s2) ~= squadID and AAI_D.CanSeeSquad(player, s2, false) and Squad_GetHealthPercentage(s2, true) > 0.8
+							and not Squad_IsSuppressed(s2) and not Squad_IsPinned(s2) and not Squad_IsMoving(s2) and Squad_AliveCount(s) > 2 then
+						World_GetSquadsNearPoint(player, sg3, squadPos, 35.0, OT_Ally)
+						if SGroup_CountSpawned(sg3) > 1 then
+							return TEUtils.RandomOffset(squadPos, dropPosRand)
+						end
+					end
+				end]]
+			end
+		end
+	end
+
+	local time = World_GetGameTime()
+	local teamIndex = TEUtils.TeamIndex(player)
+	local preemptiveSmokePos = AAI_C_SmokePosQT[teamIndex]:Closest(pos, range, function(entry) return Rand(0,1) == 0 and entry[1] > time end)
+	if preemptiveSmokePos then
+		return TEUtils.RandomOffset(preemptiveSmokePos[2], dropPosRand)
+	end
+end
+
+---params: range, fowClumpRand
+---@type AAI_AbilityFilterFunc
+---Where a flare is worth the most: the believed enemy position in range holding the most mass
+---nobody can currently see, and the less of it the team has eyes on the better. A flare is bought
+---information, so it goes where the team is least sure and most committed -- a position it is
+---forming against, or one it has decided to keep clear of, is worth knowing about twice over.
+---Falls back to the fog clump when the team believes nothing in reach.
+---params: range
+---@type AAI_AbilityFilterFunc
+ability_f.scout = function(action, unitInfo, params)
+	---@cast unitInfo AAI_SquadInfo
+	if not params then params = {} end
+	local range = params.range or 55.0
+	local squad = unitInfo.squad
+	local player = Squad_GetPlayerOwner(squad)
+	local team = TEUtils.TeamIndex(player)
+	local enemy = TEUtils.EnemyTeamIndex(team)
+	local groups = AAI_POI_Var and AAI_POI_Var.Concentrations and AAI_POI_Var.Concentrations[enemy]
+	local pos = Squad_GetPosition(squad)
+	local best, bestWorth
+	for i = 1, groups and #groups or 0 do
+		local g = groups[i]
+		local dx, dz = g.x - pos.x, g.z - pos.z
+		if dx * dx + dz * dz <= range * range then
+			local unseen = max(0.0, (g.believed or 0.0) - (g.seen or 0.0))
+			if unseen > 0.0 then
+				local worth = unseen
+				-- What hangs on knowing: the team's own focus, and a gun it decided to walk around.
+				local focus = AAI_Tasking and AAI_Tasking.Focus and AAI_Tasking.Focus(team)
+				if focus and focus.gid == g.id then worth = worth * AAI_Personality.Scout_FocusMult end
+				if AAI_Tasking and AAI_Tasking.GunPlanAt then
+					local plan = AAI_Tasking.GunPlanAt(team, g.x, g.z)
+					if plan and (plan.verdict == "avoid" or plan.verdict == "want") then
+						worth = worth * AAI_Personality.Scout_AvoidMult
+					end
+				end
+				if not bestWorth or worth > bestWorth then best, bestWorth = g, worth end
+			end
+		end
+	end
+	if best and bestWorth >= AAI_Personality.Scout_MinUnseen then
+		return World_Pos(best.x, World_GetHeightAt(best.x, best.z), best.z)
+	end
+	return ability_f.flare(action, unitInfo, params)
+end
+
+---params: range, fowClumpRand
+---@type AAI_AbilityFilterFunc
+ability_f.flare = function(action, unitInfo, params)
+	---@cast unitInfo AAI_SquadInfo
+
+	if not params then params = {} end
+	local range = params.range or 55.0
+	local fowClumpRand = params.fowClumpRand or 3.0
+
+	local squad = unitInfo.squad
+
+	local clump_pos = ability_f.clump(action, unitInfo, {range=range})--[[@as Position?]]
+	local player = Squad_GetPlayerOwner(squad)
+	if clump_pos and not Player_CanSeePosition(player, clump_pos) then
+		local fowClumpRandHalf = fowClumpRand * 0.5
+		return World_Pos(
+			clump_pos.x + Rand(0, ceil(fowClumpRand)*10)*0.1-fowClumpRandHalf,
+			clump_pos.y,
+			clump_pos.z + Rand(0, ceil(fowClumpRand)*10)*0.1-fowClumpRandHalf
+		)
+	end
+end
+
+---params: range
+---@type AAI_AbilityFilterFunc
+ability_f.vehicle_pos = function(action, unitInfo, params)
+	local vehicle = ability_f.vehicle(action, unitInfo, params)--[[@as Squad?]]
+	if vehicle then
+		return Squad_GetPosition(vehicle)
+	end
+end
+
+---params: range, min_range, starting_position
+---A squad in a building with a slot row is a target in reach, aimed at its men or a door
+---(AAI_C.GrenadeGarrisonAim), and taken before any squad in the open when it passes the munitions roll (which a
+---team weapon, or a thrower in a building, skips, as in the open); one out of reach is walked to when the aim is
+---worth the walk.
+---@type AAI_AbilityFilterFunc
+ability_f.nade = function(action, unitInfo, params)
+	---@cast unitInfo AAI_SquadInfo
+	if not params then params = {} end
+
+	local squad = unitInfo.squad
+	local player = Squad_GetPlayerOwner(squad)
+
+	local range = params.range or 25.0
+	local minRangeSq = (params.min_range or 5.0)^2
+	local starting_position = params.starting_position or Squad_GetPosition(squad)
+	-- Free (a drop rider's bonus, AAI_C.AbilityFree): any squad in reach is worth one, a squad charging it as well
+	-- (the grenade lands where it runs to), and the reach is as far out as a drop lets the squad off: the
+	-- ability's own chase closes the rest at the bonus's speed.
+	local free = AAI_C.AbilityFree(unitInfo, action.blueprint)
+	if free then
+		range = max(range, AAI_Personality.Transport_DropRange * (1.0 + AAI_Personality.Transport_DropPressure))
+	end
+
+	local sg = SGroup_CreateIfNotFound('ability_f.nade - 1')
+	local sg2 = SGroup_CreateIfNotFound('ability_f.nade - 2')
+	World_GetSquadsNearPoint(player, sg, starting_position, free and range or range + AAI_Personality.Grenade_DoorWalk, OT_Enemy)
+	local closestDistSq = range*range
+	local closestValidSquad = nil
+	local heldAt, heldValue, heldSquad, heldWalk, heldDoor = nil, nil, nil, 0.0, nil
+	for i=1,SGroup_CountSpawned(sg) do
+		local s = SGroup_GetSpawnedSquadAt(sg, i)
+		local bpName = BP_GetName(Squad_GetBlueprint(s))
+		local count = Squad_AliveCount(s)
+		local moving = Squad_IsMoving(s)
+		local hold = not free and Squad_IsInHoldEntity(s) and Squad_GetHoldEntity(s) or nil
+		if hold and not AAI_C.GarrisonSlotRow(BP_GetName(Entity_GetBlueprint(hold))) then hold = nil end
+		if hold then
+			if count > 1 and not Squad_IsCasualty(s) and not AAI_C_ExcludedSquads[bpName] and AAI_D.CanSeeSquad(player, s, false) then
+				local at, value, walk, door = AAI_C.GrenadeGarrisonAim(squad, s, starting_position, range, params.min_range or 5.0)
+				if at and (walk <= 0.0 or value > 0.0) and (not heldValue or value > heldValue) then
+					heldAt, heldValue, heldSquad, heldWalk, heldDoor = at, value, s, walk, door
+				end
+			end
+		elseif moving and free then
+			local h, p = Squad_GetHeading(s), Squad_GetPosition(s)
+			moving = h.x * (starting_position.x - p.x) + h.z * (starting_position.z - p.z) <= 0.0
+		end
+		if not hold and not moving and not Squad_IsInHoldSquad(s) and AAI_D.CanSeeSquad(player, s, false) and count > 1 and not Squad_IsCasualty(s) and not AAI_C_ExcludedSquads[bpName] then
+			local hasTeamWeapon = Squad_HasTeamWeapon(s)
+			if hasTeamWeapon or count > 3 or free then
+				local pos = Squad_GetPosition(s)
+				local distSq = World_DistanceSquaredPointToPoint(starting_position, pos)
+				if distSq > minRangeSq and distSq < closestDistSq then
+					local shouldGrenade = free or hasTeamWeapon or Squad_IsInHoldEntity(squad)
+					if not shouldGrenade then
+						shouldGrenade = Squad_GetCoverLevel(s) > 0.25 and not Squad_IsMoving(s)
+						if not shouldGrenade then
+							World_GetSquadsNearPoint(player, sg2, Squad_GetPosition(s), 6.0, OT_Enemy)
+							shouldGrenade = SGroup_CountSpawned(sg2) > 1
+						end
+						if shouldGrenade then
+							shouldGrenade = Rand(1, 200) < Player_GetResource(player, RT_Munition)
+						end
+					end
+					if shouldGrenade then
+						closestDistSq = distSq
+						closestValidSquad = s
+					end
+				end
+			end
+		end
+	end
+	if heldAt and (Squad_HasTeamWeapon(heldSquad--[[@as Squad]]) or Squad_IsInHoldEntity(squad)
+			or Rand(1, 200) < Player_GetResource(player, RT_Munition)) then
+		if AAI_CombatLog then
+			AAI_CombatLog_Other(Squad_GetID(squad), "nadeg", "tgt", Squad_GetID(heldSquad--[[@as Squad]]), "door", heldDoor or 0, "v", heldValue,
+				"walk", heldWalk)
+		end
+		return heldAt
+	end
+	if closestValidSquad then
+		return Squad_GetPosition(closestValidSquad)
+	end
+end
+
+---params: range
+---@type AAI_AbilityFilterFunc
+ability_f.satchel = function(action, unitInfo, params)
+	---@cast unitInfo AAI_SquadInfo
+	if not params then params = {} end
+
+	local range = params.range or 24.0
+	local friendlyCheck = params.friendlyCheck or 0.0
+	local ammoRand = params.ammoRand or 400
+
+	local squad = unitInfo.squad
+	local player = Squad_GetPlayerOwner(squad)
+
+	local selfPos = Squad_GetPosition(squad)
+
+	local closestDist = range*range
+	local closestPos = nil
+
+	local sg = SGroup_CreateIfNotFound('ability_f.satchel - 1')
+	local sg2 = SGroup_CreateIfNotFound('ability_f.satchel - 2')
+	World_GetSquadsNearPoint(player, sg, selfPos, range, OT_Enemy)
+	for i=1,SGroup_CountSpawned(sg) do
+		local s = SGroup_GetSpawnedSquadAt(sg, i)
+		local count = Squad_AliveCount(s)
+		if not Squad_IsMoving(s) and Player_CanSeeSquad(player, s, false) and count > 1 then
+			local hasTeamWeapon = Squad_HasTeamWeapon(s)
+			local isValidVehicle = TEUtils.IsSquadVehicle(s) and Squad_GetHealthMax(s) > 400.0
+			if isValidVehicle then
+				local movementInfo = BP_GetEntityBPMovementInfo(Entity_GetBlueprint(Squad_EntityAt(s, 0)))
+				if movementInfo then
+					isValidVehicle = movementInfo.speed_max < 5.85
+				end
+			end
+			if hasTeamWeapon or isValidVehicle or count > 3 then
+				local pos = Squad_GetPosition(s)
+				local dist = World_DistanceSquaredPointToPoint(selfPos, pos)
+				if dist < closestDist then
+					local shouldGrenade = hasTeamWeapon or isValidVehicle or Squad_IsInHoldEntity(squad)
+					if not shouldGrenade then
+						shouldGrenade = Squad_GetCoverLevel(s) > 0.25 and not Squad_IsMoving(s)
+						if not shouldGrenade then
+							World_GetSquadsNearPoint(player, sg2, pos, 6.0, OT_Enemy)
+							shouldGrenade = SGroup_CountSpawned(sg2) > 1
+						end
+						if shouldGrenade and ammoRand > 1 then
+							shouldGrenade = Rand(1, ammoRand) < Player_GetResource(player, RT_Munition)
+						end
+					end
+					if shouldGrenade and friendlyCheck > eps then
+						World_GetSquadsNearPoint(player, sg2, pos, friendlyCheck, OT_Ally)
+						shouldGrenade = SGroup_CountSpawned(sg2) == 0
+					end
+					if shouldGrenade then
+						closestDist = dist
+						closestPos = pos
+					end
+				end
+			end
+		end
+	end
+	if closestPos then
+		return closestPos
+	end
+
+	-- Throw satchels onto enemy entities
+	local eg = EGroup_CreateIfNotFound('tactics_satchelpos')
+	World_GetEntitiesNearPoint(player, eg, selfPos, range, OT_Enemy)
+	for i=1,EGroup_CountSpawned(eg) do
+		local e = EGroup_GetSpawnedEntityAt(eg, i)
+		if Entity_IsBuilding(e) then
+			local pos = Entity_GetPosition(e)
+			local dist = World_DistanceSquaredPointToPoint(selfPos, pos)
+			if dist < closestDist then
+				closestDist = dist
+				closestPos = pos
+			end
+		end
+	end
+	if closestPos then
+		return closestPos
+	end
+
+	local forceAttackTarget = AAI_C.ForceAttackCheck(unitInfo, false, range)
+	if forceAttackTarget then
+		return Entity_GetPosition(forceAttackTarget)
+	end
+end
+
+---A squad's directional ability -- a strafing run, a creeping barrage -- on the line through the enemy squads in its
+---reach that holds the most (AAI_C.GetLineTarget): the line's start and its heading.
+---params: range, ignoreRange
+---@type AAI_AbilityFilterFunc
+ability_f.line = function(action, unitInfo, params)
+	if unitInfo.type ~= ST_SQUAD then return nil end
+	params = params or {}
+	return AAI_C.GetLineTarget(unitInfo:GetPlayerOwner(), action.blueprint, unitInfo.unit--[[@as Squad]],
+		params.range or 50.0, params.ignoreRange or 0.0)
+end
+
+---params: range, ignoreRange, fowMinThreat, fowRand
+---@type AAI_AbilityFilterFunc
+ability_f.tracking = function(action, unitInfo, params)
+	params = params or {}
+	params.allowFOW = params.allowFOW or false
+	local pos = ability_f.clump(action, unitInfo, params)--[[@as Position?]]
+	if pos then
+		local sg = SGroup_CreateIfNotFound("aai_ability_tracking")
+		local player
+		if unitInfo.type == ST_SQUAD then
+			---@cast unitInfo AAI_SquadInfo
+			player = Squad_GetPlayerOwner(unitInfo.squad)
+		else
+			local entity = unitInfo.unit--[[@as Entity]]
+			player = Entity_GetPlayerOwner(entity)
+		end
+		World_GetSquadsNearPoint(player, sg, pos, 15.0, OT_Enemy)
+		for i=1,SGroup_CountSpawned(sg) do
+			local enemySquad = SGroup_GetSpawnedSquadAt(sg, i)
+			if not Squad_IsRetreating(enemySquad) then
+				return enemySquad
+			end
+		end
+	end
+end
+
+---@type AAI_AbilityFilterFunc
+ability_f.dropcrate = function(action, unitInfo)
+	return TEUtils.RandomOffset(VTowards(AAI_D_Var.HQPositions[World_GetPlayerIndex(unitInfo:GetPlayerOwner())], World_Pos(0.0, 0.0, 0.0), 30.0), 10.0)
+end
+
+---params: range, safetyRange
+---@type AAI_AbilityFilterFunc
+ability_f.salvage = function(action, unitInfo, params)
+	---@cast unitInfo AAI_SquadInfo
+	if not params then params = {} end
+	local range = params.range or 35.0
+	local safetyRange = params.safetyRange or 35.0
+
+	local squad = unitInfo.squad
+	local pos = Squad_GetPosition(squad)
+	local entityID = AAI_D_Var.QT_Wreck:Closest(pos, range, function(entry)
+		if Entity_IsValid(entry) then
+			return Squad_CanCastAbilityOnEntity(squad, action.blueprint, Entity_FromID(entry))
+		end
+		return false
+	end)
+	if entityID then
+		local entity = Entity_FromID(entityID)
+		local sg = SGroup_CreateIfNotFound("aai.ability_f.salvage")
+		World_GetSquadsNearPoint(Squad_GetPlayerOwner(squad), sg, Entity_GetPosition(entity), safetyRange, OT_Enemy)
+		if SGroup_Count(sg) == 0 then
+			return entity
+		end
+	end
+end
+
+---params: range, safetyRange
+---@type AAI_AbilityFilterFunc
+ability_f.recovery = function(action, unitInfo, params)
+	---@cast unitInfo AAI_SquadInfo
+	if not params then params = {} end
+	if not params.range then params.range = 100.0 end
+	if not params.safetyRange then params.safetyRange = 52.0 end
+
+	return ability_f.salvage(action, unitInfo, params)
+end
+
+---params: range
+---@type AAI_AbilityFilterFunc
+ability_f.entity = function(action, unitInfo, params)
+	---@cast unitInfo AAI_SquadInfo
+	if not params then params = {} end
+	local range = params.range or 18.0
+
+	local squad = unitInfo.squad
+
+	local closestTarget = nil
+	local closestTargetDistSq = range * range
+
+	local pos = Squad_GetPosition(squad)
+	local player = Squad_GetPlayerOwner(squad)
+
+	local eg = EGroup_CreateIfNotFound('ability_f.entity')
+	World_GetEntitiesNearPoint(player, eg, pos, range, OT_Ally)
+	for i=1,EGroup_CountSpawned(eg) do
+		local e = EGroup_GetSpawnedEntityAt(eg, i)
+		if Squad_CanCastAbilityOnEntity(squad, action.blueprint, e) then
+			local distSq = World_DistanceSquaredPointToPoint(pos, Entity_GetPosition(e))
+			if distSq < closestTargetDistSq then
+				closestTarget = e
+				closestTargetDistSq = distSq
+			end
+		end
+	end
+
+	return closestTarget
+end
+
+---params: range
+---@type AAI_AbilityFilterFunc
+ability_f.minesweep = function(action, unitInfo, params)
+	---@cast unitInfo AAI_SquadInfo
+	if not params then params = {} end
+	local range = params.range or 27.0
+
+	local squad = unitInfo.squad
+
+	local closestTarget = nil
+	local closestTargetDistSq = 999999.0
+
+	local pos = Squad_GetPosition(squad)
+	local player = Squad_GetPlayerOwner(squad)
+
+	local eg = EGroup_CreateIfNotFound('tactics_minesweep')
+	World_GetEntitiesNearPoint(player, eg, pos, range, OT_Enemy)
+	for i=1,EGroup_CountSpawned(eg) do
+		local e = EGroup_GetSpawnedEntityAt(eg, i)
+		if Entity_IsOfType(e, "mine") and Squad_CanCastAbilityOnEntity(squad, action.blueprint, e) then
+			local distSq = World_DistanceSquaredPointToPoint(pos, Entity_GetPosition(e))
+			if distSq < closestTargetDistSq then
+				closestTarget = e
+				closestTargetDistSq = distSq
+			end
+		end
+	end
+	return closestTarget
+end
+
+---params: range, range_entity
+---@type AAI_AbilityFilterFunc
+ability_f.cutwire = function(action, unitInfo, params)
+	if not params then params = {} end
+	local range = params.range or 150.0
+
+	---@cast unitInfo AAI_SquadInfo
+	local squad = unitInfo.squad
+
+	local ourPos = Squad_GetPosition(squad)
+
+	---@type Entity[]
+	local results = {}
+
+	AAI_C_ChokepointQT:Query_ForEach(function(entry, x, z)
+		local pos = V(x, z)
+		local chokeRadius = 17.0 + entry.dist*0.1
+		local total = 0.0
+		AAI_D_Var.QT_BarbedWire:Query_ForEach(function(entityID)
+			if not Entity_IsValid(entityID) then return end
+			total = total + Entity_GetRadius(Entity_FromID(entityID))
+		end, pos, chokeRadius)
+		if total > 0.0 and total > entry.dist^1.65*0.085 then
+			local closest = AAI_D_Var.QT_BarbedWire:Closest(pos, chokeRadius, function(entityID) return Entity_IsValid(entityID) end)
+			if closest then
+				results[#results+1] = Entity_FromID(closest)
+			end
+		end
+	end, ourPos, range)
+	local closestResult
+	local closestResultDistSq = 99999.0
+	for i=1,#results do
+		local distSq = World_DistanceSquaredPointToPoint(ourPos, Entity_GetPosition(results[i]))
+		if distSq < closestResultDistSq then
+			closestResult = results[i]
+			closestResultDistSq = distSq
+		end
+	end
+	return closestResult
+end
+
+---params: range, range_entity
+---@type AAI_AbilityFilterFunc
+ability_f.supervise = function(action, unitInfo, params)
+	---@cast unitInfo AAI_SquadInfo
+	if not params then params = {} end
+	local range = params.range or 28.0
+	local range_entity = params.range_entity or 28.0
+
+	local squad = unitInfo.squad
+
+	local closestTarget = nil
+	local closestTargetDistSq = 999999.0
+
+	local pos = Squad_GetPosition(squad)
+	local player = Squad_GetPlayerOwner(squad)
+
+	local sg = SGroup_CreateIfNotFound('ability_f.supervise')
+	World_GetSquadsNearPoint(player, sg, pos, range, OT_Player)
+	for i=1,SGroup_CountSpawned(sg) do
+		local s = SGroup_GetSpawnedSquadAt(sg, i)
+		if Squad_CanCastAbilityOnSquad(squad, action.blueprint, s) and Squad_IsAttacking(s, 60.0) and (not Squad_IsAttacking(s, 30.0) or Squad_IsAttacking(s, 10.0)) then
+			local distSq = World_DistanceSquaredPointToPoint(pos, Squad_GetPosition(s))
+			if distSq < closestTargetDistSq then
+				closestTarget = s
+				closestTargetDistSq = distSq
+			end
+		end
+	end
+	if closestTarget then
+		range_entity = min(range_entity, sqrt(closestTargetDistSq))
+	end
+
+	local eg = EGroup_CreateIfNotFound('ability_f.supervise')
+
+	World_GetEntitiesNearPoint(player, eg, pos, range_entity, OT_Player)
+	for i=1,EGroup_CountSpawned(eg) do
+		local e = EGroup_GetSpawnedEntityAt(eg, i)
+		if Squad_CanCastAbilityOnEntity(squad, action.blueprint, e) and Entity_IsAttacking(e, 60.0) and (not Entity_IsAttacking(e, 30.0) or Entity_IsAttacking(e, 10.0)) then
+			local distSq = World_DistanceSquaredPointToPoint(pos, Entity_GetPosition(e))
+			if distSq < closestTargetDistSq then
+				closestTarget = e
+				closestTargetDistSq = distSq
+			end
+		end
+	end
+
+	return closestTarget
+end
+
+---params: range, range_entity
+---@type AAI_AbilityFilterFunc
+ability_f.interrogate = function(action, unitInfo, params)
+	---@cast unitInfo AAI_SquadInfo
+	if not params then params = {} end
+	local range = params.range or 28.0
+
+	local squad = unitInfo.squad
+
+	local closestTarget = nil
+	local closestTargetDistSq = 999999.0
+
+	local pos = Squad_GetPosition(squad)
+	local player = Squad_GetPlayerOwner(squad)
+
+	local eg = EGroup_CreateIfNotFound('ability_f.interrogate')
+
+	World_GetEntitiesNearPoint(player, eg, pos, range, OT_Enemy)
+	for i=1,EGroup_CountSpawned(eg) do
+		local e = EGroup_GetSpawnedEntityAt(eg, i)
+		if Squad_CanCastAbilityOnEntity(squad, action.blueprint--[[@as AbilityPBG]], e) then
+			local distSq = World_DistanceSquaredPointToPoint(pos, Entity_GetPosition(e))
+			if distSq < closestTargetDistSq then
+				closestTarget = e
+				closestTargetDistSq = distSq
+			end
+		end
+	end
+
+	return closestTarget
+end
+
+---params: range, range_entity
+---@type AAI_AbilityFilterFunc
+ability_f.nleftbehind = function(action, unitInfo, params)
+	---@cast unitInfo AAI_SquadInfo
+	if not params then params = {} end
+	local range = params.range or 35.0
+
+	local squad = unitInfo.squad
+
+	local closestTarget = nil
+	local closestTargetDistSq = 999999.0
+
+	local pos = Squad_GetPosition(squad)
+	local player = Squad_GetPlayerOwner(squad)
+
+	local eg = EGroup_CreateIfNotFound('ability_f.interrogate')
+
+	World_GetEntitiesNearPoint(player, eg, pos, range, OT_Player)
+	for i=1,EGroup_CountSpawned(eg) do
+		local e = EGroup_GetSpawnedEntityAt(eg, i)
+		if Squad_CanCastAbilityOnEntity(squad, action.blueprint--[[@as AbilityPBG]], e) then
+			local distSq = World_DistanceSquaredPointToPoint(pos, Entity_GetPosition(e))
+			if distSq < closestTargetDistSq then
+				closestTarget = e
+				closestTargetDistSq = distSq
+			end
+		end
+	end
+
+	return closestTarget
+end
+
+--#endregion Ability Filters
+
+--#region Ability Validation Functions
+
+---@type AbilityMonitor_ValidateFunc
+ability_validation.damaged = function(type, unit, abilityPBG)
+	local hpPercent
+	if type == ST_SQUAD then
+		hpPercent = Squad_GetHealthPercentage(unit--[[@as Squad]], true)
+	else
+		hpPercent = Entity_GetHealthPercentage(unit--[[@as Entity]])
+	end
+	return hpPercent < 1.0 - eps
+end
+
+---@type AbilityMonitor_ValidateFunc
+ability_validation.not_in_combat = function(type, unit, abilityPBG)
+	if type == ST_SQUAD then
+		---@cast unit Squad
+		return not Squad_IsAttacking(unit, 6.0) and not Squad_IsUnderAttack(unit, 6.0)
+	end
+	---@cast unit Entity
+	return not Entity_IsAttacking(unit, 6.0) and not Entity_IsUnderAttack(unit, 6.0)
+end
+
+--#endregion Ability Validation Functions
+
+--#region Economy General
+
+---@param list string[]
+---@return boolean
+economy_general.checkBGPBGs = function(list)
+	for i=1,#list do
+		if not BP_UpgradeExists(list[i]) then
+			return false
+		end
+	end
+	return true
+end
+
+---@param list AAI_C_PurchaseSetting[]
+---@param pbgName string
+---@return AAI_C_PurchaseSetting?
+economy_general.findPurchase = function(list, pbgName)
+	for i=1,#list do
+		local entry = list[i]
+		-- A tow tractor shares its squad's blueprint and stands ahead of it in the list: a lookup by
+		-- name is for the purchase itself, and returning the tractor sent the Wehrmacht's 251 terms to it.
+		if not entry.towTractor and BP_GetName(entry.pbg) == pbgName then
+			return entry
+		end
+	end
+	return nil
+end
+
+---@param list AAI_C_PurchaseSetting[]
+---@param pbgName string
+---@return integer index Returns 0 if not found
+economy_general.findPurchaseIndex = function(list, pbgName)
+	for i=1,#list do
+		if not list[i].towTractor and BP_GetName(list[i].pbg) == pbgName then
+			return i
+		end
+	end
+	return 0
+end
+
+--#endregion Economy General
+
+--#region Economy Requirements
+---@type AAI_C_PurchaseSettingRequirementFunc
+economy_req.uniqueUpgReq = function(purchase, player)
+	local lastPurchaseTime = purchase.lastPurchaseTime[World_GetPlayerIndex(player)]
+	return not Player_HasUpgrade(player, purchase.pbg--[[@as UpgradePBG]]) and (lastPurchaseTime < 0.0 or World_GetGameTime() > lastPurchaseTime + 120.0)
+end
+---@type AAI_C_PurchaseSettingRequirementFunc
+economy_req.emplacementUpg = function(purchase, player)
+	local id = purchase.lastEntity
+	if not id or not Entity_IsValid(id) then return false end
+	local emplacement = Entity_FromID(id)
+	-- Only the player's own, and only once: an ally's fortification and an upgrade already on it
+	-- were both ordered again and again, never paid; one still in its queue counts as on it. Nor
+	-- on one still going up: a Hardpoint's platform was ordered 7 times in 40 s.
+	if World_OwnsEntity(emplacement) or Entity_IsPlannedStructure(emplacement)
+			or Entity_GetBuildingProgress(emplacement) < 1.0
+			or World_GetPlayerIndex(Entity_GetPlayerOwner(emplacement)) ~= World_GetPlayerIndex(player)
+			or Entity_HasUpgrade(emplacement, purchase.pbg--[[@as UpgradePBG]]) then
+		return false
+	end
+	if Entity_HasProductionQueue(emplacement) then
+		local name = BP_GetName(purchase.pbg)
+		for i = 0, Entity_GetProductionQueueSize(emplacement) - 1 do
+			if Entity_GetProductionQueueItemType(emplacement, i) == PITEM_Upgrade
+					and BP_GetName(Entity_GetProductionQueueItem(emplacement, i)) == name then
+				return false
+			end
+		end
+	end
+	return World_IsInSupply(player, Entity_GetPosition(emplacement))
+end
+---@type AAI_C_PurchaseSettingRequirementFunc
+economy_req.uniqueEmplacementUpg = function(purchase, player)
+	local emplacement = Entity_FromID(purchase.lastEntity)
+	local pos = Entity_GetPosition(emplacement)
+	if not World_IsInSupply(player, pos) then return false end
+	local eg = EGroup_CreateIfNotFound("aai_uniqueEmplacementUpg")
+	World_GetEntitiesNearPoint(player, eg, pos, 80.0, OT_Ally)
+	for i=1,EGroup_CountSpawned(eg) do
+		local e = EGroup_GetSpawnedEntityAt(eg, i)
+		local eBPName = BP_GetName(Entity_GetBlueprint(e))
+		for j=1,#purchase.countPBG do
+			if eBPName == BP_GetName(purchase.countPBG[j]) then
+				return false
+			end
+		end
+	end
+	local sg = SGroup_CreateIfNotFound("aai_uniqueEmplacementUpg")
+	World_GetSquadsNearPoint(player, sg, pos, 80.0, OT_Ally)
+	for i=1,SGroup_CountSpawned(sg) do
+		local s = SGroup_GetSpawnedSquadAt(sg, i)
+		local eBPName = BP_GetName(Squad_GetBlueprint(s))
+		for j=1,#purchase.countPBG do
+			if eBPName == BP_GetName(purchase.countPBG[j]) then
+				return false
+			end
+		end
+	end
+	return true
+end
+---@type AAI_C_PurchaseSettingRequirementFunc
+economy_req.limit1 = function(purchase, player) return purchase:LimitCount(World_GetPlayerIndex(player)) == 0 end
+---@type AAI_C_PurchaseSettingRequirementFunc
+economy_req.limit2 = function(purchase, player)
+	local i = World_GetPlayerIndex(player)
+	return purchase:HeldCount(i, purchase:LimitCount(i)) < 2
+end
+---@type AAI_C_PurchaseSettingRequirementFunc
+economy_req.limit3 = function(purchase, player) return purchase:LimitCount(World_GetPlayerIndex(player)) < 3 end
+---@type AAI_C_PurchaseSettingRequirementFunc
+economy_req.limit4 = function(purchase, player) return purchase:LimitCount(World_GetPlayerIndex(player)) < 4 end
+
+---@type AAI_C_PurchaseSettingRequirementFunc
+economy_req.inSupply = function(purchase, player) return World_IsInSupply(player, Squad_GetPosition(purchase.lastSquadInfo.squad)) end
+
+local earlyPurchaseLimits = {}
+economy_req.earlyPurchaseLimit = function(purchase, player)
+	if World_GetGameTime() > 30.0 then return true end
+	local bpName = BP_GetName(purchase.pbg)
+	local limit = earlyPurchaseLimits[bpName]
+	if not limit then
+		limit = max(0, ceil(Rand(0,100)*.00325*sqrt(Player_GetResource(player, RT_Manpower) * 0.015) - 0.5))
+		--print("[ai] Limiting early purchase '"..bpName.."': "..limit)
+		earlyPurchaseLimits[bpName] = limit
+	end
+	return AAI_D.CalcPBGCount(World_GetPlayerIndex(player), purchase.countPBG) < limit
+end
+--#endregion Economy Requirements
+
+local hqDistEase_fullDist = 120.0
+local hqDistEase_mult = 0.5 / hqDistEase_fullDist
+---@param hqDist number
+---@return number
+local function hqDistEase(hqDist) return min(0.5, hqDist * hqDistEase_mult) end
+
+local earlyGameBrake_decay = 1.0 / 240.0
+---@return number
+local function earlyGameBrake() return max(0.0, 1.0 - World_GetGameTime()*earlyGameBrake_decay) end
+
+local wire_min_cover = 0.6
+local wire_min_coverEntityMax = 1.45
+local wire_radius = 6.25          -- cover search radius
+local wire_maxHalfLength = 6.25   -- the fence is twice this
+local wire_endBackoff = 0.5       -- probe steps
+
+local sandbags_min_cover = 0.45
+local sandbags_min_coverEntityMax = 0.25
+local sandbags_max_cover = 1.75
+local sandbags_max_coverEntityMax = 1.45
+local sandbags_radius = 10.0
+
+-- Every wall the sandbag and sangar presets build.
+local sandbagWallBPs = {
+	[BP_GetName(EBP.GERMAN.SANDBAG_WALL_GER)] = true,
+	[BP_GetName(EBP.GERMAN.SANDBAG_WALL_GRENADIER_GER)] = true,
+	[BP_GetName(EBP.GERMAN.SANDBAG_WALL_COASTAL_GER)] = true,
+	[BP_GetName(EBP.AMERICAN.SANDBAG_WALL_US)] = true,
+	[BP_GetName(EBP.AMERICAN.SANDBAG_WALL_FRENCH_INFANTRY_US)] = true,
+	[BP_GetName(EBP.AMERICAN.CONCRETE_BASTION_US)] = true,
+	[BP_GetName(EBP.AMERICAN.CONCRETE_BASTION_INFANTRY_US)] = true,
+	[BP_GetName(EBP.BRITISH.SANGAR_DEFENSIVE_WALL_UK)] = true,
+}
+local heavyCoverValue = TEUtils.GetCoverValue('tp_heavy_cover')
+-- Steps from the site back toward the flag that a wall's placement is tried at.
+local pointDefence_wallSteps = 6
+local pointDefence_wallStep = 0.5
+-- Defined with the construct filters below.
+local wireBPs, checkNoWireEntities, wireClearObstruction
+-- While constructAction_f.queueWire runs the wire read: the wall still going up on that point, read from its order and
+-- its first segment, and the check that refused the read, if one did.
+---@type { pointID: EntityID, pos1: Position, pos2: Position, first: Position?, wallBP: string?, refused: string? }?
+local plannedWall
+-- How near its own wall's order line a segment of the team's must stand to hold a chained builder (chainWaiting).
+local pointDefence_chainLineReach = 1.5
+-- Checks that refuse a wall's wire for where it stands: the chain's read on the finished wall would refuse it again. The
+-- ground (bld) is not one: the wall going up refuses the ground in front of it, which the finished wall leaves free.
+local pointDefence_siteRefusals = { hq = true, cho = true }
+local plannedWallRow = {}
+-- An enemy this near keeps an engineer from wiring.
+local wire_enemyNear = 40.0
+-- How far ahead of a wall's middle, toward the threat, the wire that blocks its far side is searched for, and how near
+-- that spot wire already makes the wall wired.
+local pointDefence_wallWireAhead = 1.5
+local pointDefence_wallWireDone = 3.0
+-- Wire this near the spot ahead of a wall's middle has its far side: a fence laid along the cover from there ends
+-- further off than the spot's own reach.
+local pointDefence_wallWired = 4.5
+-- Wire segments this near each other are one fence, for the count on a point.
+local pointDefence_fenceGap = 2.5
+-- Measured in game: a wall's segments stand this far apart along it, a wire fence's pointDefence_wireSegment. An order
+-- gets one at its start and one every spacing after while its line lasts.
+local pointDefence_segment = 2.13
+local pointDefence_wireSegment = 2.90
+-- A wire segment's half depth where TE_BPBox has no row for it, a wall's likewise; the wire's stretches keep this clear
+-- of the flag's ground.
+local pointDefence_wireHalfDepth = 1.3
+local pointDefence_wallHalfDepth = 0.37
+local pointDefence_wireClear = 0.2
+-- A fence this much longer than its segments' span: the engine lays one at each end whichever end it starts from.
+local pointDefence_fenceEven = 0.1
+
+---The segments the engine lays on an order `len` metres long, `spacing` apart.
+---@param len number
+---@param spacing number
+---@return integer
+local function fenceSegmentCount(len, spacing) return floor(len / spacing + 0.001) + 1 end
+
+---An order's length for `segments` segments `spacing` apart: the middle of the lengths that give that many.
+---@param segments integer
+---@param spacing number
+---@return number
+local function fenceOrderLength(segments, spacing) return (segments - 0.5) * spacing end
+-- The rays a hugging wall's spots are read along (degrees off the threat's bearing), how far, and how many metres of
+-- clear lane the deterministic spread between equal spots is worth.
+local pointDefence_lanes = { -30.0, -15.0, 0.0, 15.0, 30.0 }
+local pointDefence_laneReach = 40.0
+local pointDefence_laneSpread = 10.0
+-- A parallel fence the ground will not take where it is steps pointDefence_fenceStep further out at a time, up to
+-- pointDefence_fenceReach past where it was laid: a point's own clutter (a victory point's rubble and hedgehogs) lies
+-- just past its box.
+local pointDefence_fenceStep = 0.25
+local pointDefence_fenceReach = 2.0
+-- Defined further down.
+local wallLateral, checkNoWireOnFence
+-- How squarely a cover object must stand between a cell and home for the cell to be one an attacker shelters in.
+local pointDefence_coverFacing = 0.5
+
+-- Point walls and point wire ordered and not standing yet, by kind, team and point, and the squad that ordered each:
+-- the circle's own check sees a wall only once its first segment is placed, and two engineers of a team, one from each
+-- player, ordered the same wall within a second of each other.
+local pointDefenceClaims = { wall = { {}, {} }, wire = { {}, {} } }
+local pointDefenceClaimers = { wall = { {}, {} }, wire = { {}, {} } }
+
+---Whether a point's wall or wire (`kind`) is ordered by another squad of the team and may not be standing yet
+---(PointDefence_ClaimTime).
+---@param kind string "wall" or "wire"
+---@param teamIndex integer
+---@param mp AAI_C_MilitaryPoint
+---@param squadID SquadID? the squad asking, whose own claim does not hold it back
+---@return boolean
+local function claimed(kind, teamIndex, mp, squadID)
+	if AAI_Personality.PointDefence_ClaimTime <= 0.0 or not mp.entityID then return false end
+	local c = pointDefenceClaims[kind][teamIndex][mp.entityID]
+	return c ~= nil and c > World_GetGameTime() and pointDefenceClaimers[kind][teamIndex][mp.entityID] ~= squadID
+end
+
+---@param kind string "wall" or "wire"
+---@param teamIndex integer
+---@param mp AAI_C_MilitaryPoint
+---@param squadID SquadID
+local function claim(kind, teamIndex, mp, squadID)
+	local t = AAI_Personality.PointDefence_ClaimTime
+	if t <= 0.0 or not mp.entityID then return end
+	pointDefenceClaims[kind][teamIndex][mp.entityID] = World_GetGameTime() + t
+	pointDefenceClaimers[kind][teamIndex][mp.entityID] = squadID
+end
+
+local fenceX, fenceZ = {}, {}
+
+---The wire fences standing, going up or planned in a circle: the world's and the team's segments, those within
+---pointDefence_fenceGap of each other counted as one.
+---@param player Player
+---@param flag Position
+---@param r number
+---@return integer
+local function fencesOnPoint(player, flag, r)
+	local n = 0
+	local rSq = r * r
+	local eg = EGroup_CreateIfNotFound("aai_fencesOnPoint")
+	for pass = 1, 2 do
+		EGroup_Clear(eg)
+		if pass == 1 then
+			World_GetNeutralEntitiesNearPoint(eg, flag, r)
+		else
+			World_GetEntitiesNearPoint(player, eg, flag, r, OT_Ally)
+		end
+		for i = 1, EGroup_CountSpawned(eg) do
+			local e = EGroup_GetSpawnedEntityAt(eg, i)
+			if wireBPs[BP_GetName(Entity_GetBlueprint(e))] then
+				local p = Entity_GetPosition(e)
+				if World_DistanceSquaredPointToPoint(p, flag) <= rSq then
+					local new = true
+					for j = 1, n do
+						if (p.x - fenceX[j]) * (p.x - fenceX[j]) + (p.z - fenceZ[j]) * (p.z - fenceZ[j])
+								< pointDefence_fenceGap * pointDefence_fenceGap then
+							new = false
+							break
+						end
+					end
+					if new then
+						n = n + 1
+						fenceX[n], fenceZ[n] = p.x, p.z
+					end
+				end
+			end
+		end
+	end
+	EGroup_Clear(eg)
+	return n
+end
+
+---How far a point's flag box reaches from the flag along (ux, uz), a unit vector: TE_BPBox's box on the flag's own
+---heading; 1 m where the table has none.
+---@param mp AAI_C_MilitaryPoint
+---@param ux number
+---@param uz number
+---@return number
+local function flagExtent(mp, ux, uz)
+	local e = mp.entity
+	local row = TE_BPBox and TE_BPBox[BP_GetName(Entity_GetBlueprint(e))]
+	if not row then return 1.0 end
+	local h = Entity_GetHeading(e)
+	local hl = sqrt(h.x * h.x + h.z * h.z)
+	if hl < eps then return max(row[3], row[4]) end
+	local zx, zz = h.x / hl, h.z / hl
+	local ax, az = zz, -zx
+	local onX, onZ = ax * ux + az * uz, zx * ux + zz * uz
+	return onX * row[1] + onZ * row[2] + abs(onX) * row[3] + abs(onZ) * row[4]
+end
+
+---The share of a point's flag box its point defences take for the flag's solid ground (PointDefence_FlagFootprint, a
+---victory point's PointDefence_FlagFootprintVP).
+---@param mp AAI_C_MilitaryPoint
+---@return number
+local function flagFootprint(mp)
+	local P = AAI_Personality
+	return mp.isVP and P.PointDefence_FlagFootprintVP or P.PointDefence_FlagFootprint
+end
+
+---How much a defender at (x, z) sees toward a threat bearing (tx, tz, unit): the metres the lattice's shot and sight
+---blockers leave clear along pointDefence_lanes, out to pointDefence_laneReach; nil before its blocker pass.
+---@param x number
+---@param z number
+---@param tx number
+---@param tz number
+---@return number?
+local function laneScore(x, z, tx, tz)
+	local sum = 0.0
+	for i = 1, #pointDefence_lanes do
+		local a = pointDefence_lanes[i] * toRad
+		local c, s = cos(a), sin(a)
+		local ex, ez = x + (tx * c - tz * s) * pointDefence_laneReach, z + (tx * s + tz * c) * pointDefence_laneReach
+		local shot, shotAt = AAI_CoverMap.Line(x, z, ex, ez)
+		if shot == nil then return nil end
+		local sight, sightAt = AAI_CoverMap.Line(x, z, ex, ez, true)
+		local d = shot and pointDefence_laneReach or shotAt or 0.0
+		if sight == false then d = min(d, sightAt or 0.0) end
+		sum = sum + d
+	end
+	return sum
+end
+
+---Whether a spot lies in a point's capture circle, whoever holds it: one being fought over gets no defence where an
+---engineer happens to stand either, which would only be in the way of taking it back.
+---@param pos Position
+---@return boolean
+local function inPointCircle(pos)
+	for i = 1, #AAI_C_MilitaryPoints do
+		local mp = AAI_C_MilitaryPoints[i]
+		local r = AAI_C.CaptureRadius(mp)
+		if r and World_DistanceSquaredPointToPoint(pos, Entity_GetPosition(mp.entity)) <= r * r then
+			return true
+		end
+	end
+	return false
+end
+
+-- The cover pick's state for its score: home, and the wire already in the circle as x, z pairs.
+local coverPickHomeX, coverPickHomeZ = 0.0, 0.0
+local coverPickWire, coverPickWireN = {}, 0
+
+---@param cx number
+---@param cz number
+---@param v number
+---@param d number
+---@param k integer
+---@return number
+local function coverPickScore(cx, cz, v, d, k)
+	local doneSq = pointDefence_wallWireDone * pointDefence_wallWireDone
+	for i = 1, coverPickWireN, 2 do
+		local dx, dz = cx - coverPickWire[i], cz - coverPickWire[i + 1]
+		if dx * dx + dz * dz < doneSq then return 0.0 end
+	end
+	local fc = AAI_CoverMap.Facing(k, cx, cz, coverPickHomeX, coverPickHomeZ)
+	if not fc or fc < pointDefence_coverFacing then return 0.0 end
+	return v * fc
+end
+
+---The cover in a held circle the enemy would shelter behind against our side: the cover map's cell within the circle
+---whose object stands between it and home, the best by its value and how squarely the object faces home, none within
+---pointDefence_wallWireDone of wire already there. Nil with none or the map not read.
+---@param flag Position
+---@param r number
+---@param player Player
+---@return Position?
+local function coverWireSite(flag, r, player)
+	local home = AAI_D_Var.HQPositions[World_GetPlayerIndex(player)]
+	coverPickHomeX, coverPickHomeZ = home.x, home.z
+	coverPickWireN = 0
+	local eg = EGroup_CreateIfNotFound("aai_coverWireSite")
+	local reach = r + pointDefence_wallWireDone
+	for pass = 1, 2 do
+		EGroup_Clear(eg)
+		if pass == 1 then
+			World_GetNeutralEntitiesNearPoint(eg, flag, reach)
+		else
+			World_GetEntitiesNearPoint(player, eg, flag, reach, OT_Ally)
+		end
+		for i = 1, EGroup_CountSpawned(eg) do
+			local e = EGroup_GetSpawnedEntityAt(eg, i)
+			if wireBPs[BP_GetName(Entity_GetBlueprint(e))] then
+				local p = Entity_GetPosition(e)
+				coverPickWire[coverPickWireN + 1], coverPickWire[coverPickWireN + 2] = p.x, p.z
+				coverPickWireN = coverPickWireN + 2
+			end
+		end
+	end
+	EGroup_Clear(eg)
+	local gx, gz = AAI_CoverMap.Best(flag.x, flag.z, r, AAI_Personality.CoverMap_MinCover, coverPickScore)
+	if not gx then return nil end
+	---@cast gz number
+	return World_GetNearestInteractablePoint(World_Pos(gx, flag.y, gz))
+end
+
+---Whether any of `bps` stands, goes up or is planned within `radius` of `pos`: the world's, since a finished wall or
+---fence is nobody's, and the team's. A fence is several segment entities, so this counts no fences.
+---@param player Player
+---@param pos Position
+---@param radius number
+---@param bps table<string, boolean>
+---@return boolean
+local function anyNear(player, pos, radius, bps)
+	local rSq = radius * radius
+	local eg = EGroup_CreateIfNotFound("aai_defencesNear")
+	local found = false
+	for pass = 1, 2 do
+		EGroup_Clear(eg)
+		if pass == 1 then
+			World_GetNeutralEntitiesNearPoint(eg, pos, radius)
+		else
+			World_GetEntitiesNearPoint(player, eg, pos, radius, OT_Ally)
+		end
+		for i = 1, EGroup_CountSpawned(eg) do
+			local e = EGroup_GetSpawnedEntityAt(eg, i)
+			if bps[BP_GetName(Entity_GetBlueprint(e))]
+					and World_DistanceSquaredPointToPoint(Entity_GetPosition(e), pos) <= rSq then
+				found = true
+				break
+			end
+		end
+		if found then break end
+	end
+	EGroup_Clear(eg)
+	return found
+end
+
+---The way a wall at `pos` faces: against the enemy's history there, else toward the closest enemy HQ.
+---@param pos Position
+---@param player Player
+---@return Position
+local function wallFacing(pos, player)
+	local playerIndex = World_GetPlayerIndex(player)
+	local teamIndex = TEUtils.TeamIndex(player)
+	local enemyTeamIndex = TEUtils.EnemyTeamIndex(teamIndex)
+	local hqPos = AAI_D_Var.HQPositions[playerIndex]
+	local directionToHQ = VNormalizeInPlaceSafe(VSubtract(hqPos, pos))
+
+	local enemyHQPos = AAI_C.GetClosestEnemyHQPos(teamIndex, pos)
+	local directionToEnemyHQ = VNormalizeSafe(VSubtract(enemyHQPos, pos))
+
+	local x, y = AAI_D.GetXY(pos)
+	local historyValue = min(10.0, (AAI_D_Var.DataHistory[AAI_D.GetGridIndex(x, y, enemyTeamIndex)] or 0.0) / max(0.125, World_GetGameTime()))
+
+	if historyValue > eps then
+		AAI_C.RefreshDefaultCellData(pos, teamIndex)
+		local _,
+			cellData_count,
+			cellData_r_xCoords,
+			cellData_r_yCoords,
+			cellData_r_enemy,
+			cellData_r_enemyHistory
+			= AAI_C.GetCellData()
+		return AAI_C.GetEmplacementDirection(
+			cellData_count,
+			cellData_r_xCoords,
+			cellData_r_yCoords,
+			cellData_r_enemy,
+			cellData_r_enemyHistory,
+			pos, teamIndex,
+			0.05, directionToHQ, 0.5, directionToEnemyHQ, 1.35, 0.5, 0.65)
+	end
+	return directionToEnemyHQ
+end
+
+---Where an engineer builds a point defence: on the capture circle of the point its team holds that lies nearest it
+---within PointDefence_Reach, PointDefence_WallShare (a wall) or PointDefence_WireShare (wire) of the radius from the
+---flag toward the threat, negative behind it. A circle that already holds a wall, or whose wall the team has ordered
+---(PointDefence_ClaimTime), is passed over for a wall; one whose wire is ordered gives no wire. With
+---PointDefence_WireCover wire goes on the cover the enemy would use there (coverWireSite); off, at its spot unless wire
+---lies within the wire search's reach of it. A wall's site is the first of the steps from there back to the flag that
+---takes the wall clear of a garrison. Nil with none, or the reach at 0.
+---@param squad Squad
+---@param pos Position the squad's
+---@param wall EntityPBG? the wall, for a wall's site; nil for wire
+---@return Position? site
+---@return AAI_C_MilitaryPoint? point
+---@return number? metres from the squad to that circle's edge
+local function pointDefenceSite(squad, pos, wall)
+	local P = AAI_Personality
+	local reach = P.PointDefence_Reach
+	if reach <= 0.0 then return nil end
+	local player = Squad_GetPlayerOwner(squad)
+	local teamIndex = TEUtils.TeamIndex(player)
+	local best, bestR, bestD
+	for i = 1, #AAI_C_MilitaryPoints do
+		local mp = AAI_C_MilitaryPoints[i]
+		local r = AAI_C.CaptureRadius(mp)
+		if r and AAI_C.PointHeld(mp, teamIndex) then
+			local flag = Entity_GetPosition(mp.entity)
+			local d = World_DistancePointToPoint(pos, flag) - r
+			if d <= reach and (not bestD or d < bestD)
+					and not claimed(wall and "wall" or "wire", teamIndex, mp, Squad_GetID(squad))
+					and not (wall and anyNear(player, flag, r, sandbagWallBPs)) then
+				best, bestR, bestD = mp, r, d
+			end
+		end
+	end
+	if not best then return nil end
+	local flag = Entity_GetPosition(best.entity)
+	if not wall and P.PointDefence_WireCover then
+		local site = coverWireSite(flag, bestR, player)
+		if not site then return nil end
+		return site, best, bestD
+	end
+	local facing = wallFacing(flag, player)
+	local fl = sqrt(facing.x * facing.x + facing.z * facing.z)
+	if fl < eps then return nil end
+	if wall and P.PointDefence_WallHug then
+		-- Against the flag's ground on our side (flagFootprint of its box), so the flag covers the wall's far
+		-- side; along the wall where the lanes read best (wallLateral); further back, half a metre at a time, until the
+		-- ground takes it.
+		local ux, uz = -facing.x / fl, -facing.z / fl
+		local tx, tz = -uz, ux
+		local wallRow = TE_BPBox and TE_BPBox[BP_GetName(wall)]
+		local base = flagExtent(best, ux, uz) * flagFootprint(best) + P.PointDefence_WallGap
+			+ (wallRow and wallRow[4] or pointDefence_wallHalfDepth) + (best.pdWallBack and best.pdWallBack[teamIndex] or 0.0)
+		local lat = wallLateral(best, teamIndex, flag, ux, uz, tx, tz, base)
+		for k = 0, pointDefence_wallSteps - 1 do
+			local back = base + k * pointDefence_wallStep
+			local site = World_Pos(flag.x + ux * back + tx * lat, flag.y, flag.z + uz * back + tz * lat)
+			if TEUtils.CanConstructOnPosition(player, site, wall)
+					and not AAI_D_Var.QT_Buildings:Any(site, P.Garrison_Radius) then
+				return site, best, bestD
+			end
+		end
+		return nil
+	end
+	local ahead = bestR * (wall and P.PointDefence_WallShare or P.PointDefence_WireShare)
+	local fx, fz = facing.x / fl * ahead, facing.z / fl * ahead
+	if not wall then
+		local site = World_GetNearestInteractablePoint(World_Pos(flag.x + fx, flag.y, flag.z + fz))
+		if anyNear(player, site, wire_radius, wireBPs) then return nil end
+		return site, best, bestD
+	end
+	for k = 0, pointDefence_wallSteps - 1 do
+		local share = 1.0 - k / pointDefence_wallSteps
+		local site = World_Pos(flag.x + fx * share, flag.y, flag.z + fz * share)
+		if TEUtils.CanConstructOnPosition(player, site, wall)
+				and not AAI_D_Var.QT_Buildings:Any(site, P.Garrison_Radius) then
+			return site, best, bestD
+		end
+	end
+	return nil
+end
+
+---The enemy's side of a finished wall standing in the circle of a point its team holds within PointDefence_Reach,
+---not wired yet. With PointDefence_WireParallel the wire is laid like the wall, on its line moved PointDefence_WireGap
+---toward the threat, a segment shorter: about its middle, or where the flag's ground reaches that line, on the
+---stretches either side the flag leaves open, PointDefence_WireOpenStretch or longer, each laid outward from the
+---flag -- a second stretch is fenceC-fenceD. The site is the first fence's middle. Off, the site is where the wire is
+---searched for, pointDefence_wallWireAhead ahead of the wall's middle. A finished wall is nobody's, so one the enemy
+---built counts too. Nil with none, PointDefence_WireWalls off or the reach at 0. While queueWire runs, its point's
+---wall is the one going up, read from its order's line.
+---@param squad Squad
+---@param pos Position the squad's
+---@param onlyID EntityID? only this point: the one whose wall the squad has just built
+---@param wireBP string? the wire's blueprint, for its segments' width and depth
+---@return Position? site
+---@return AAI_C_MilitaryPoint? point
+---@return number? metres from the squad to that circle's edge
+---@return Position? fenceA the parallel fence's ends
+---@return Position? fenceB
+---@return number? nx the wall's facing, toward the threat
+---@return number? nz
+---@return Position? fenceC a second stretch's ends, the far side of the flag from the first
+---@return Position? fenceD
+local function wallWireSite(squad, pos, onlyID, wireBP)
+	local P = AAI_Personality
+	local reach = P.PointDefence_Reach
+	if reach <= 0.0 or not P.PointDefence_WireWalls then return nil end
+	local player = Squad_GetPlayerOwner(squad)
+	local teamIndex = TEUtils.TeamIndex(player)
+	local eg = EGroup_CreateIfNotFound("aai_wallWireSite")
+	local bestSite, best, bestD, bestA, bestB, bestNX, bestNZ, bestC, bestE
+	local wireRow = TE_BPBox and wireBP and TE_BPBox[wireBP]
+	local wireSeg = wireRow and wireRow[3] * 2.0 or pointDefence_wireSegment
+	local wireDepth = wireRow and wireRow[4] or pointDefence_wireHalfDepth
+	for i = 1, #AAI_C_MilitaryPoints do
+		local mp = AAI_C_MilitaryPoints[i]
+		local r = AAI_C.CaptureRadius(mp)
+		if r and AAI_C.PointHeld(mp, teamIndex) then
+			local flag = Entity_GetPosition(mp.entity)
+			local d = World_DistancePointToPoint(pos, flag) - r
+			if d <= reach and (not bestD or d < bestD) and (not onlyID or mp.entityID == onlyID)
+					and not claimed("wire", teamIndex, mp, Squad_GetID(squad)) then
+				-- The wall: its segment nearest the flag, and those beside it -- or the one going up, its order.
+				local planned = plannedWall and plannedWall.pointID == mp.entityID and plannedWall or nil
+				local nx, nz, nd
+				if not planned then
+					EGroup_Clear(eg)
+					World_GetNeutralEntitiesNearPoint(eg, flag, r)
+					for j = 1, EGroup_CountSpawned(eg) do
+						local e = EGroup_GetSpawnedEntityAt(eg, j)
+						if sandbagWallBPs[BP_GetName(Entity_GetBlueprint(e))] then
+							local p = Entity_GetPosition(e)
+							local dd = World_DistanceSquaredPointToPoint(p, flag)
+							if dd <= r * r and (not nd or dd < nd) then nx, nz, nd = p.x, p.z, dd end
+						end
+					end
+				end
+				if nx or planned then
+					local sx, sz, n = 0.0, 0.0, 0
+					local hx, hz, hl, segments, wallBP
+					if planned then
+						wallBP = planned.wallBP
+						-- The order runs across the wall's facing.
+						local dx, dz = planned.pos2.x - planned.pos1.x, planned.pos2.z - planned.pos1.z
+						hx, hz, hl = dz, -dx, sqrt(dx * dx + dz * dz)
+						segments = fenceSegmentCount(hl, pointDefence_segment)
+					else
+						local seg
+						for j = 1, EGroup_CountSpawned(eg) do
+							local e = EGroup_GetSpawnedEntityAt(eg, j)
+							if sandbagWallBPs[BP_GetName(Entity_GetBlueprint(e))] then
+								local p = Entity_GetPosition(e)
+								if (p.x - nx) * (p.x - nx) + (p.z - nz) * (p.z - nz) <= 4.5 * 4.5 then
+									sx, sz, n = sx + p.x, sz + p.z, n + 1
+									seg = seg or e
+								end
+							end
+						end
+						wallBP = BP_GetName(Entity_GetBlueprint(seg))
+						local h = Entity_GetHeading(seg)
+						hx, hz, hl = h.x, h.z, sqrt(h.x * h.x + h.z * h.z)
+						segments = n
+					end
+					local facing = wallFacing(flag, player)
+					local fl = sqrt(facing.x * facing.x + facing.z * facing.z)
+					if P.PointDefence_WireParallel and fl > eps and hl > eps then
+						-- The wall faces along its segments' heading, turned toward the threat; it runs across that.
+						local wnx, wnz = hx / hl, hz / hl
+						if wnx * facing.x + wnz * facing.z < 0.0 then wnx, wnz = -wnx, -wnz end
+						local wtx, wtz = -wnz, wnx
+						local cx, cz, half
+						if planned then
+							-- Its segments run from the first one up toward the order's far end; without it, about the
+							-- order's middle.
+							half = segments * pointDefence_segment * 0.5
+							local p1, p2, first = planned.pos1, planned.pos2, planned.first
+							cx, cz = (p1.x + p2.x) * 0.5, (p1.z + p2.z) * 0.5
+							if first then
+								local far = World_DistanceSquaredPointToPoint(first, p1)
+									< World_DistanceSquaredPointToPoint(first, p2) and p2 or p1
+								local fx, fz = far.x - first.x, far.z - first.z
+								local fl2 = sqrt(fx * fx + fz * fz)
+								if fl2 > eps then
+									local along = (segments - 1) * pointDefence_segment * 0.5
+									cx, cz = first.x + fx / fl2 * along, first.z + fz / fl2 * along
+								end
+							end
+						else
+							cx, cz = sx / n, sz / n
+							local lo, hi = 0.0, 0.0
+							for j = 1, EGroup_CountSpawned(eg) do
+								local e = EGroup_GetSpawnedEntityAt(eg, j)
+								if sandbagWallBPs[BP_GetName(Entity_GetBlueprint(e))] then
+									local p = Entity_GetPosition(e)
+									if (p.x - nx) * (p.x - nx) + (p.z - nz) * (p.z - nz) <= 4.5 * 4.5 then
+										local along = (p.x - cx) * wtx + (p.z - cz) * wtz
+										lo, hi = min(lo, along), max(hi, along)
+									end
+								end
+							end
+							half = (hi - lo) * 0.5 + pointDefence_segment * 0.5
+							local mid = (lo + hi) * 0.5
+							cx, cz = cx + wtx * mid, cz + wtz * mid
+						end
+						local off = P.PointDefence_WireGap + (mp.pdWireOut and mp.pdWireOut[teamIndex] or 0.0)
+						local fn = (flag.x - cx) * wnx + (flag.z - cz) * wnz
+						local ft = (flag.x - cx) * wtx + (flag.z - cz) * wtz
+						local count = max(1, segments - 1)
+						-- The flag's ground: flagFootprint of its box, or as far as the wall shows it reaches
+						-- where the wall had to stand back from it.
+						local wallRow = TE_BPBox and wallBP and TE_BPBox[wallBP]
+						local wallDepth = wallRow and wallRow[4] or pointDefence_wallHalfDepth
+						local near = flagExtent(mp, -wnx, -wnz)
+						local foot = flagFootprint(mp)
+						if near > eps then
+							foot = max(foot, min(1.0, (fn - wallDepth - P.PointDefence_WallGap) / near))
+						end
+						local lo, hi = ft - flagExtent(mp, -wtx, -wtz) * foot - pointDefence_wireClear,
+							ft + flagExtent(mp, wtx, wtz) * foot + pointDefence_wireClear
+						local blocked = (mp.isVP or not P.PointDefence_WireAcrossFlag) and fn > 0.0 and fn - near * foot < off + wireDepth
+							and fn + flagExtent(mp, wnx, wnz) * foot > off - wireDepth and lo < half and hi > -half
+						-- Each fence as its ends along the wall from its middle; one at each end of its span.
+						local a1, b1, a2, b2
+						if not blocked then
+							local l = ((count - 1) * wireSeg + pointDefence_fenceEven) * 0.5
+							a1, b1 = -l, l
+						else
+							local stretch = P.PointDefence_WireOpenStretch
+							local left, right = lo + half, half - hi
+							local useLeft, useRight = left >= stretch, right >= stretch
+							if useLeft and useRight and count < 2 then
+								if right > left then useLeft = false else useRight = false end
+							end
+							local nLeft = useLeft and (useRight and count - floor(count / 2) or count) or 0
+							local nRight = useRight and (useLeft and floor(count / 2) or count) or 0
+							if useLeft and useRight and right > left then nLeft, nRight = nRight, nLeft end
+							-- Laid outward from the flag, the first segment's inner edge at the flag's.
+							if nLeft > 0 then
+								a1 = lo - wireSeg * 0.5
+								b1 = a1 - ((nLeft - 1) * wireSeg + pointDefence_fenceEven)
+							end
+							if nRight > 0 then
+								local a, b = hi + wireSeg * 0.5, hi + wireSeg * 0.5 + (nRight - 1) * wireSeg + pointDefence_fenceEven
+								if a1 then a2, b2 = a, b else a1, b1 = a, b end
+							end
+						end
+						local lx, lz = cx + wnx * off, cz + wnz * off
+						if a1 and not anyNear(player, World_Pos(lx, flag.y, lz), pointDefence_wallWired, wireBPs) then
+							local m = (a1 + b1) * 0.5
+							bestSite, best, bestD = World_GetNearestInteractablePoint(World_Pos(lx + wtx * m, flag.y, lz + wtz * m)), mp, d
+							bestA = World_Pos(lx + wtx * a1, flag.y, lz + wtz * a1)
+							bestB = World_Pos(lx + wtx * b1, flag.y, lz + wtz * b1)
+							bestNX, bestNZ = wnx, wnz
+							bestC, bestE = nil, nil
+							if a2 then
+								bestC = World_Pos(lx + wtx * a2, flag.y, lz + wtz * a2)
+								bestE = World_Pos(lx + wtx * b2, flag.y, lz + wtz * b2)
+							end
+						end
+					elseif fl > eps and not planned then
+						local a = pointDefence_wallWireAhead / fl
+						local site = World_GetNearestInteractablePoint(World_Pos(sx / n + facing.x * a, flag.y,
+							sz / n + facing.z * a))
+						if not anyNear(player, site, pointDefence_wallWired, wireBPs) then
+							bestSite, best, bestD, bestA, bestB, bestNX, bestNZ, bestC, bestE = site, mp, d, nil, nil, nil, nil, nil, nil
+						end
+					end
+				end
+			end
+		end
+	end
+	EGroup_Clear(eg)
+	return bestSite, best, bestD, bestA, bestB, bestNX, bestNZ, bestC, bestE
+end
+
+local greenReach = 0.0
+---@param cx number
+---@param cz number
+---@param v number
+---@param d number
+---@return number
+local function greenScore(cx, cz, v, d) return greenReach + 1.0 - d end
+
+---The sandbag threshold's green-cover term at a spot: Sandbag_GreenWeight x (1 - d / Sandbag_GreenRadius), d the
+---distance to the nearest heavy cover on the baked map, and d; 0 and nil with none in reach, the weight at 0 or the
+---map not read yet.
+---@param pos Position
+---@return number term
+---@return number? distance
+local function greenTerm(pos)
+	local P = AAI_Personality
+	local w, r = P.Sandbag_GreenWeight, P.Sandbag_GreenRadius
+	if w <= 0.0 or r <= 0.0 then return 0.0 end
+	greenReach = r
+	local gx, gz = AAI_CoverMap.Best(pos.x, pos.z, r, heavyCoverValue, greenScore)
+	if not gx then return 0.0 end
+	---@cast gz number
+	local d = sqrt((gx - pos.x) * (gx - pos.x) + (gz - pos.z) * (gz - pos.z))
+	return w * max(0.0, 1.0 - d / r), d
+end
+
+---Whether a squad is taking a point and so should build nothing, and whether it holds one its team has taken
+---instead (PointDefence_WhileHolding), which the capture slot still reads as taking.
+---@param squad Squad
+---@param teamIndex integer
+---@return boolean taking
+---@return boolean holding
+local function takingPoint(squad, teamIndex)
+	local capturing, mp = AAI_C.IsSquadCapturing(squad)
+	if not capturing then return false, false end
+	if AAI_Personality.PointDefence_WhileHolding and AAI_C.PointHeld(mp, teamIndex) then return false, true end
+	return true, false
+end
+
+-- The golden ratio's fraction. A squad's builds step through [0, 1) by it from a start its id sets, which lands any
+-- share of them under PointDefence_Share evenly; a Rand draw here shifted the sim's shared random stream.
+local pointDefence_step = (sqrt(5.0) - 1.0) * 0.5
+local pointDefence_idStep = 0.7548776662466927
+
+---Where along a hugging wall's line it stands, within PointDefence_WallLateral either side of the flag: of five spots,
+---the one whose defender, a metre behind it, sees most toward the threat (laneScore); with the lattice unread or the
+---lanes alike, a spread each point and side keeps (the golden-ratio steps), so no two points look the same.
+---@param mp AAI_C_MilitaryPoint
+---@param teamIndex integer
+---@param flag Position
+---@param ux number toward our side
+---@param uz number
+---@param tx number along the wall
+---@param tz number
+---@param base number the wall's distance behind the flag
+---@return number
+wallLateral = function(mp, teamIndex, flag, ux, uz, tx, tz, base)
+	local range = AAI_Personality.PointDefence_WallLateral
+	if range <= 0.0 then return 0.0 end
+	local seed = ((mp.entityID or 0) * pointDefence_idStep + teamIndex * pointDefence_step) % 1.0
+	local best, bestScore
+	for k = -2, 2 do
+		local lat = range * k * 0.5
+		local lanes = laneScore(flag.x + ux * (base + 1.0) + tx * lat, flag.z + uz * (base + 1.0) + tz * lat, -ux, -uz)
+		local score = (lanes or 0.0) + ((seed + (k + 2) * pointDefence_step) % 1.0) * pointDefence_laneSpread
+		if not bestScore or score > bestScore then best, bestScore = lat, score end
+	end
+	return best
+end
+
+---Whether a squad's next wall or wire (`key` "pdWall" / "pdWire", the builds it has asked for) is meant for a held
+---point: its sequence's next value under PointDefence_Share.
+---@param si AAI_SquadInfo
+---@param key string
+---@return boolean
+local function wantsPoint(si, key)
+	local share = AAI_Personality.PointDefence_Share
+	if share >= 1.0 then return true end
+	if share <= 0.0 then return false end
+	return (si.squadID * pointDefence_idStep + (si[key] or 0) * pointDefence_step) % 1.0 < share
+end
+
+-- Wire_PassageTest's probe: how far past the wire's depth either side of the fence the walk across it starts and
+-- ends, and the step painted impass is read at along the walk.
+local pointDefence_passProbe = 3.0
+local pointDefence_passStep = 1.0
+local passBox, passXs, passZs = {}, {}, {}
+
+---The leg from (x0, z0) to (x1, z1) of a walk across a planned fence (passBox), round the objects infantry cannot vault
+---and the fence: its length, nil where it does not get through -- stuck, or a step on painted impass, which WalkPath's
+---legs do not read.
+---@return number?
+local function fenceLeg(x0, z0, x1, z1)
+	local n, len, stuck = AAI_CoverMap.WalkPath(x0, z0, x1, z1, passXs, passZs, passBox)
+	if stuck then return nil end
+	local painted = AAI_CoverMap.PaintedImpass
+	for k = 2, n do
+		local ax, az, bx, bz = passXs[k - 1], passZs[k - 1], passXs[k], passZs[k]
+		local steps = max(1, floor(sqrt((bx - ax) * (bx - ax) + (bz - az) * (bz - az)) / pointDefence_passStep))
+		for s = 1, steps do
+			local t = s / steps
+			if painted(ax + (bx - ax) * t, az + (bz - az) * t) then return nil end
+		end
+	end
+	return len
+end
+
+---Whether a fence from `a` to `b` leaves the ground passable (Wire_PassageTest): a walk across it, from its middle
+---pointDefence_passProbe past its depth on one side to as far on the other, by a point CoverMove_PathMargin past either
+---end of it, gets through round the objects infantry cannot vault and the fence (fenceLeg), and the shorter is no more
+---than Wire_PassageDetour longer than the straight legs by that point. A crossing with no footing at an end -- a river
+---bank, the fence's back to water -- crosses nothing.
+---@param a Position
+---@param b Position
+---@param wireBP string? the wire's blueprint, for its segments' width and depth
+---@return boolean
+local function fencePassable(a, b, wireBP)
+	local dx, dz = b.x - a.x, b.z - a.z
+	local len = sqrt(dx * dx + dz * dz)
+	local ux, uz = 1.0, 0.0
+	if len > eps then ux, uz = dx / len, dz / len end
+	local row = TE_BPBox and wireBP and TE_BPBox[wireBP]
+	local seg = row and row[3] * 2.0 or pointDefence_wireSegment
+	local depth = row and row[4] or pointDefence_wireHalfDepth
+	local cx, cz = (a.x + b.x) * 0.5, (a.z + b.z) * 0.5
+	passBox.cx, passBox.cz, passBox.ux, passBox.uz = cx, cz, ux, uz
+	passBox.hx, passBox.hz = len * 0.5 + seg * 0.5, depth
+	local r = depth + pointDefence_passProbe
+	local px, pz, qx, qz = cx - uz * r, cz + ux * r, cx + uz * r, cz - ux * r
+	local painted = AAI_CoverMap.PaintedImpass
+	if painted(px, pz) or painted(qx, qz) then return true end
+	local reach = passBox.hx + AAI_Personality.CoverMove_PathMargin
+	local straight = 2.0 * sqrt(reach * reach + r * r)
+	for side = -1, 1, 2 do
+		local ex, ez = cx + ux * reach * side, cz + uz * reach * side
+		if not select(4, AAI_CoverMap.BoxCell(ex, ez, 0.0)) then
+			local first = fenceLeg(px, pz, ex, ez)
+			local second = first and fenceLeg(ex, ez, qx, qz)
+			if second and first + second - straight <= AAI_Personality.Wire_PassageDetour then return true end
+		end
+	end
+	return false
+end
+
+constructAction_f.fencePassable = fencePassable
+
+---Whether wire from `a` to `b` about `site` would close a way through: fencePassable with Wire_PassageTest and the
+---cover map's boxes read, else a chokepoint within 10 m of `site`, as before.
+---@param site Position
+---@param a Position
+---@param b Position
+---@param wireBP string?
+---@return boolean
+local function wireBlocksPassage(site, a, b, wireBP)
+	if AAI_Personality.Wire_PassageTest and AAI_CoverMap_Var.box and AAI_CoverMap_Var.grid then
+		return not fencePassable(a, b, wireBP)
+	end
+	return AAI_C_ChokepointQT:Any(site, 10.0)
+end
+constructAction_f.wireBlocksPassage = wireBlocksPassage
+
+---A wire read at `pos`: the hard gates and what the threshold reads. A held point's site must also take the fence
+---as the filter will place it. On a refusal hqDist is nil and `refused` names the gate.
+---@param pos Position
+---@param player Player
+---@param squad Squad
+---@param atPoint boolean
+---@param hqMin number metres from every HQ it must stand
+---@param wireBP string? the wire's blueprint
+---@param wirePbg EntityPBG? the same, for the build checks
+---@return number? hqDist
+---@return number historyValue
+---@return Position? coverPos
+---@return number coverValue
+---@return Position? coverDirection
+---@return number coverEntityMax
+---@return string? refused hq, imp (no object to stand behind), cov, cho (it would close a way through), bld (no fence goes there)
+local function wireRead(pos, player, squad, atPoint, hqMin, wireBP, wirePbg)
+	local hqDist = sqrt(getHQDistSq(pos))
+	if hqDist < hqMin then return nil, 0.0, nil, 0.0, nil, 0.0, "hq" end
+
+	local playerIndex = World_GetPlayerIndex(player)
+	local teamIndex = TEUtils.TeamIndex(player)
+	local enemyTeamIndex = TEUtils.EnemyTeamIndex(teamIndex)
+	local hqPos = AAI_D_Var.HQPositions[playerIndex]
+	local directionToHQ = VNormalizeInPlaceSafe(VSubtract(hqPos, pos))
+
+	local enemyHQPos = AAI_C.GetClosestEnemyHQPos(teamIndex, pos)
+	local directionToEnemyHQ = VNormalizeSafe(VSubtract(enemyHQPos, pos))
+
+	local x, y = AAI_D.GetXY(pos)
+	local historyValue = min(10.0, (AAI_D_Var.DataHistory[AAI_D.GetGridIndex(x, y, enemyTeamIndex)] or 0.0) / max(0.125, World_GetGameTime()))
+
+	local facingDirection
+	if historyValue > eps then
+		AAI_C.RefreshDefaultCellData(pos, teamIndex)
+		local _,
+			cellData_count,
+			cellData_r_xCoords,
+			cellData_r_yCoords,
+			cellData_r_enemy,
+			cellData_r_enemyHistory
+			= AAI_C.GetCellData()
+		facingDirection = AAI_C.GetEmplacementDirection(
+			cellData_count,
+			cellData_r_xCoords,
+			cellData_r_yCoords,
+			cellData_r_enemy,
+			cellData_r_enemyHistory,
+			pos, teamIndex,
+			0.05, directionToHQ, 2.5, directionToEnemyHQ, 1.35, 0.5, 0.65)
+		facingDirection.x = -facingDirection.x
+		facingDirection.z = -facingDirection.z
+	else
+		facingDirection = directionToHQ
+	end
+	facingDirection = VAddMult(pos, VRotateInPlace(facingDirection, (Rand(0, 8) - 4) * toRad), 25.0)
+
+	local coverPos, coverValue, coverDirection, coverEntityMax, hitImpass = GetBestCoverPosition(pos, wire_radius, facingDirection, player, squad, AAI_CoverSearchParams_wire, false, true, true)
+	if not hitImpass or not coverDirection then return nil, 0.0, nil, 0.0, nil, 0.0, "imp" end
+	if coverValue < wire_min_cover then return nil, 0.0, nil, 0.0, nil, 0.0, "cov" end
+	if coverEntityMax < wire_min_coverEntityMax then return nil, 0.0, nil, 0.0, nil, 0.0, "cov" end
+
+	-- The fence at its longest (the filter grows it up to wire_maxHalfLength either way), across the cover's gradient.
+	local fx, fz = -coverDirection.z, coverDirection.x
+	local fl = sqrt(fx * fx + fz * fz)
+	if fl > eps then fx, fz = fx / fl * wire_maxHalfLength, fz / fl * wire_maxHalfLength end
+	if wireBlocksPassage(coverPos, World_Pos(coverPos.x - fx, coverPos.y, coverPos.z - fz),
+			World_Pos(coverPos.x + fx, coverPos.y, coverPos.z + fz), wireBP) then
+		return nil, 0.0, nil, 0.0, nil, 0.0, "cho"
+	end
+
+	if atPoint then
+		local p = wireClearObstruction(player, coverPos, coverDirection, wirePbg)
+		if not p or not checkNoWireEntities(p) then return nil, 0.0, nil, 0.0, nil, 0.0, "bld" end
+	end
+	return hqDist, historyValue, coverPos, coverValue, coverDirection, coverEntityMax
+end
+
+---A parallel fence's read (wallWireSite): the walls' home distance, no way through it closes, each end and the middle
+---buildable for `pbg`, no wire across its span; the threshold reads the wall's far side as the heavy cover it is.
+---@param site Position the fence's middle
+---@param a Position
+---@param b Position
+---@param player Player
+---@param pbg EntityPBG
+---@return number? hqDist
+---@return number historyValue
+---@return Position? coverPos
+---@return number coverValue
+---@return Position? coverDirection
+---@return number coverEntityMax
+---@return string? refused hq, cho, bld
+local function fenceRead(site, a, b, player, pbg)
+	local hqDist = sqrt(getHQDistSq(site))
+	if hqDist < 55.0 then return nil, 0.0, nil, 0.0, nil, 0.0, "hq" end
+	if not (TEUtils.CanConstructOnPosition(player, a, pbg) and TEUtils.CanConstructOnPosition(player, site, pbg)
+			and TEUtils.CanConstructOnPosition(player, b, pbg)) then
+		return nil, 0.0, nil, 0.0, nil, 0.0, "bld"
+	end
+	local dx, dz = b.x - a.x, b.z - a.z
+	local len = sqrt(dx * dx + dz * dz)
+	if len > eps and not checkNoWireOnFence(site, World_Pos(dx / len, 0.0, dz / len), len * 0.5) then
+		return nil, 0.0, nil, 0.0, nil, 0.0, "bld"
+	end
+	if wireBlocksPassage(site, a, b, BP_GetName(pbg)) then return nil, 0.0, nil, 0.0, nil, 0.0, "cho" end
+	local enemyTeamIndex = TEUtils.EnemyTeamIndex(TEUtils.TeamIndex(player))
+	local x, y = AAI_D.GetXY(site)
+	local historyValue = min(10.0, (AAI_D_Var.DataHistory[AAI_D.GetGridIndex(x, y, enemyTeamIndex)] or 0.0) / max(0.125, World_GetGameTime()))
+	return hqDist, historyValue, site, wire_min_cover, World_Pos(dz / max(len, eps), 0.0, -dx / max(len, eps)), heavyCoverValue
+end
+
+---A parallel fence's read where the ground takes it: as wallWireSite laid it, or stepped pointDefence_fenceStep at a
+---time further out along the wall's facing (nx, nz), up to pointDefence_fenceReach. Not stepped while queueWire reads a
+---wall still going up: it is the wall that refuses the ground in front of it then.
+---@param site Position
+---@param fa Position
+---@param fb Position
+---@param nx number?
+---@param nz number?
+---@param player Player
+---@param pbg EntityPBG
+---@return Position a
+---@return Position site
+---@return Position b
+---@return number? hqDist
+---@return number historyValue
+---@return Position? coverPos
+---@return number coverValue
+---@return Position? coverDirection
+---@return number coverEntityMax
+---@return string? refused hq, cho, bld
+local function fenceSteps(site, fa, fb, nx, nz, player, pbg)
+	local a, s, b = fa, site, fb
+	local hqDist, historyValue, coverPos, coverValue, coverDirection, coverEntityMax, fellBack
+	for k = 0, plannedWall and 0 or floor(pointDefence_fenceReach / pointDefence_fenceStep + eps) do
+		if k > 0 then
+			if not (nx and nz) then break end
+			local d = k * pointDefence_fenceStep
+			a = World_Pos(fa.x + nx * d, fa.y, fa.z + nz * d)
+			s = World_GetNearestInteractablePoint(World_Pos(site.x + nx * d, site.y, site.z + nz * d))
+			b = World_Pos(fb.x + nx * d, fb.y, fb.z + nz * d)
+		end
+		hqDist, historyValue, coverPos, coverValue, coverDirection, coverEntityMax, fellBack = fenceRead(s, a, b, player, pbg)
+		if hqDist or fellBack ~= "bld" then break end
+	end
+	return a, s, b, hqDist, historyValue, coverPos, coverValue, coverDirection, coverEntityMax, fellBack
+end
+
+---A wall read at `pos`: the hard gates and what the threshold reads. At a held point's site, and anywhere with
+---Sandbag_WeighCoverCaps, the cover search's caps are weighed by the threshold's own cover terms rather than refused:
+---since the search reads entity cover from the objects' boxes, its best cell carries light cover almost everywhere.
+---On a refusal hqDist is nil and `refused` names the gate.
+---@param pos Position
+---@param player Player
+---@param squad Squad
+---@param atPoint boolean
+---@return number? hqDist
+---@return number historyValue
+---@return number coverValue
+---@return number coverEntityMax
+---@return string? refused hq, cov
+local function sandbagRead(pos, player, squad, atPoint)
+	local hqDist = sqrt(getHQDistSq(pos))
+	if hqDist < 55.0 then return nil, 0.0, 0.0, 0.0, "hq" end
+
+	local enemyTeamIndex = TEUtils.EnemyTeamIndex(TEUtils.TeamIndex(player))
+	local x, y = AAI_D.GetXY(pos)
+	local historyValue = min(10.0, (AAI_D_Var.DataHistory[AAI_D.GetGridIndex(x, y, enemyTeamIndex)] or 0.0) / max(0.125, World_GetGameTime()))
+
+	local playerIndex = World_GetPlayerIndex(player)
+	local hqPos = AAI_D_Var.HQPositions[playerIndex]
+	local directionToHQ = VNormalizeInPlaceSafe(VSubtract(hqPos, pos))
+	local _, coverValue, _, coverEntityMax = GetBestCoverPosition(pos, sandbags_radius, directionToHQ, player, squad, AAI_CoverSearchParams_sandbag, false, false)
+	-- At a point the wall is for the point, cover round it or not: the threshold's cover terms weigh it.
+	if not atPoint and (coverValue < sandbags_min_cover or coverEntityMax < sandbags_min_coverEntityMax) then
+		return nil, 0.0, 0.0, 0.0, "cov"
+	end
+	if not (atPoint or AAI_Personality.Sandbag_WeighCoverCaps)
+			and (coverValue > sandbags_max_cover or coverEntityMax > sandbags_max_coverEntityMax) then
+		return nil, 0.0, 0.0, 0.0, "cov"
+	end
+	return hqDist, historyValue, coverValue, coverEntityMax
+end
+
+-- The recorder's construct row, filled in place.
+local consRow = {}
+
+---A row for the chain's own wire read (AAI_C.ChainedWire, or queueWire's: `chain` 2) that a check refused before its
+---threshold: which one --
+---seen, near (an enemy inside 40 m), far (the squad past PointDefence_Reach of the chained point's circle), nowall (no
+---finished, unwired wall of the chained point within it), hq, cho, bld.
+---@param squad Squad
+---@param action AAI_ConstructAction
+---@param pos Position
+---@param pointID EntityID?
+---@param reason string
+local function chainRefused(squad, action, pos, pointID, reason)
+	if plannedWall then plannedWall.refused = reason end
+	if not AAI_CombatLog then return end
+	local r = consRow
+	r.k, r.bp, r.x, r.z, r.cx, r.cz = "wr", action.bpName, pos.x, pos.z, nil, nil
+	r.pt, r.pd, r.hold, r.want, r.fb, r.ww, r.chain, r.nw, r.rep = pointID, nil, nil, nil, reason, nil, plannedWall and 2 or 1,
+		nil, nil
+	r.pc = nil
+	r.rnd, r.base, r.hq, r.hist, r.cov, r.cem = nil, nil, nil, nil, nil, nil
+	r.cap, r.ptw, r.grn, r.gd, r.thr = nil, nil, nil, nil, nil
+	AAI_CombatLog_Construct(squad, r)
+end
+
+---Whether `pos` is past PointDefence_Reach of point `pointID`'s circle, where wallWireSite does not look.
+---@param pos Position
+---@param pointID EntityID?
+---@return boolean
+local function chainFar(pos, pointID)
+	for i = 1, #AAI_C_MilitaryPoints do
+		local mp = AAI_C_MilitaryPoints[i]
+		if mp.entityID == pointID then
+			local r = AAI_C.CaptureRadius(mp)
+			return r ~= nil
+				and World_DistancePointToPoint(pos, Entity_GetPosition(mp.entity)) - r > AAI_Personality.PointDefence_Reach
+		end
+	end
+	return false
+end
+
+--#region Construct Action Requirements
+
+---@type AAI_UnitAction_Requirement
+constructAction_req.mines = req_mines
+
+---@type AAI_UnitAction_Requirement
+constructAction_req.wire = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	---@cast action AAI_ConstructAction
+
+	local squad = unitInfo.squad
+	local player = Squad_GetPlayerOwner(squad)
+	local teamIndex = TEUtils.TeamIndex(player)
+	local enemyTeamIndex = TEUtils.EnemyTeamIndex(teamIndex)
+
+	local chainID = plannedWall and plannedWall.pointID
+		or (unitInfo.pdChainUntil or 0.0) > World_GetGameTime() and unitInfo.pdChainPoint or nil
+	local chainRun = unitInfo.pdChainOnly and chainID
+	if Player_CanSeeSquad(AAI_FirstPlayers[enemyTeamIndex], squad, false) then
+		if chainRun then chainRefused(squad, action, Squad_GetPosition(squad), chainID, "seen") end
+		return false
+	end
+	if unitInfo.lastClosestEnemyDistance < wire_enemyNear then
+		if chainRun then chainRefused(squad, action, Squad_GetPosition(squad), chainID, "near") end
+		return false
+	end
+
+	local pos = Squad_GetPosition(squad)
+	local taking, holding = takingPoint(squad, teamIndex)
+	-- A wall on a held point not wired yet takes the wire first, whatever the share says; the wall the squad has just
+	-- built, while the chain lasts, before any other.
+	local site, point, pointDist, fenceA, fenceB, fenceNX, fenceNZ, fenceC, fenceD
+	if chainID then
+		site, point, pointDist, fenceA, fenceB, fenceNX, fenceNZ, fenceC, fenceD = wallWireSite(squad, pos, chainID,
+			action.bpName)
+	end
+	if not site then
+		site, point, pointDist, fenceA, fenceB, fenceNX, fenceNZ, fenceC, fenceD = wallWireSite(squad, pos, nil, action.bpName)
+	end
+	local onWall = site ~= nil
+	local chained = onWall and chainID ~= nil and point ~= nil and point.entityID == chainID
+	-- Run first for the chain (AAI_C.ChainedWire), the read orders that wire or nothing.
+	if unitInfo.pdChainOnly and not chained then
+		if chainRun then chainRefused(squad, action, pos, chainID, chainFar(pos, chainID) and "far" or "nowall") end
+		return false
+	end
+	local want = onWall or AAI_Personality.PointDefence_Reach > 0.0 and wantsPoint(unitInfo, "pdWire")
+	if holding and not want then return false end
+	if want and not site then site, point, pointDist = pointDefenceSite(squad, pos, nil) end
+	-- Wire meant for a held point waits for one to wire (PointDefence_WireFallback off); on, a site the wire cannot take
+	-- falls back to where the squad stands.
+	local fallback = AAI_Personality.PointDefence_WireFallback
+	if want and not site and not fallback then return false end
+	local hqDist, historyValue, coverPos, coverValue, coverDirection, coverEntityMax, fellBack
+	if site then
+		if fenceA and fenceB then
+			-- A fence the ground will not take steps further out along the wall's facing.
+			local a, s, b
+			a, s, b, hqDist, historyValue, coverPos, coverValue, coverDirection, coverEntityMax, fellBack = fenceSteps(site,
+				fenceA, fenceB, fenceNX, fenceNZ, player, action.pbg--[[@as EntityPBG]])
+			if hqDist then
+				site, fenceA, fenceB = s, a, b
+				-- The stretch on the flag's other side, read the same way: refused, the first goes alone.
+				if fenceC and fenceD then
+					local sc = World_GetNearestInteractablePoint(World_Pos((fenceC.x + fenceD.x) * 0.5, fenceC.y,
+						(fenceC.z + fenceD.z) * 0.5))
+					local c, _, d2, hq2 = fenceSteps(sc, fenceC, fenceD, fenceNX, fenceNZ, player, action.pbg--[[@as EntityPBG]])
+					if hq2 then fenceC, fenceD = c, d2 else fenceC, fenceD = nil, nil end
+				end
+			end
+			if not hqDist and chainRun and chained then chainRefused(squad, action, s, chainID, fellBack or "bld") end
+		else
+			hqDist, historyValue, coverPos, coverValue, coverDirection, coverEntityMax, fellBack = wireRead(site, player, squad,
+				true, onWall and 55.0 or 65.0, action.bpName, action.pbg--[[@as EntityPBG]])
+		end
+		if not hqDist and not fallback then return false end
+		if hqDist then
+			pos = site
+		else
+			site, point, pointDist, onWall, chained, fenceA, fenceB, fenceC, fenceD = nil, nil, nil, false, false, nil, nil, nil, nil
+		end
+	end
+	if unitInfo.pdChainOnly and not chained then return false end
+	if not site then
+		-- A point's circle takes only its point wire.
+		if AAI_Personality.PointDefence_ClearCircles and inPointCircle(pos) then return false end
+		hqDist, historyValue, coverPos, coverValue, coverDirection, coverEntityMax = wireRead(pos, player, squad, false, 65.0,
+			action.bpName, action.pbg--[[@as EntityPBG]])
+		if not hqDist then return false end
+	end
+	---@cast hqDist number
+	---@cast coverPos Position
+	---@cast coverDirection Position
+
+	local rnd = Rand(0, 10)
+	local threshold = earlyGameBrake() + AAI_Personality.WireThreshold + rnd * 0.03 - 0.75 * hqDistEase(hqDist)
+		- historyValue * 0.05 - (coverValue-wire_min_cover) * 1.0 - (coverEntityMax-wire_min_coverEntityMax) * 0.25
+	if taking then threshold = threshold + 0.25 end
+	local pointTerm = onWall and AAI_Personality.Wire_WallWeight or point and AAI_Personality.Wire_PointWeight or 0.0
+	threshold = threshold - pointTerm
+	-- A point's further fences: each one already there costs Wire_PointRepeatWeight, less the attack expected there.
+	local fences, repeatTerm
+	if point and AAI_Personality.Wire_PointRepeatWeight > 0.0 then
+		fences = fencesOnPoint(player, Entity_GetPosition(point.entity), AAI_C.CaptureRadius(point) or 10.0)
+		local need = point.defNeed and point.defNeed[teamIndex] or 0.0
+		repeatTerm = AAI_Personality.Wire_PointRepeatWeight * fences * (1.0 - min(1.0, max(0.0, need)))
+		threshold = threshold + repeatTerm
+	end
+
+	--DText(unitInfo.squadID.."_wire", sformat('Wire: %.2f (%.2f / %.2f)', threshold, historyValue * 0.025, coverValue), pos, 12.0)
+
+	if AAI_CombatLog then
+		local r = consRow
+		r.k, r.bp, r.x, r.z, r.cx, r.cz = "wr", action.bpName, pos.x, pos.z, coverPos.x, coverPos.z
+		r.pt, r.pd, r.hold, r.want, r.fb = point and point.entityID or nil, pointDist, holding and 1 or nil, want, fellBack
+		r.ww, r.chain, r.nw, r.rep = onWall and 1 or nil, chained and (plannedWall and 2 or 1) or nil, fences, repeatTerm
+		r.pc = fenceC and 2 or fenceA and 1 or nil
+		r.rnd, r.base, r.hq, r.hist, r.cov, r.cem = rnd, AAI_Personality.WireThreshold, hqDistEase(hqDist), historyValue,
+			coverValue, coverEntityMax
+		r.cap, r.ptw, r.grn, r.gd, r.thr = taking and 0.25 or nil, pointTerm, nil, nil, threshold
+		AAI_CombatLog_Construct(squad, r)
+	end
+
+	if threshold < 0.0 then
+		unitInfo.pdWire = (unitInfo.pdWire or 0) + 1
+		if point then claim("wire", teamIndex, point, unitInfo.squadID) end
+		unitInfo.pdWireUntil = chained and unitInfo.pdChainUntil or nil
+		if chained then unitInfo.pdChainPoint, unitInfo.pdChainUntil, unitInfo.pdChainLeft = nil, nil, nil end
+		unitInfo.pdWirePoint = onWall and fenceA and point and point.entityID or nil
+		action.tempData = {
+			coverPos = coverPos,
+			coverValue = coverValue,
+			coverDirection = coverDirection,
+			atPoint = point ~= nil,
+			fenceA = fenceA,
+			fenceB = fenceB,
+			fenceC = fenceC,
+			fenceD = fenceD,
+		}
+		return true
+	end
+	return false
+end
+
+---@type AAI_UnitAction_Requirement
+constructAction_req.sandbags = function(action, unitInfo)
+	---@cast unitInfo AAI_SquadInfo
+	---@cast action AAI_ConstructAction
+	action.tempData = nil
+
+	local squad = unitInfo.squad
+	local player = Squad_GetPlayerOwner(squad)
+	local teamIndex = TEUtils.TeamIndex(player)
+	local enemyTeamIndex = TEUtils.EnemyTeamIndex(teamIndex)
+
+	if Player_CanSeeSquad(AAI_FirstPlayers[enemyTeamIndex], squad, false) then return false end
+	if unitInfo.lastClosestEnemyDistance < 40.0 then return false end
+
+	local pos = Squad_GetPosition(squad)
+	local taking, holding = takingPoint(squad, teamIndex)
+	local want = AAI_Personality.PointDefence_Reach > 0.0 and wantsPoint(unitInfo, "pdWall")
+	if holding and not want then return false end
+	local site, point, pointDist
+	if want then site, point, pointDist = pointDefenceSite(squad, pos, action.pbg--[[@as EntityPBG]]) end
+	-- A wall meant for a held point waits for one to take it (PointDefence_WallFallback off); on, a site that fails a
+	-- gate, or none, falls back to where the squad stands.
+	local hqDist, historyValue, coverValue, coverEntityMax, fellBack
+	if site then
+		hqDist, historyValue, coverValue, coverEntityMax, fellBack = sandbagRead(site, player, squad, true)
+		if hqDist then pos = site else site, point, pointDist = nil, nil, nil end
+	end
+	if want and not site and not AAI_Personality.PointDefence_WallFallback then return false end
+	if not site then
+		-- A point's circle takes only its point wall.
+		if AAI_Personality.PointDefence_ClearCircles and inPointCircle(pos) then return false end
+		hqDist, historyValue, coverValue, coverEntityMax = sandbagRead(pos, player, squad, false)
+		if not hqDist then return false end
+	end
+	---@cast hqDist number
+
+	local rnd = Rand(0, 10)
+	local threshold = earlyGameBrake() + AAI_Personality.SandbagThreshold + rnd * 0.05 - 0.45 * hqDistEase(hqDist) - historyValue * 0.15 + historyValue ^ 2 * 0.0075
+		- (sandbags_max_cover-coverValue) * 0.1 - (sandbags_max_coverEntityMax-coverEntityMax) * 0.075
+	if taking then threshold = threshold + 0.15 end
+	local pointTerm = point and AAI_Personality.Sandbag_PointWeight or 0.0
+	local green, greenDist = greenTerm(pos)
+	threshold = threshold - pointTerm + green
+
+	--DText(unitInfo.squadID.."_sandbags", sformat('Sandbags: %.2f (%.2f / %.2f)', threshold, historyValue * 0.025, coverValue), pos, 12.0)
+
+	if AAI_CombatLog then
+		local r = consRow
+		r.k, r.bp, r.x, r.z, r.cx, r.cz = "sb", action.bpName, pos.x, pos.z, nil, nil
+		r.pt, r.pd, r.hold, r.want, r.fb, r.ww, r.chain = point and point.entityID or nil, pointDist, holding and 1 or nil, want,
+			fellBack, nil, nil
+		r.nw, r.rep, r.pc = nil, nil, nil
+		r.rnd, r.base, r.hq, r.hist, r.cov, r.cem = rnd, AAI_Personality.SandbagThreshold, hqDistEase(hqDist),
+			historyValue, coverValue, coverEntityMax
+		r.cap, r.ptw, r.grn, r.gd, r.thr = taking and 0.15 or nil, pointTerm, green, greenDist, threshold
+		AAI_CombatLog_Construct(squad, r)
+	end
+
+	if threshold < 0.0 then
+		unitInfo.pdWall = (unitInfo.pdWall or 0) + 1
+		unitInfo.pdWallPoint = nil
+		if site then
+			action.tempData = { site = site, point = point }
+			if point then
+				-- The wire on its far side is this squad's to lay once the wall stands (constructAction_f.chainWire).
+				claim("wall", teamIndex, point, unitInfo.squadID)
+				claim("wire", teamIndex, point, unitInfo.squadID)
+				unitInfo.pdWallPoint = point.entityID
+			end
+		end
+		return true
+	end
+	return false
+end
+
+--#endregion Construct Action Requirements
+
+--#region Construct Action Filters
+
+wireBPs = {
+	[BP_GetName(EBP.AFRIKA_KORPS.BARBED_WIRE_FENCE_AK)] = true,
+	[BP_GetName(EBP.AFRIKA_KORPS.BARBED_WIRE_REINFORCED_AK)] = true,
+	[BP_GetName(EBP.AMERICAN.BARBED_WIRE_FENCE_US)] = true,
+	[BP_GetName(EBP.AMERICAN.BARBED_WIRE_FENCE_RIFLEMAN_US)] = true,
+	[BP_GetName(EBP.BRITISH.BARBED_WIRE_FENCE_UK)] = true,
+	[BP_GetName(EBP.BRITISH.BARBED_WIRE_FENCE_TOMMY_UK)] = true,
+	[BP_GetName(EBP.GERMAN.BARBED_WIRE_FENCE_GER)] = true,
+	[BP_GetName(EBP.GERMAN.BARBED_WIRE_REINFORCED_GER)] = true,
+}
+local checkNoWire_radius = 2.0
+local checkNoWire_radiusSq = checkNoWire_radius ^ 2
+
+---@param pos Position
+---@return boolean
+checkNoWireEntities = function(pos)
+	local eg = EGroup_CreateIfNotFound("aai_checkNoWireEntities")
+	-- The query adds to the group: uncleared, it kept every wire any earlier probe had seen.
+	EGroup_Clear(eg)
+	World_GetNeutralEntitiesNearPoint(eg, pos, checkNoWire_radius)
+	for i=1,EGroup_CountSpawned(eg) do
+		local e = EGroup_GetSpawnedEntityAt(eg, i)
+		if wireBPs[BP_GetName(Entity_GetBlueprint(e))] and World_DistanceSquaredPointToPoint(Entity_GetPosition(e), pos) < checkNoWire_radiusSq then
+			return false
+		end
+	end
+	return true
+end
+
+---A fence is separate segment entities, so a line crossing ours is only found by sweeping the span.
+---@param centre Position
+---@param direction Position unit vector along the fence
+---@param halfLength number
+---@return boolean
+checkNoWireOnFence = function(centre, direction, halfLength)
+	local samples = ceil(halfLength / checkNoWire_radius)
+	local sampleStep = halfLength / samples
+	for i=-samples,samples do
+		if not checkNoWireEntities(VAddMult(centre, direction, i * sampleStep)) then return false end
+	end
+	return true
+end
+
+---Retraces GetBestCoverPosition's impass walk, which stops on the obstruction, back to the last
+---buildable spot on the enemy side of it -- buildable for the wire itself (`pbg`): without a blueprint the check reads a
+---tank trap's footprint, and a wire segment there overlaps the obstruction, an order the game takes and never starts.
+---@param player Player
+---@param pos Position
+---@param coverGradient Position
+---@param pbg EntityPBG? the wire's blueprint
+---@return Position?
+wireClearObstruction = function(player, pos, coverGradient, pbg)
+	local step = AAI_Personality.CoverSearch_ImpassStep
+	for dist=step,AAI_Personality.CoverSearch_ImpassDist,step do
+		local p = VAddMult(pos, coverGradient, -dist)
+		if TEUtils.CanConstructOnPosition(player, p, pbg) then return p end
+	end
+end
+
+---@type AAI_ConstructActionBase_TargetFunc
+constructAction_f.wire = function(action, unitInfo)
+
+	local tempData = action.tempData
+	if tempData.fenceA and tempData.fenceB then return tempData.fenceA, tempData.fenceB end
+	local coverValue = tempData.coverValue
+	local coverGradient = tempData.coverDirection
+
+	local player = Squad_GetPlayerOwner(unitInfo.squad)
+	local pbg = action.pbg--[[@as EntityPBG]]
+	-- Wire meant for a held point steps out from the obstruction to where the wire itself fits. Elsewhere it keeps the
+	-- spot it always took, the first a tank trap fits, and is not laid at all where the wire does not fit there: no
+	-- more wire away from the points than before, only no engineer sent to stand by a fence the game will not build.
+	local coverPos = wireClearObstruction(player, tempData.coverPos, coverGradient, tempData.atPoint and pbg or nil)
+	if not coverPos or not checkNoWireEntities(coverPos) then return nil end
+	if not TEUtils.CanConstructOnPosition(player, coverPos, pbg) then return nil end
+
+	local precision = AAI_CoverSearchParams_wire.precision--[[@as number]]
+	local step = sqrt2 * precision * 0.5
+
+	-- the ring past -steps..steps still holds an earlier refresh
+	local minCell = GetCoverStepsExt() + 1 - GetCoverSteps()
+	local maxCell = GetCoverStepsExt() + 1 + GetCoverSteps()
+	local function scoredCell(pos)
+		local x, y = GetCoverDataCoordinates(pos, precision)
+		if not x or x < minCell or x > maxCell or y < minCell or y > maxCell then return end
+		return x, y
+	end
+
+	local coverFinalValue = GetCoverFinalValueData()
+	local coverDirectionData = GetCoverDirectionData()
+
+	local coverDirection = VRotate(coverGradient, 90.0 * toRad)
+	local minLen = 0.75 + coverValue * 0.0025
+	local lenMult = minLen
+	while lenMult < wire_maxHalfLength do
+		local directionCheckPos1 = VAddMult(coverPos, coverDirection, lenMult)
+		local directionCheckPos2 = VAddMult(coverPos, coverDirection,-lenMult)
+		local checkPos1X, checkPos1Y = scoredCell(directionCheckPos1)
+		if not checkPos1X then break end
+		local checkPos2X, checkPos2Y = scoredCell(directionCheckPos2)
+		if not checkPos2X then break end
+		local direction1Check = coverValue - coverFinalValue[checkPos1X][checkPos1Y] < coverValue * 0.5
+		if direction1Check then
+			local checkPos1Direction = coverDirectionData[checkPos1X][checkPos1Y]
+			direction1Check = checkPos1Direction.x*coverGradient.x + checkPos1Direction.z*coverGradient.z > 0.0 and checkNoWireEntities(directionCheckPos1)
+		end
+		local direction2Check = coverValue - coverFinalValue[checkPos2X][checkPos2Y] < coverValue * 0.5
+		if direction2Check then
+			local checkPos2Direction = coverDirectionData[checkPos2X][checkPos2Y]
+			direction2Check = checkPos2Direction.x*coverGradient.x + checkPos2Direction.z*coverGradient.z > 0.0 and checkNoWireEntities(directionCheckPos2)
+		end
+		if direction1Check and not direction2Check then
+			coverPos = VAddMult(coverPos, coverDirection, step)
+			lenMult = lenMult + step
+		elseif direction2Check and not direction1Check then
+			coverPos = VAddMult(coverPos, coverDirection,-step)
+			lenMult = lenMult + step
+		elseif not direction2Check and not direction1Check then
+			lenMult = max(minLen, lenMult - step * wire_endBackoff) -- the cover edge is between this probe and the last
+			break
+		else
+			lenMult = lenMult + step
+		end
+	end
+	lenMult = min(lenMult, wire_maxHalfLength) -- the loop tests before it grows
+	-- The fence's ends must take the wire too: drawn in toward its middle until they do.
+	local a, b = VAddMult(coverPos, coverDirection, lenMult), VAddMult(coverPos, coverDirection, -lenMult)
+	while not (TEUtils.CanConstructOnPosition(player, a, pbg) and TEUtils.CanConstructOnPosition(player, b, pbg)) do
+		if lenMult <= minLen then return nil end
+		lenMult = max(minLen, lenMult - step)
+		a, b = VAddMult(coverPos, coverDirection, lenMult), VAddMult(coverPos, coverDirection, -lenMult)
+	end
+	if not checkNoWireOnFence(coverPos, coverDirection, lenMult) then return nil end
+	return a, b
+end
+
+---@type AAI_ConstructActionBase_TargetFunc
+constructAction_f.sandbagBase = function(action, unitInfo)
+	local squad = unitInfo.squad
+
+	local pos = action.tempData and action.tempData.site or Squad_GetPosition(squad)
+
+	if AAI_D_Var.QT_Buildings:Any(pos, AAI_Personality.Garrison_Radius) then
+		return nil
+	end
+
+	local facingDirection = wallFacing(pos, Squad_GetPlayerOwner(squad))
+	facingDirection = VRotateInPlace(facingDirection, (Rand(0, 8) - 4) * toRad)
+
+	return pos, facingDirection
+end
+
+---A point wall's builder, its wall done, wires the wall's far side next (PointDefence_ChainTime): the squad keeps the
+---point for its next updates, which read that wire before any other action, and the team's claim on the point's wire
+---is renewed for it. A wall given up -- the builder hit, the order timed out -- chains nothing; its claims lapse.
+---A wire queued behind the wall (queueWire) took the chain's place: built or cut short it chains nothing, never begun
+----- the engine dropped it, or the enemy came first -- the wall stands and the chain runs as without it.
+---A wall the engine never started (its order timed out or was dropped: the flag's ground reaches further than its share
+---of the box) makes the team's next walls on that point stand pointDefence_wallStep further back.
+---@param action AAI_UnitAction
+---@param unitInfo AAI_UnitInfo
+---@param finished boolean
+constructAction_f.chainWire = function(action, unitInfo, finished)
+	---@cast unitInfo AAI_SquadInfo
+	local pointID = unitInfo.pdWallPoint
+	unitInfo.pdWallPoint = nil
+	local endWhy = AAI_ConstructAction.endWhy
+	if pointID and (endWhy == "timeout" or endWhy == "dropped") then
+		local teamIndex = TEUtils.TeamIndex(Squad_GetPlayerOwner(unitInfo.squad))
+		for i = 1, #AAI_C_MilitaryPoints do
+			local mp = AAI_C_MilitaryPoints[i]
+			if mp.entityID == pointID then
+				mp.pdWallBack = mp.pdWallBack or { 0.0, 0.0 }
+				mp.pdWallBack[teamIndex] = min((pointDefence_wallSteps - 1) * pointDefence_wallStep,
+					mp.pdWallBack[teamIndex] + pointDefence_wallStep)
+				break
+			end
+		end
+	end
+	local t = AAI_Personality.PointDefence_ChainTime
+	local followOn = AAI_ConstructAction.followOnEnd
+	if followOn == "unstarted" then finished = true elseif followOn then return end
+	if not finished or not pointID or t <= 0.0 then return end
+	unitInfo.pdChainPoint, unitInfo.pdChainUntil = pointID, World_GetGameTime() + t
+	unitInfo.pdChainFrom, unitInfo.pdChainLine = World_GetGameTime(), AAI_ConstructAction.endLine
+	unitInfo.pdChainLeft = nil
+	local teamIndex = TEUtils.TeamIndex(Squad_GetPlayerOwner(unitInfo.squad))
+	for i = 1, #AAI_C_MilitaryPoints do
+		local mp = AAI_C_MilitaryPoints[i]
+		if mp.entityID == pointID then
+			claim("wire", teamIndex, mp, unitInfo.squadID)
+			break
+		end
+	end
+end
+
+---A wall's wire whose order the game dropped (AAI_ConstructAction.endWhy "dropped": its builder stood) is taken up again
+---by the chain, so the builder reads it on its next update, and the team's wires on that point stand
+---pointDefence_fenceStep further out (pdWireOut), up to pointDefence_fenceReach: a line the game drops is not ordered
+---again as it was. One cut off with nothing built -- by an attack, or taken by another order (no endWhy) -- is taken up
+---again where it was, in what was left of the chain that ordered it (pdWireUntil): a fight pauses that
+---(AAI_C.PauseChain), so the builder wires the wall after it.
+---@param action AAI_UnitAction
+---@param unitInfo AAI_UnitInfo
+---@param finished boolean
+constructAction_f.wireDropped = function(action, unitInfo, finished)
+	---@cast unitInfo AAI_SquadInfo
+	local pointID, untilT = unitInfo.pdWirePoint, unitInfo.pdWireUntil
+	unitInfo.pdWirePoint, unitInfo.pdWireUntil = nil, nil
+	if finished or not pointID then return end
+	local why = AAI_ConstructAction.endWhy
+	local dropped = why == "dropped"
+	if not dropped and not ((why == nil or why == "attack") and (AAI_ConstructAction.endBuilt or 0) == 0) then return end
+	local teamIndex = TEUtils.TeamIndex(Squad_GetPlayerOwner(unitInfo.squad))
+	for i = 1, #AAI_C_MilitaryPoints do
+		local mp = AAI_C_MilitaryPoints[i]
+		if mp.entityID == pointID then
+			if dropped then
+				mp.pdWireOut = mp.pdWireOut or { 0.0, 0.0 }
+				mp.pdWireOut[teamIndex] = min(pointDefence_fenceReach, mp.pdWireOut[teamIndex] + pointDefence_fenceStep)
+			end
+			claim("wire", teamIndex, mp, unitInfo.squadID)
+			break
+		end
+	end
+	unitInfo.pdChainPoint = pointID
+	unitInfo.pdChainUntil = not dropped and untilT or World_GetGameTime() + AAI_Personality.PointDefence_ChainTime
+	unitInfo.pdChainLeft = nil
+end
+
+---Whether a chained builder (pdChainPoint) should stay where it is: its wall on that point is still the team's -- going
+---up, or finished and not yet handed to the world -- so there is no far side to wire yet. Its own wall, the segments
+---within pointDefence_chainLineReach of its order's line (pdChainLine), not any other: another engineer's abandoned
+---partial wall in the circle held the builder the whole chain, and the point's wall went unwired.
+---@param si AAI_SquadInfo
+---@return boolean
+constructAction_f.chainWaiting = function(si)
+	local pointID = si.pdChainPoint
+	if not pointID or (si.pdChainUntil or 0.0) <= World_GetGameTime() then return false end
+	local player = Squad_GetPlayerOwner(si.squad)
+	for i = 1, #AAI_C_MilitaryPoints do
+		local mp = AAI_C_MilitaryPoints[i]
+		if mp.entityID == pointID then
+			local flag = Entity_GetPosition(mp.entity)
+			local r = AAI_C.CaptureRadius(mp) or 10.0
+			local eg = EGroup_CreateIfNotFound("aai_chainWaiting")
+			World_GetEntitiesNearPoint(player, eg, flag, r, OT_Ally)
+			local line = si.pdChainLine
+			local a, b = line and line[1], line and line[2]
+			local going = false
+			for j = 1, EGroup_CountSpawned(eg) do
+				local e = EGroup_GetSpawnedEntityAt(eg, j)
+				if sandbagWallBPs[BP_GetName(Entity_GetBlueprint(e))] then
+					local p = Entity_GetPosition(e)
+					if a and b then
+						local dx, dz = b.x - a.x, b.z - a.z
+						local l2 = dx * dx + dz * dz
+						local s = l2 > eps and max(0.0, min(1.0, ((p.x - a.x) * dx + (p.z - a.z) * dz) / l2)) or 0.0
+						local ex, ez = p.x - (a.x + dx * s), p.z - (a.z + dz * s)
+						going = ex * ex + ez * ez <= pointDefence_chainLineReach * pointDefence_chainLineReach
+					else
+						going = World_DistanceSquaredPointToPoint(p, flag) <= r * r
+					end
+					if going then break end
+				end
+			end
+			EGroup_Clear(eg)
+			return going
+		end
+	end
+	return false
+end
+
+---A point wall's builder has the wall's wire ordered queued behind it (PointDefence_WireQueued), so nothing takes the
+---squad between the two: once the wall's first segment is up, its wire actions' reads run as the chain's would on the
+---finished wall, with the wall read from its order's line, and the first that passes lays its fence. Nil -- the chain
+---then runs once the wall stands, as before -- when none passes, the squad has no wire or the wire is not parallel;
+---a read refused for where the wire would stand (pointDefence_siteRefusals) leaves no chain to follow either. A fence
+---in front of the wall going up -- its span, a segment's half either way, over the wall's -- is left to the chain too
+---(logged `front`): the game drops a fence order against the team's own wall, whatever the build check said.
+---@type AAI_ConstructAction_FollowOn
+constructAction_f.queueWire = function(action, squadInfo, squadData)
+	local P = AAI_Personality
+	local pointID = squadInfo.pdWallPoint
+	if not (P.PointDefence_WireQueued and P.PointDefence_WireParallel) or not pointID or not squadInfo.oocActions then
+		return nil
+	end
+	local list = squadInfo.oocActions
+	-- The wall's first segment, up now: the rest follow it toward the order's far end.
+	local p1, p2 = squadData.pos1, squadData.pos2
+	local eg = EGroup_CreateIfNotFound("aai_queueWire")
+	World_GetEntitiesNearPoint(Squad_GetPlayerOwner(squadInfo.squad), eg, World_Pos((p1.x + p2.x) * 0.5, p1.y,
+		(p1.z + p2.z) * 0.5), World_DistancePointToPoint(p1, p2) * 0.5 + 3.0, OT_Player)
+	local first, firstD
+	for i = 1, EGroup_CountSpawned(eg) do
+		local e = EGroup_GetSpawnedEntityAt(eg, i)
+		if BP_GetName(Entity_GetBlueprint(e)) == action.bpName then
+			local p = Entity_GetPosition(e)
+			local d = min(World_DistanceSquaredPointToPoint(p, p1), World_DistanceSquaredPointToPoint(p, p2))
+			if not firstD or d < firstD then first, firstD = p, d end
+		end
+	end
+	EGroup_Clear(eg)
+	plannedWallRow.pointID, plannedWallRow.pos1, plannedWallRow.pos2, plannedWallRow.first = pointID, p1, p2, first
+	plannedWallRow.wallBP, plannedWallRow.refused = action.bpName, nil
+	plannedWall = plannedWallRow
+	squadInfo.pdChainOnly = true
+	local pbg, lines, wireAction
+	for i = 1, #list do
+		local wire = list[i]
+		---@cast wire AAI_ConstructAction
+		if wire.pointDefence == "wire" and wire:ValidateRequirement(squadInfo) then
+			local td = wire.tempData
+			if td and td.fenceA and td.fenceB then
+				pbg, lines, wireAction = wire.pbg, { { td.fenceA, td.fenceB } }, wire
+				if td.fenceC and td.fenceD then lines[2] = { td.fenceC, td.fenceD } end
+			end
+			break
+		end
+	end
+	if pbg and lines then
+		local dx, dz = p2.x - p1.x, p2.z - p1.z
+		local len = sqrt(dx * dx + dz * dz)
+		local row = TE_BPBox and TE_BPBox[BP_GetName(pbg)]
+		local half = (row and row[3] or pointDefence_wireSegment * 0.5) + pointDefence_segment * 0.5
+		if len > eps then
+			local ux, uz = dx / len, dz / len
+			for i = 1, #lines do
+				local a, b = lines[i][1], lines[i][2]
+				local ta, tb = (a.x - p1.x) * ux + (a.z - p1.z) * uz, (b.x - p1.x) * ux + (b.z - p1.z) * uz
+				if max(ta, tb) + half > 0.0 and min(ta, tb) - half < len then
+					---@cast wireAction AAI_ConstructAction
+					chainRefused(squadInfo.squad, wireAction, a, pointID, "front")
+					pbg, lines = nil, nil
+					break
+				end
+			end
+		end
+	end
+	squadInfo.pdChainOnly, plannedWall = nil, nil
+	if not pbg and pointDefence_siteRefusals[plannedWallRow.refused] then squadInfo.pdWallPoint = nil end
+	return pbg, lines
+end
+
+---A wall's wire laid as two stretches, either side of the flag: the second ordered queued behind the first
+---(constructAction_f.wire lays the first).
+---@type AAI_ConstructAction_FollowOn
+constructAction_f.wireRest = function(action, squadInfo, squadData)
+	local td = action.tempData
+	if td and td.fenceC and td.fenceD then return action.pbg--[[@as EntityPBG]], { { td.fenceC, td.fenceD } } end
+	return nil
+end
+
+---A queued wall wire (queueWire) not begun yet is called off when the enemy sees its builder or comes within
+---wire_enemyNear: the wire read's own checks, which would have refused it then.
+---@param action AAI_ConstructAction
+---@param squadInfo AAI_SquadInfo
+---@return string? reason seen, near
+constructAction_f.wireHold = function(action, squadInfo)
+	local squad = squadInfo.squad
+	local enemyTeamIndex = TEUtils.EnemyTeamIndex(TEUtils.TeamIndex(Squad_GetPlayerOwner(squad)))
+	if Player_CanSeeSquad(AAI_FirstPlayers[enemyTeamIndex], squad, false) then return "seen" end
+	if squadInfo.lastClosestEnemyDistance < wire_enemyNear then return "near" end
+	return nil
+end
+
+---@type AAI_ConstructActionBase_TargetFunc
+constructAction_f.sangar = function(action, unitInfo)
+	local pos, facing = constructAction_f.sandbagBase(action, unitInfo)
+	if pos and facing then
+		---@cast pos Position
+		return TEUtils.FindConstructPosition(Squad_GetPlayerOwner(unitInfo.squad), pos, action.pbg--[[@as EntityPBG]], 3.5+eps, 3.5, VAddMult(pos, facing, -0.5))
+	end
+end
+
+---@type AAI_ConstructActionBase_TargetFunc
+constructAction_f.sandbags = function(action, unitInfo)
+	local pos, facingDirection = constructAction_f.sandbagBase(action, unitInfo)
+	if pos and facingDirection then
+		---@cast pos Position
+		facingDirection = VRotate(facingDirection, 90.0 * toRad)
+		local P = AAI_Personality
+		local point = action.tempData and action.tempData.point
+		local lenMult
+		if point then
+			-- Two segments or three, the larger the likelier the more attack the point expects.
+			local need = point.defNeed and point.defNeed[TEUtils.TeamIndex(Squad_GetPlayerOwner(unitInfo.squad))] or 0.0
+			local small = max(0.0, P.PointDefence_SmallWeight)
+			local large = max(0.0, P.PointDefence_LargeWeight + P.PointDefence_LargeNeedWeight * min(1.0, max(0.0, need)))
+			local segments = (small + large > 0.0 and Rand(0, 999) < 1000.0 * large / (small + large)) and 3 or 2
+			lenMult = fenceOrderLength(segments, pointDefence_segment) * 0.5
+		else
+			lenMult = Rand(floor(P.Sandbag_LengthMin * 10.0 + 0.5), floor(P.Sandbag_LengthMax * 10.0 + 0.5)) * 0.05
+		end
+		return VAddMult(pos, facingDirection, -lenMult), VAddMult(pos, facingDirection, lenMult)
+	end
+end
+
+--#endregion Construct Action Filters
+
+local function AAI_C_Settings_Helpers_UpdateMapBoundsInfo()
+	local minX, minZ, maxX, maxZ = TEUtils.GetWorldInteractableCoordBounds()
+	interactableHalfWidth     = max(abs(minX), abs(maxX))
+	interactableHalfHeight    = max(abs(minZ), abs(maxZ))
+	interactableWidth         = interactableHalfWidth  * 2.0
+	interactableHeight        = interactableHalfHeight * 2.0
+
+	maxDistSq = interactableWidth^2 + interactableHeight^2
+	maxDist = sqrt(maxDistSq)
+	maxDistDiv = 1.0 / maxDist
+end
+
+function AAI_C_Settings_Helpers_OnGameRestore()
+	AAI_C_Settings_Helpers_UpdateMapBoundsInfo()
+end
+
+function AAI_C_Settings_Helpers_OnInit()
+	AAI_C_Settings_Helpers_UpdateMapBoundsInfo()
+end

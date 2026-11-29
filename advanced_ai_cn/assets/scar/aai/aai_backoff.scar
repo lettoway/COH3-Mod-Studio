@@ -1,0 +1,1073 @@
+-- Backing off from a vehicle the squad cannot fight (docs/context/aai.md, *Backing off from a
+-- vehicle*). One decision for an infantry squad in the reach of a seen enemy vehicle whose own weapon
+-- kills infantry in an area (Backoff_Vehicles), or of armour when the squad carries no anti-tank
+-- weapon. Staying and leaving are counted in one currency, a squad's worth (AAI_POI.SquadCost):
+-- staying costs this squad's worth times the share of its health the vehicle takes over
+-- Backoff_Horizon, and buys each foe's worth times the share of it this squad and the friends
+-- fighting beside it kill in that time, times this squad's share of that fire. Backing off wins
+-- unless staying buys Backoff_StayMargin times what it costs. The way out is the draw-in point when a
+-- set-up friendly anti-tank gun covers the squad (AAI_C.DrawIn), else out of the vehicle's reach --
+-- sideways in a push, so the push keeps its ground. A squad in close quarters (Backoff_CloseQuarters)
+-- never backs off: it fights the close fight through, and the retreat alone decides whether it goes home.
+
+AAI_Backoff = { __skipsave = true }
+
+local max = math.max
+local min = math.min
+local sqrt = math.sqrt
+local floor = math.floor
+local cos = math.cos
+local sin = math.sin
+local atan = math.atan
+local pi = math.pi
+local eps = 0.0001
+
+-- Scratch for one decision, overwritten from index 1 each call.
+local th_v, th_bp, th_pos, th_d, th_range, th_reach = {}, {}, {}, {}, {}, {}
+local th_onMe, th_onOther, th_armour = {}, {}, {}
+-- th_tgt: the vehicle's target's squad id; th_n: the team's squads in its reach; th_side: its side, or
+-- nil unpriced; th_walk: the range the walk out and the memory start from.
+local th_tgt, th_n, th_side, th_walk = {}, {}, {}, {}
+local bo_group, bo_solo = {}, {}
+---@type Squad[]
+local bo_near = {}
+---@type table<integer, boolean>
+local bo_mine = {}
+local bo_marked = {}
+---@type table<integer, boolean>
+local bo_seen = {}
+-- The squad's own fight's foes on foot (infantry, team weapons), by id, and the ids marked, for the close-quarters read.
+---@type table<integer, boolean>
+local bo_cqFoe = {}
+---@type integer[]
+local bo_cqIds = {}
+-- Per team, its calls for an answer to a vehicle, rebuilt once a game-time instant (AAI_Backoff.Calls).
+local bo_calls = { {}, {} }
+-- AAI_Backoff.Calls' scratch: the enemy's believed armour.
+local bo_armor = {}
+-- The snare abilities' blueprints by name, looked up once.
+---@type table<string, AbilityPBG>
+local bo_snareBP = {}
+
+---What a vehicle does to a squad per second at `d` with all its fire on it: the baked table's direct
+---rate, and its area damage -- for a vehicle on Backoff_Vehicles the larger of Backoff_AreaHits of its
+---round's damage and its blast (AAI_DPS.BlastAt, the whole of a lobbed weapon's damage); for armour its own
+---row's blast, Backoff_ArmorBlast only for a row the bake gave none -- under the squad's cover as the
+---vehicle's own row takes it.
+---@param vSide AAI_DPS_Side
+---@param me AAI_DPS_Side
+---@param d number
+---@param listed boolean on Backoff_Vehicles
+---@param armour boolean
+---@return number
+function AAI_Backoff.Rate(vSide, me, d, listed, armour)
+	local P = AAI_Personality
+	local row = vSide.row
+	local area = 0.0
+	if listed then
+		area = max(AAI_DPS.At(row.dmg, d, row.rmax, row.rmax) * P.Backoff_AreaHits, AAI_DPS.BlastAt(row, d))
+	elseif armour and d < row.rmax then
+		area = (row.bo6 or row.bo) and AAI_DPS.BlastAt(row, d) or P.Backoff_ArmorBlast
+	end
+	local cover = me.cover or 0
+	if area > 0.0 and cover > 0 then
+		local cv = (cover == 1 and row.cvl) or (cover == 2 and row.cvh) or row.cvg
+		-- The bake writes 1 at grid points past the range, so between the last one inside it and the
+		-- range itself an interpolated read loses the cover: read it at that last point instead.
+		local grid = AAI_DPS_Data.grid
+		local step = grid[2] - grid[1]
+		local last = min(grid[#grid], grid[1] + floor(max(0.0, (row.rmax or 0.0) - grid[1]) / step) * step)
+		area = area * AAI_DPS.At(cv, min(d, last), 1e9)
+	end
+	return AAI_DPS.Damage(vSide, me, d) + area
+end
+
+---The share of a vehicle's fire this squad takes, the way AAI_DPS.Fight spreads it: what it keeps on
+---its target when that is this squad, the rest shared over the others in its reach when it is another,
+---evenly when it has none.
+---@param onMe boolean
+---@param onOther boolean
+---@param n integer the team's squads in its reach, this one included
+---@return number
+function AAI_Backoff.Share(onMe, onOther, n)
+	if n <= 1 then return 1.0 end
+	local keep = AAI_DPS.KeepShare()
+	if onMe then return keep end
+	if onOther then return (1.0 - keep) / (n - 1) end
+	return 1.0 / n
+end
+
+---What `damage` hitpoints cost a squad of `value` with `hp` left: its worth times the share of its
+---health lost, all of it once the damage kills it.
+---@param value number
+---@param hp number
+---@param damage number
+---@return number
+function AAI_Backoff.Loss(value, hp, damage)
+	return value * min(1.0, damage / max(eps, hp))
+end
+
+---What staying `secs` buys: each foe's `value` times the share of it the whole group kills in that
+---time, counted as Loss counts this squad's side, times this squad's share of the damage on it.
+---`ours[1]` is the squad; both lists are AAI_DPS.Fight's entries, `theirs` with `value` added, and on a
+---vehicle the group's snare throws at it, `snare` hitpoints, `snareMine` of them this squad's.
+---@param ours { side: AAI_DPS_Side, pos: Position, target: integer? }[]
+---@param theirs { side: AAI_DPS_Side, pos: Position, value: number, incoming: number?, snare: number?, snareMine: number? }[]
+---@param secs number
+---@return number buys
+---@return integer? top the foe that buys most
+---@return number topBuys
+---@return number all what the whole group's fire kills, unshared
+function AAI_Backoff.Buys(ours, theirs, secs)
+	local n = #theirs
+	if n == 0 or #ours == 0 then return 0.0, nil, 0.0, 0.0 end
+	AAI_DPS.Fight(ours, theirs)
+	for j = 1, n do bo_group[j] = theirs[j].incoming or 0.0 end
+	bo_solo[1] = ours[1]
+	AAI_DPS.Fight(bo_solo, theirs)
+	bo_solo[1] = nil
+	local total, top, topBuys, all = 0.0, nil, 0.0, 0.0
+	for j = 1, n do
+		local g = bo_group[j]
+		local e = theirs[j]
+		local sn = e.snare or 0.0
+		if g > eps or sn > 0.0 then
+			local whole, b
+			if sn > 0.0 then
+				local dealt = g * secs + sn
+				whole = AAI_Backoff.Loss(e.value, e.side.hp, dealt)
+				b = whole * ((e.incoming or 0.0) * secs + (e.snareMine or 0.0)) / dealt
+			else
+				whole = AAI_Backoff.Loss(e.value, e.side.hp, g * secs)
+				b = whole * (e.incoming or 0.0) / g
+			end
+			total, all = total + b, all + whole
+			if b > topBuys then top, topBuys = j, b end
+		end
+		bo_group[j] = nil
+	end
+	return total, top, topBuys, all
+end
+
+---Where a squad at (px, pz) leaves a vehicle's reach: the point on the circle of radius `r` round the
+---vehicle, searched in `dirs` directions from straight away, that costs least -- the walk, plus
+---`hold` times the ground given up along (ux, uz), a push's way forward. With `hold` 0 that is
+---straight away.
+---@param px number
+---@param pz number
+---@param vx number
+---@param vz number
+---@param r number
+---@param ux number
+---@param uz number
+---@param hold number
+---@param dirs integer
+---@return number x
+---@return number z
+function AAI_Backoff.Way(px, pz, vx, vz, r, ux, uz, hold, dirs)
+	local ax, az = px - vx, pz - vz
+	if ax * ax + az * az < eps then ax, az = 1.0, 0.0 end
+	local a0 = atan(az, ax)
+	local bx, bz, best = vx + ax, vz + az, nil
+	for k = 0, max(1, dirs) - 1 do
+		local a = a0 + 2.0 * pi * k / max(1, dirs)
+		local cx, cz = vx + cos(a) * r, vz + sin(a) * r
+		local wx, wz = cx - px, cz - pz
+		local c = sqrt(wx * wx + wz * wz)
+		if hold > 0.0 then c = c + hold * max(0.0, -(wx * ux + wz * uz)) end
+		if not best or c < best then bx, bz, best = cx, cz, c end
+	end
+	return bx, bz
+end
+
+---A foe of the fights beside the squad, as the team last saw it: its health and place from the fight
+---list while it is out of sight.
+---@param fo AAI_Help_Foe
+---@param player Player
+---@return table?
+local function bo_foe(fo, player)
+	local fs = Squad_FromID(fo.id)
+	local side = AAI_DPS.Side(fs, BP_GetName(Squad_GetBlueprint(fs)))
+	if not side then return nil end
+	local p = Squad_GetPosition(fs)
+	if not AAI_D.CanSeeSquad(player, fs) then
+		side.hp = fo.hp * side.row.hp
+		if fo.x then p = World_Pos(fo.x, p.y, fo.z) end
+	end
+	return { side = side, pos = p, squad = fs, value = AAI_POI.SquadCost(fs) }
+end
+
+---The distance to the nearest enemy squad on foot the team sees within `r` of `pos`, retreating and
+---wounded squads aside; nil with none.
+---@param pos Position
+---@param player Player
+---@param r number
+---@return number?
+local function bo_nearFoot(pos, player, r)
+	local sg = SGroup_CreateIfNotFound("aai_backoff_cq")
+	World_GetSquadsNearPoint(player, sg, pos, r, OT_Enemy)
+	local best = nil
+	for i = 1, SGroup_CountSpawned(sg) do
+		local s = SGroup_GetSpawnedSquadAt(sg, i)
+		if not TEUtils.IsSquadVehicle(s) and not Squad_IsRetreating(s) and not Squad_IsCasualty(s)
+				and AAI_D.CanSeeSquad(player, s) then
+			local d = World_DistancePointToPoint(pos, Squad_GetPosition(s))
+			if d <= r and (not best or d < best) then best = d end
+		end
+	end
+	return best
+end
+
+---Where a squad in a push is going: its own aim on the push's front, else the push's.
+---@param squadInfo AAI_SquadInfo
+---@param pos Position
+---@return number ux
+---@return number uz
+---@return boolean pushing
+local function bo_pushWay(squadInfo, pos)
+	if not squadInfo.breakthrough then return 0.0, 0.0, false end
+	local tx, tz = squadInfo.pushAimX, squadInfo.pushAimZ
+	if not tx then
+		local e = AAI_C_Var and AAI_C_Var.breakthroughEnemyPos
+		if not e then return 0.0, 0.0, false end
+		tx, tz = e.x, e.z
+	end
+	local dx, dz = tx - pos.x, tz - pos.z
+	local l = sqrt(dx * dx + dz * dz)
+	if l < eps then return 0.0, 0.0, false end
+	return dx / l, dz / l, true
+end
+
+---Forgets the vehicle the squad last backed off from.
+---@param squadInfo AAI_SquadInfo
+function AAI_Backoff.Forget(squadInfo)
+	squadInfo.boVid, squadInfo.boX, squadInfo.boY, squadInfo.boZ = nil, nil, nil, nil
+	squadInfo.boR, squadInfo.boArm, squadInfo.boT, squadInfo.boUntil = nil, nil, nil, nil
+	squadInfo.boRetreat = nil
+end
+
+---Brings the remembered vehicle up to date: its place while the team sees it, where it was last seen
+---while not. A memory a retreat stamped starts its Backoff_Remember when the squad is back in action.
+---Forgotten once that time is up, when the vehicle is gone or retreating, when the squad has come by a
+---weapon that fights armour it backed off from as armour, when its last seen place is in sight and it
+---is not there, once it has been out of sight as long as the danger layer keeps unseen armour, or once
+---the team's call for it is answered (AAI_Backoff.Calls).
+---@param squadInfo AAI_SquadInfo
+---@param player Player
+---@param time number
+---@return string? why forgotten: "time", "gone", "retreat", "at", "seen", "lost" or "answered"
+function AAI_Backoff.Recall(squadInfo, player, time)
+	local id = squadInfo.boVid
+	if not id then return nil end
+	if squadInfo.boRetreat then
+		squadInfo.boRetreat = nil
+		squadInfo.boUntil = time + AAI_Personality.Backoff_Remember
+	end
+	local why = nil
+	if time > squadInfo.boUntil then
+		why = "time"
+	elseif not Squad_IsValid(id) then
+		why = "gone"
+	else
+		local v = Squad_FromID(id)
+		if Squad_IsRetreating(v) then
+			why = "retreat"
+		elseif squadInfo.boArm then
+			local own = AAI_D_Var.SquadWeightsCur[squadInfo.squadID]
+			if own and (own[AAI_D_WeightType.AntiTank] or 0.0) >= AAI_Personality.DrawIn_OwnAntiTankMax then why = "at" end
+		end
+		if not why then
+			if AAI_D.CanSeeSquad(player, v) then
+				local p = Squad_GetPosition(v)
+				squadInfo.boX, squadInfo.boY, squadInfo.boZ, squadInfo.boT = p.x, p.y, p.z, time
+			elseif Player_CanSeePosition(player, World_Pos(squadInfo.boX, squadInfo.boY, squadInfo.boZ)) then
+				why = "seen"
+			elseif time - squadInfo.boT > AAI_Personality.Danger_ArmorMemory then
+				why = "lost"
+			end
+		end
+		if not why then
+			local c = AAI_Backoff.Calls(TEUtils.TeamIndex(player))
+			for k = 1, #c do
+				if c[k].id == id then
+					if c[k].answer >= 1.0 then why = "answered" end
+					break
+				end
+			end
+		end
+	end
+	if why then AAI_Backoff.Forget(squadInfo) end
+	return why
+end
+
+---Whether a place is banned to a squad that backed off from a vehicle: 0 inside that vehicle's reach,
+---where the walk would end in the next back-off; 1 outside it or with nothing remembered.
+---@param squadInfo AAI_SquadInfo?
+---@param x number
+---@param z number
+---@return number
+function AAI_Backoff.Keep(squadInfo, x, z)
+	local r = squadInfo and squadInfo.boR
+	if not r then return 1.0 end
+	local dx, dz = x - squadInfo.boX, z - squadInfo.boZ
+	if dx * dx + dz * dz >= r * r then return 1.0 end
+	return 0.0
+end
+
+---Keep for a straight walk from (x0, z0) to (x1, z1): the walk counts as inside once any of it
+---passes through the reach -- by where it ends when it starts inside, so a way out stays open.
+---@param squadInfo AAI_SquadInfo?
+---@param x0 number
+---@param z0 number
+---@param x1 number
+---@param z1 number
+---@return number
+function AAI_Backoff.VehicleKeepWalk(squadInfo, x0, z0, x1, z1)
+	local r = squadInfo and squadInfo.boR
+	if not r then return 1.0 end
+	local vx, vz = squadInfo.boX, squadInfo.boZ
+	if (x0 - vx) ^ 2 + (z0 - vz) ^ 2 < r * r then return AAI_Backoff.Keep(squadInfo, x1, z1) end
+	local wx, wz = x1 - x0, z1 - z0
+	local l2 = wx * wx + wz * wz
+	local t = l2 > eps and max(0.0, min(1.0, ((vx - x0) * wx + (vz - z0) * wz) / l2)) or 0.0
+	local dx, dz = x0 + wx * t - vx, z0 + wz * t - vz
+	if dx * dx + dz * dz >= r * r then return 1.0 end
+	return 0.0
+end
+
+---Whether the squad remembers a vehicle it backed out of (boR). Guns are the team's (AAI_Tasking.StaticFire).
+---@param squadInfo AAI_SquadInfo?
+---@return boolean
+function AAI_Backoff.Remembers(squadInfo)
+	return squadInfo ~= nil and squadInfo.boR ~= nil
+end
+
+---What a place reached by a straight walk from (x0, z0) to (x1, z1) is worth to a squad that backed out
+---of a vehicle, 0..1 (VehicleKeepWalk).
+---@param squadInfo AAI_SquadInfo?
+---@param x0 number
+---@param z0 number
+---@param x1 number
+---@param z1 number
+---@return number
+function AAI_Backoff.KeepWalk(squadInfo, x0, z0, x1, z1)
+	if not squadInfo then return 1.0 end
+	return squadInfo.boR and AAI_Backoff.VehicleKeepWalk(squadInfo, x0, z0, x1, z1) or 1.0
+end
+
+---How well squad side `a` answers vehicle side `v` on its own: the odds it wins their exchange where both
+---reach, at the shorter of their ranges -- a vehicle closes on what outranges it -- W / (1 + W) for
+---AAI_DPS.Exchange's W: near 0 for riflemen against a tank, high for them against a light vehicle they can hurt.
+---@param a AAI_DPS_Side
+---@param v AAI_DPS_Side
+---@return number
+function AAI_Backoff.Odds(a, v)
+	local d = max(1.0, min(a.row.rmax or 0.0, v.row.rmax or 0.0) - 1.0)
+	local w = AAI_DPS.Exchange(a, v, d)
+	return w / (1.0 + w)
+end
+
+---What a squad's own snare does a vehicle `d` away over a back-off's weighing: the hardest throw among
+---its snare abilities (AAI_SnareData) it can cast on the vehicle now, in full to its reach plus
+---VehicleControl_SnareStandReach -- about as far as the cast looks for a vehicle -- and gone over
+---VehicleControl_SnareStaticFade past that: the squad does not walk out to one that keeps its distance.
+---0 with none ready.
+---@param squad Squad
+---@param bpName string
+---@param vehicle Squad
+---@param d number
+---@return number hitpoints
+function AAI_Backoff.OwnSnare(squad, bpName, vehicle, d)
+	local data = AAI_SnareData
+	local list = data and data.squads[bpName]
+	if not list then return 0.0 end
+	local S = AAI_D_Settings
+	local closing = AAI_Personality.VehicleControl_SnareStandReach
+	local best = 0.0
+	for i = 1, #list do
+		local name = list[i]
+		local a = data.abilities[name]
+		if a then
+			local dmg = (a.dmg or S.Snare_DefaultDamage) * AAI_Snare.ReachShare(d, (a.reach or S.Snare_Range) + closing, true, 0.0)
+			if dmg > best then
+				local bp = bo_snareBP[name]
+				if not bp then
+					bp = BP_GetAbilityBlueprint(name)
+					bo_snareBP[name] = bp
+				end
+				if Squad_CanCastAbilityOnSquad(squad, bp, vehicle) then best = dmg end
+			end
+		end
+	end
+	return best
+end
+
+---The team's calls for an answer to a vehicle: one for each vehicle a squad of the team remembers backing
+---off from, and for each enemy vehicle believed in a body a line of the team stands against with its armour
+---unanswered (the line's `armorCall`), at its believed place, with its side and `answer`, the odds of the team's
+---squads within Tasking_ATArmorRadius of it summed (AAI_Backoff.Odds). At 1 or more -- a won exchange's worth --
+---it is answered: it draws nothing and the squads that remember it forget it. Built once a game-time instant.
+---@param teamIndex integer
+---@return { id: integer, x: number, z: number, armor: number, side: AAI_DPS_Side?, answer: number }[]
+function AAI_Backoff.Calls(teamIndex)
+	local c = bo_calls[teamIndex]
+	local now = World_GetGameTime()
+	if c.t == now then return c end
+	c.t = now
+	local n = 0
+	local player = nil
+	AAI_C.ForEachSquadInfo(function(si)
+		local id = si.boVid
+		if not id or not si.boR or not Squad_IsValid(si.squadID) or not Squad_IsValid(id) then return end
+		local owner = Squad_GetPlayerOwner(si.squad)
+		if TEUtils.TeamIndex(owner) ~= teamIndex then return end
+		for k = 1, n do
+			if c[k].id == id then return end
+		end
+		player = player or owner
+		n = n + 1
+		local e = c[n] or {}
+		c[n] = e
+		e.id, e.x, e.z = id, si.boX, si.boZ
+	end)
+	local lines = AAI_C_Var and AAI_C_Var.formation and AAI_C_Var.formation[teamIndex]
+	for i = 1, lines and #lines or 0 do
+		local call = lines[i].armorCall
+		if call then
+			local units = AAI_POI.ArmorUnits(bo_armor, TEUtils.EnemyTeamIndex(teamIndex))
+			local r2 = (call.r + 1.0) ^ 2
+			for j = 1, #units do
+				local a = units[j]
+				if (a.x - call.x) ^ 2 + (a.z - call.z) ^ 2 <= r2 and Squad_IsValid(a.id) then
+					local dup = false
+					for k = 1, n do
+						if c[k].id == a.id then dup = true break end
+					end
+					if not dup then
+						n = n + 1
+						local e = c[n] or {}
+						c[n] = e
+						e.id, e.x, e.z = a.id, a.x, a.z
+					end
+				end
+			end
+			if not player then
+				for p = 1, World_GetPlayerCount() do
+					local pl = World_GetPlayerAt(p)
+					if TEUtils.TeamIndex(pl) == teamIndex then player = pl break end
+				end
+			end
+		end
+	end
+	for k = n + 1, #c do c[k] = nil end
+	if n == 0 then return c end
+	local P = AAI_Personality
+	local trusted = AAI_DPS.Trusted()
+	local sg = SGroup_CreateIfNotFound("aai_backoff_call")
+	for k = 1, n do
+		local e = c[k]
+		local v = Squad_FromID(e.id)
+		local w = AAI_D_Var.SquadWeightsCur[e.id]
+		e.armor = w and w[AAI_D_WeightType.Armor] or 0.0
+		e.side = trusted and AAI_DPS.Side(v, BP_GetName(Squad_GetBlueprint(v))) or nil
+		e.answer = 0.0
+		if e.side then
+			World_GetSquadsNearPoint(player, sg, World_Pos(e.x, 0.0, e.z), P.Tasking_ATArmorRadius, OT_Ally)
+			for i = 1, SGroup_CountSpawned(sg) do
+				local s = SGroup_GetSpawnedSquadAt(sg, i)
+				if not Squad_IsRetreating(s) then
+					local side = AAI_DPS.Side(s, BP_GetName(Squad_GetBlueprint(s)))
+					if side then e.answer = e.answer + AAI_Backoff.Odds(side, e.side) end
+				end
+			end
+		end
+	end
+	return c
+end
+
+---The Armor weight of the team's unanswered calls within `radius` of (x, z), for the anti-tank lanes.
+---@param teamIndex integer
+---@param x number
+---@param z number
+---@param radius number
+---@return number
+function AAI_Backoff.CallArmor(teamIndex, x, z, radius)
+	local c = AAI_Backoff.Calls(teamIndex)
+	local sum, r2 = 0.0, radius * radius
+	for k = 1, #c do
+		local e = c[k]
+		if e.answer < 1.0 and (e.x - x) ^ 2 + (e.z - z) ^ 2 <= r2 then sum = sum + e.armor end
+	end
+	return sum
+end
+
+---The vehicles a squad cannot fight that have it in reach, written into the th_ arrays from index 1:
+---every one the team sees within Backoff_Scan whose own weapon is on Backoff_Vehicles, or an armoured
+---vehicle when the squad carries no anti-tank weapon, with the squad inside its range and Backoff_Margin,
+---Backoff_TargetedMargin once it has picked the squad.
+---@param squadInfo AAI_SquadInfo
+---@param pos Position
+---@param player Player
+---@return integer n
+---@return number cost
+local function bo_scan(squadInfo, pos, player)
+	local P = AAI_Personality
+	local list = P.Backoff_Vehicles
+	local W = AAI_D_WeightType
+	local weights = AAI_D_Var.SquadWeightsCur
+	local own = weights[squadInfo.squadID]
+	local armourToo = not own or (own[W.AntiTank] or 0.0) < P.DrawIn_OwnAntiTankMax
+	local sg = SGroup_CreateIfNotFound("aai_backoff")
+	World_GetSquadsNearPoint(player, sg, pos, P.Backoff_Scan, OT_Enemy)
+	local cost = 0.02
+	local n = 0
+	local tg = nil
+	for i = 1, SGroup_CountSpawned(sg) do
+		local v = SGroup_GetSpawnedSquadAt(sg, i)
+		local bp = BP_GetName(Squad_GetBlueprint(v))
+		local range = list[bp]
+		local armour = false
+		if not range and armourToo then
+			local w = weights[Squad_GetID(v)]
+			-- An AT emplacement carries an Armor weight too, but it never drives at the squad.
+			if w and (w[W.Armor] or 0.0) >= P.DrawIn_MinArmor and TEUtils.IsSquadVehicle(v) then
+				armour = true
+				range = Squad_GetEffectiveMaxWeaponRange(v)
+			end
+		end
+		if range and range > 1.0 and not Squad_IsRetreating(v) and AAI_D.CanSeeSquad(player, v) then
+			local vp = Squad_GetPosition(v)
+			local d = World_DistancePointToPoint(pos, vp)
+			if d < range + P.Backoff_TargetedMargin then
+				tg = tg or SGroup_CreateIfNotFound("aai_backoff_tg")
+				Squad_GetAttackTargets(v, tg)
+				cost = cost + 0.005
+				local onMe = SGroup_ContainsSquad(tg, squadInfo.squadID, false)
+				local reach = range + (onMe and P.Backoff_TargetedMargin or P.Backoff_Margin)
+				if d < reach then
+					n = n + 1
+					th_v[n], th_bp[n], th_pos[n], th_d[n], th_range[n], th_reach[n] = v, bp, vp, d, range, reach
+					th_onMe[n], th_onOther[n], th_armour[n] = onMe, not onMe and SGroup_CountSpawned(tg) > 0, armour
+					th_tgt[n] = SGroup_CountSpawned(tg) > 0 and Squad_GetID(SGroup_GetSpawnedSquadAt(tg, 1)) or nil
+					th_walk[n] = (armour and P.Backoff_ReachFromTable) and AAI_ATPos.Reach(v, bp) or range
+				end
+			end
+		end
+	end
+	return n, cost
+end
+
+---Stamps the scan's k-th vehicle as the one the squad remembers, banned for Backoff_Remember from
+---`time`, or from the end of its retreat when `retreat` is set.
+---@param squadInfo AAI_SquadInfo
+---@param k integer
+---@param time number
+---@param retreat boolean?
+local function bo_stamp(squadInfo, k, time, retreat)
+	local p = th_pos[k]
+	squadInfo.boVid = Squad_GetID(th_v[k])
+	squadInfo.boX, squadInfo.boY, squadInfo.boZ = p.x, p.y, p.z
+	squadInfo.boR = th_walk[k] + AAI_Personality.Backoff_Margin
+	squadInfo.boArm = th_armour[k]
+	squadInfo.boT = time
+	squadInfo.boUntil = time + AAI_Personality.Backoff_Remember
+	squadInfo.boRetreat = retreat or nil
+end
+
+---A pullback, a line's back-out or a retreat with a vehicle the squad cannot fight in reach: the
+---nearest such vehicle is remembered as a back-off's is, so the squad is not tasked straight back
+---under it. `src` goes on the squad's row when the recorder has one.
+---@param squadInfo AAI_SquadInfo
+---@param time number
+---@param src string "pullback", "line" or "retreat"
+---@return number cost
+function AAI_Backoff.Remember(squadInfo, time, src)
+	local P = AAI_Personality
+	if not P.Backoff_Vehicles or P.Backoff_Margin < 0.0 or squadInfo.ucSetting then return 0.0 end
+	local squad = squadInfo.squad
+	if TEUtils.IsSquadVehicle(squad) then return 0.0 end
+	local n, cost = bo_scan(squadInfo, Squad_GetPosition(squad), Squad_GetPlayerOwner(squad))
+	if n == 0 then return cost end
+	local k = 1
+	for i = 2, n do
+		if th_d[i] < th_d[k] then k = i end
+	end
+	bo_stamp(squadInfo, k, time, src == "retreat")
+	local log = AAI_CombatLog
+	if log and log.sq == squadInfo.squadID then
+		log.bo_mem, log.bo_src = squadInfo.boVid, src
+	end
+	return cost
+end
+
+---Green cover against a vehicle within Backoff_CoverRadius: the cover map's cells worth Backoff_CoverMin
+---against it that lie no nearer it than the squad stands, each charged its walk as the fallback search
+---charges it, settled by the fine search. nil when there is none or the map is not ready.
+---@param pos Position
+---@param vPos Position
+---@param player Player
+---@param squad Squad
+---@return Position?
+local function bo_coverSpot(pos, vPos, player, squad)
+	local P = AAI_Personality
+	if not AAI_CoverMap.Ready() then return nil end
+	local hold = AAI_CoverSearchParams_hold
+	local stay = hold.stayTime or 20.0
+	local walkPer = (hold.walkExposure or 1.0) / P.DPS_InfantrySpeed
+	local teamIndex = TEUtils.TeamIndex(player)
+	local dx0, dz0 = pos.x - vPos.x, pos.z - vPos.z
+	local dNow = sqrt(dx0 * dx0 + dz0 * dz0)
+	local minCover = P.Backoff_CoverMin
+	local x, z = AAI_CoverMap.Best(pos.x, pos.z, P.Backoff_CoverRadius, minCover, function(cx, cz, v, d, k)
+		local dx, dz = cx - vPos.x, cz - vPos.z
+		if sqrt(dx * dx + dz * dz) < dNow then return 0.0 end
+		if AAI_C.AvoidExit(teamIndex, cx, cz) then return 0.0 end
+		local va = AAI_CoverMap.ValueAgainst(k, cx, cz, vPos.x, vPos.z, hold)
+		if va < minCover then return 0.0 end
+		return va * stay / (stay + walkPer * d)
+	end, teamIndex)
+	if not x or not z then return nil end
+	local spot = GetBestCoverPosition(World_Pos(x, pos.y, z), P.CoverMap_FinishRadius, vPos, player, squad, hold)
+	return spot
+end
+
+---The decision for one squad in its update, ahead of the wait after an order: nothing when no vehicle
+---it cannot fight has it in reach; otherwise it weighs staying against leaving and leaves when leaving
+---wins. `log` is the recorder's row for the squad, or nil. A squad that leaves remembers the vehicle
+---(AAI_Backoff.Keep) until Backoff_Remember is up, it is gone, or a weighing with it in reach says stay.
+---@param squadInfo AAI_SquadInfo
+---@param pos Position
+---@param time number
+---@param log table?
+---@return boolean moved
+---@return number cost
+function AAI_Backoff.Decide(squadInfo, pos, time, log)
+	local P = AAI_Personality
+	local list = P.Backoff_Vehicles
+	if not list or P.Backoff_Margin < 0.0 then return false, 0.0 end
+	local squad = squadInfo.squad
+	local player = Squad_GetPlayerOwner(squad)
+	if squadInfo.boVid then
+		local why = AAI_Backoff.Recall(squadInfo, player, time)
+		if log then
+			log.bo_rel = why
+			log.bo_mem = squadInfo.boVid
+		end
+	end
+	if Squad_IsInHoldEntity(squad) or Squad_IsInHoldSquad(squad) then return false, 0.0 end
+	local n, cost = bo_scan(squadInfo, pos, player)
+	if n == 0 then return false, cost end
+
+	-- What staying costs: every vehicle in reach, closing to its range if it is not there yet.
+	local value = AAI_POI.SquadCost(squad)
+	local me = AAI_DPS.Trusted() and AAI_DPS.Side(squad, squadInfo.bpName) or nil
+	local sgA = SGroup_CreateIfNotFound("aai_backoff_ally")
+	local groupW = P.Backoff_GroupWeigh
+	local lock = squadInfo.lockStatus
+	if lock == AAI_LockStatus.Formation or lock == AAI_LockStatus.Breakthrough then
+		groupW = max(groupW, P.Backoff_GroupWeighLine)
+	end
+	local gather = me ~= nil and groupW > 0.0 and P.Backoff_GroupReach
+	local nNear = 0
+	local pace = AAI_POI.SquadSpeed(squad)
+	if Squad_IsSuppressed(squad) or Squad_IsPinned(squad) then pace = pace * P.Backoff_SuppressedPace end
+	local walk = 0.0
+	local meOpen = (me and P.Backoff_WalkWeight > 0.0)
+		and { row = me.row, hp = me.hp, cover = 0, moving = true, state = me.state, strength = me.strength, vet = me.vet } or nil
+	local damage, rate, main, mainDamage = 0.0, 0.0, 1, -1.0
+	for k = 1, n do
+		World_GetSquadsNearPoint(player, sgA, th_pos[k], th_reach[k], OT_Ally)
+		local near = SGroup_CountSpawned(sgA)
+		th_n[k] = max(1, near)
+		if gather then
+			for i = 1, near do
+				nNear = nNear + 1
+				bo_near[nNear] = SGroup_GetSpawnedSquadAt(sgA, i)
+			end
+		end
+		local share = AAI_Backoff.Share(th_onMe[k], th_onOther[k], th_n[k])
+		local secs, dHit = P.Backoff_Horizon, th_d[k]
+		if dHit > th_range[k] then
+			secs = max(0.0, secs - (dHit - th_range[k]) / max(eps, AAI_POI.SquadSpeed(th_v[k])))
+			dHit = th_range[k]
+		end
+		-- The table reads nothing at a weapon's range itself; a vehicle that closes fires from just inside it.
+		dHit = max(0.0, min(dHit, th_range[k] - 1.0))
+		local vSide = me and AAI_DPS.Side(th_v[k], th_bp[k]) or nil
+		th_side[k] = vSide
+		local listed = list[th_bp[k]] ~= nil
+		local r = vSide and AAI_Backoff.Rate(vSide, me, dHit, listed, th_armour[k]) * share or 0.0
+		rate = rate + r
+		damage = damage + r * secs
+		if r * secs > mainDamage then main, mainDamage = k, r * secs end
+		cost = cost + 0.01
+		if meOpen and vSide then
+			local rmax = vSide.row.rmax or 0.0
+			local t = min(secs, max(0.0, rmax - th_d[k]) / max(eps, pace))
+			if t > 0.0 then
+				local dMid = max(0.0, min(0.5 * (th_d[k] + rmax), rmax - 1.0))
+				walk = walk + AAI_Backoff.Rate(vSide, meOpen, dMid, listed, th_armour[k]) * share * t
+				cost = cost + 0.005
+			end
+		end
+	end
+	-- With nothing to price it by, the squad has no reason to stay: its whole worth.
+	local loss = me and AAI_Backoff.Loss(value, me.hp, damage) or value
+
+	-- What staying buys: the foes of this squad's fight and of the friends fighting within
+	-- Assault_DpsFightRadius of it (the team's fight list), and the vehicles themselves.
+	local buys, top, topBuys, all, no, nt = 0.0, nil, 0.0, 0.0, 0, 0
+	local snMine = 0.0
+	local ours, theirs = nil, nil
+	-- The nearest foe on foot of the squad's own fight.
+	local cqD = nil
+	if me then
+		me.moving = false
+		ours, theirs = { { side = me, pos = pos, squad = squad } }, {}
+		no = 1
+		local fights = AAI_Help_Var and AAI_Help_Var.fights and AAI_Help_Var.fights[TEUtils.TeamIndex(player)]
+		local r2 = P.Assault_DpsFightRadius * P.Assault_DpsFightRadius
+		local marked = 0
+		for i = 1, fights and #fights or 0 do
+			local e = fights[i]
+			local mine = e.id == squadInfo.squadID
+			if (mine or e.leave > 0.0 and (e.x - pos.x) ^ 2 + (e.z - pos.z) ^ 2 <= r2) and Squad_IsValid(e.id) then
+				if not mine then
+					local s = Squad_FromID(e.id)
+					local side = AAI_DPS.Side(s, BP_GetName(Squad_GetBlueprint(s)))
+					if side then
+						no = no + 1
+						ours[no] = { side = side, pos = Squad_GetPosition(s), squad = s }
+					end
+				end
+				local foes = e.foes
+				for f = 1, #foes do
+					local fo = foes[f]
+					if mine and fo.kind and fo.kind ~= "vehicle" and not bo_cqFoe[fo.id] then
+						bo_cqFoe[fo.id] = true
+						bo_cqIds[#bo_cqIds + 1] = fo.id
+					end
+					if fo.hp and not bo_seen[fo.id] and Squad_IsValid(fo.id) then
+						bo_seen[fo.id] = true
+						marked = marked + 1
+						bo_marked[marked] = fo.id
+						local t = bo_foe(fo, player)
+						if t then
+							nt = nt + 1
+							theirs[nt] = t
+						end
+					end
+				end
+			end
+		end
+		if gather then
+			for i = 1, no do bo_mine[Squad_GetID(ours[i].squad)] = true end
+			for i = 1, nNear do
+				local s = bo_near[i]
+				local id = Squad_GetID(s)
+				if not bo_mine[id] then
+					bo_mine[id] = true
+					local side = not Squad_IsRetreating(s) and AAI_DPS.Side(s, BP_GetName(Squad_GetBlueprint(s))) or nil
+					if side then
+						no = no + 1
+						ours[no] = { side = side, pos = Squad_GetPosition(s), squad = s }
+					end
+				end
+			end
+			for i = 1, nNear do
+				bo_mine[Squad_GetID(bo_near[i])] = nil
+				bo_near[i] = nil
+			end
+			for i = 1, no do bo_mine[Squad_GetID(ours[i].squad)] = nil end
+		end
+		for k = 1, n do
+			local id = Squad_GetID(th_v[k])
+			if not bo_seen[id] then
+				bo_seen[id] = true
+				marked = marked + 1
+				bo_marked[marked] = id
+				local side = AAI_DPS.Side(th_v[k], th_bp[k])
+				if side then
+					nt = nt + 1
+					theirs[nt] = { side = side, pos = th_pos[k], squad = th_v[k], value = AAI_POI.SquadCost(th_v[k]) }
+				end
+			end
+		end
+		for i = 1, marked do
+			bo_seen[bo_marked[i]] = nil
+			bo_marked[i] = nil
+		end
+		if #bo_cqIds > 0 then
+			for j = 1, nt do
+				local t = theirs[j]
+				if bo_cqFoe[Squad_GetID(t.squad)] then
+					local d = World_DistancePointToPoint(pos, t.pos)
+					if not cqD or d < cqD then cqD = d end
+				end
+			end
+			for i = #bo_cqIds, 1, -1 do
+				bo_cqFoe[bo_cqIds[i]] = nil
+				bo_cqIds[i] = nil
+			end
+		end
+		-- A ready snare is one throw, at the nearest vehicle it can be cast on, as the cast picks it; no table prices it.
+		for i = 1, no do
+			local o = ours[i]
+			if not TEUtils.IsSquadVehicle(o.squad) then
+				local bpName = i == 1 and squadInfo.bpName or BP_GetName(Squad_GetBlueprint(o.squad))
+				local bestJ, bestD, bestSn = nil, 1e9, 0.0
+				for j = 1, nt do
+					local t = theirs[j]
+					if TEUtils.IsSquadVehicle(t.squad) then
+						local d = World_DistancePointToPoint(o.pos, t.pos)
+						if d < bestD then
+							local s = AAI_Backoff.OwnSnare(o.squad, bpName, t.squad, d)
+							cost = cost + 0.003
+							if s > 0.0 then bestJ, bestD, bestSn = j, d, s end
+						end
+					end
+				end
+				if bestJ then
+					local t = theirs[bestJ]
+					t.snare = (t.snare or 0.0) + bestSn
+					if i == 1 then t.snareMine, snMine = bestSn, bestSn end
+				end
+			end
+		end
+		AAI_C.DpsTargets(ours, theirs)
+		buys, top, topBuys, all = AAI_Backoff.Buys(ours, theirs, P.Backoff_Horizon)
+		cost = cost + 0.02 + 0.005 * (no + nt)
+	end
+
+	-- Leaving is not free: what the walk out costs comes off staying's, as far as the fight answers the
+	-- vehicle -- none of it for a tank the squads cannot hurt.
+	local credit, answer = 0.0, 0.0
+	local vMain = walk > 0.0 and th_side[main] or nil
+	if vMain and me and ours then
+		for i = 1, no do answer = answer + AAI_Backoff.Odds(ours[i].side, vMain) end
+		credit = P.Backoff_WalkWeight * min(1.0, answer) * AAI_Backoff.Loss(value, me.hp, walk)
+		cost = cost + 0.005 * no
+		if log then log.bo_walk, log.bo_ans = credit, answer end
+	end
+	local net = credit > 0.0 and max(0.0, loss - credit) or loss
+	local need = P.Backoff_StayMargin * net
+	local stay = buys >= need
+
+	-- The whole fight's kills against what the vehicles take off all of it. One-sided: blended both
+	-- ways, a squad outside the vehicle's range would take on its friends' costs and leave.
+	local lossOthers = nil
+	if not stay and groupW > 0.0 and me and ours then
+		local lossF = net
+		for i = 2, no do
+			local o = ours[i]
+			if not TEUtils.IsSquadVehicle(o.squad) then
+				local oid, dmg = Squad_GetID(o.squad), 0.0
+				for k = 1, n do
+					local vSide = th_side[k]
+					if vSide then
+						local secs, d = P.Backoff_Horizon, World_DistancePointToPoint(o.pos, th_pos[k])
+						if d > th_range[k] then
+							secs = max(0.0, secs - (d - th_range[k]) / max(eps, AAI_POI.SquadSpeed(th_v[k])))
+						end
+						d = max(0.0, min(d, th_range[k] - 1.0))
+						local onMe = th_tgt[k] == oid
+						dmg = dmg + AAI_Backoff.Rate(vSide, o.side, d, list[th_bp[k]] ~= nil, th_armour[k])
+							* AAI_Backoff.Share(onMe, th_tgt[k] ~= nil and not onMe, th_n[k]) * secs
+					end
+				end
+				lossF = lossF + AAI_Backoff.Loss(AAI_POI.SquadCost(o.squad), o.side.hp, dmg)
+			end
+		end
+		-- need > 0: buys, never negative, fell short of it
+		local qS = buys / need
+		local qF = all / max(eps, P.Backoff_StayMargin * lossF)
+		stay = qS + groupW * max(0.0, qF - qS) >= 1.0
+		lossOthers = lossF - net
+		cost = cost + 0.005 * no * n
+		if log then log.bo_g, log.bo_buyg, log.bo_costg = groupW, all, lossF end
+	end
+
+	-- Close quarters: a walk out only hands the foes free fire, and the fight resolves before a vehicle can swing
+	-- it, so the squad fights it through; whether it goes home is the retreat's own read of the fire it takes. A
+	-- foe of the fight list can drop out of it for a read while still beside the squad: any foe on foot in sight counts.
+	local cq = P.Backoff_CloseQuarters
+	local closeIn = false
+	if not stay and cq > 0.0 then
+		if not cqD or cqD > cq then
+			local d = bo_nearFoot(pos, player, cq)
+			if d and (not cqD or d < cqD) then cqD = d end
+			cost = cost + 0.01
+		end
+		closeIn = cqD ~= nil and cqD <= cq
+		if closeIn then stay = true end
+	end
+
+	if log then
+		if cqD then log.bo_cq = cqD end
+		if closeIn then
+			-- For the row: whether a vehicle in reach was engaged, inside its weapon's range with its gun on the
+			-- squad or on one fighting beside it.
+			local engaged = false
+			if ours then
+				for i = 1, no do bo_mine[Squad_GetID(ours[i].squad)] = true end
+			end
+			for k = 1, n do
+				if th_d[k] <= th_range[k] and (th_onMe[k] or th_tgt[k] ~= nil and bo_mine[th_tgt[k]]) then
+					engaged = true
+					break
+				end
+			end
+			if ours then
+				for i = 1, no do bo_mine[Squad_GetID(ours[i].squad)] = nil end
+			end
+			log.bo_eng = engaged and 1 or 0
+		end
+		log.bo_bp = th_bp[main]
+		log.bo_vid = Squad_GetID(th_v[main])
+		log.bo_d = th_d[main]
+		log.bo_r = th_reach[main]
+		log.bo_tg = th_onMe[main] and 1 or 0
+		log.bo_arm = th_armour[main] and 1 or 0
+		log.bo_n = n
+		log.bo_val = value
+		log.bo_loss = me and min(1.0, damage / max(eps, me.hp)) or 1.0
+		log.bo_rate = rate
+		log.bo_cost = loss
+		log.bo_buy = buys
+		if snMine > 0.0 then log.bo_sn = snMine end
+		log.bo_no = no
+		log.bo_nf = nt
+		if top then
+			log.bo_top = BP_GetName(Squad_GetBlueprint(theirs[top].squad))
+			log.bo_tid = Squad_GetID(theirs[top].squad)
+			log.bo_topv = topBuys
+		end
+		log.bo_stay = stay and 1 or 0
+	end
+	-- Green cover close by: the same weighing with the squad in heavy cover for what is left of the
+	-- horizon after the walk there, and the walk itself in the open.
+	local coverSpot = nil
+	if not stay and me and P.Backoff_CoverRadius > 0.0 and (me.cover or 0) < 2 then
+		local spot = bo_coverSpot(pos, th_pos[main], player, squad)
+		cost = cost + P.CombatUnitControl_CoverSearchCost
+		-- Standing on it already without reading heavy cover: that spot does not give it.
+		if spot and World_DistancePointToPoint(pos, spot) < 3.0 then spot = nil end
+		if spot then
+			local meH = { row = me.row, hp = me.hp, cover = 2, moving = false, state = me.state, strength = me.strength, vet = me.vet }
+			local meO = { row = me.row, hp = me.hp, cover = 0, moving = true, state = me.state, strength = me.strength, vet = me.vet }
+			local dWalk = World_DistancePointToPoint(pos, spot)
+			local tWalk = dWalk / max(eps, pace)
+			local damageH = 0.0
+			for k = 1, n do
+				local vSide = th_side[k]
+				if vSide then
+					local share = AAI_Backoff.Share(th_onMe[k], th_onOther[k], th_n[k])
+					local listed = list[th_bp[k]] ~= nil
+					local secs, dHit = P.Backoff_Horizon, World_DistancePointToPoint(spot, th_pos[k])
+					if dHit > th_range[k] then
+						secs = max(0.0, secs - (dHit - th_range[k]) / max(eps, AAI_POI.SquadSpeed(th_v[k])))
+						dHit = th_range[k]
+					end
+					dHit = max(0.0, min(dHit, th_range[k] - 1.0))
+					local open = min(tWalk, secs)
+					local dOpen = max(0.0, min(th_d[k], th_range[k] - 1.0))
+					damageH = damageH + (AAI_Backoff.Rate(vSide, meH, dHit, listed, th_armour[k]) * (secs - open)
+						+ AAI_Backoff.Rate(vSide, meO, dOpen, listed, th_armour[k]) * open) * share
+					cost = cost + 0.01
+				end
+			end
+			local lossH = AAI_Backoff.Loss(value, me.hp, damageH)
+			local qH = buys / max(eps, P.Backoff_StayMargin * lossH)
+			if lossOthers then
+				qH = qH + groupW * max(0.0, all / max(eps, P.Backoff_StayMargin * (lossOthers + lossH)) - qH)
+			end
+			if log then log.bo_cvloss, log.bo_cvd, log.bo_cvq = lossH, dWalk, qH end
+			if qH >= 1.0 then coverSpot = spot end
+		end
+	end
+	if stay or coverSpot then
+		local id = squadInfo.boVid
+		-- With the memory narrower than the engine's reach, a reading that priced nothing just outside
+		-- the gun's range would lift the ban at once.
+		local priced = loss > 0.0 or not P.Backoff_ReachFromTable
+		for k = 1, (id and priced) and n or 0 do
+			if Squad_GetID(th_v[k]) == id then
+				AAI_Backoff.Forget(squadInfo)
+				if log then log.bo_rel, log.bo_mem = "stay", nil end
+				break
+			end
+		end
+		if coverSpot then
+			-- Already on the way there: the order stands.
+			if squadInfo.boCoverUntil and time < squadInfo.boCoverUntil
+					and ((squadInfo.boCoverX or 0.0) - coverSpot.x) ^ 2 + ((squadInfo.boCoverZ or 0.0) - coverSpot.z) ^ 2 < 9.0 then
+				if log then log.bo_cover = 1 end
+				return true, cost
+			end
+			local dest = World_GetNearestInteractablePoint(coverSpot)
+			local sgC = SGroup_CreateIfNotFound("aai_backoff_self")
+			SGroup_Single(sgC, squad)
+			QueuedMovement_ClearForSquadID(squadInfo.squadID)
+			LocalCommand_SquadMovePos(player, sgC, dest, false, false, false, P.AcceptableMoveCommandRadius)
+			squadInfo.movePos = dest
+			local hold = World_DistancePointToPoint(pos, dest) / max(eps, pace) + P.CombatUnitControl_CoverTimer
+			squadInfo.boCoverX, squadInfo.boCoverZ, squadInfo.boCoverUntil = dest.x, dest.z, time + hold
+			squadInfo.assaultTime = time
+			squadInfo.assaultLockTimer = time + hold
+			squadInfo:Lock(AAI_LockStatus.CUC)
+			if log then log.dec, log.bo_cover, log.bo_hold = "bo_cover", 1, hold end
+			return true, cost + 0.05
+		end
+		return false, cost
+	end
+	bo_stamp(squadInfo, main, time)
+	if log then
+		log.bo_mem, log.bo_src = squadInfo.boVid, "backoff"
+		log.bo_q = min(1.0, buys / max(eps, P.Backoff_StayMargin * loss))
+	end
+
+	-- Leaving: out of the vehicle's reach along a push's front, else onto a gun that covers the
+	-- squad, else straight away. A walk back to the gun would drain the push.
+	local vPos = th_pos[main]
+	local ux, uz, pushing = bo_pushWay(squadInfo, pos)
+	if not pushing then
+		local moved, drawCost = AAI_C.DrawIn(squadInfo, pos, time, th_v[main])
+		cost = cost + drawCost
+		if moved then
+			if log then log.bo_gun = 1 end
+			return true, cost
+		end
+	end
+	local ring = th_reach[main] + (th_walk[main] - th_range[main]) + P.Backoff_Extra
+	local x, z = AAI_Backoff.Way(pos.x, pos.z, vPos.x, vPos.z, ring, ux, uz,
+		pushing and P.Backoff_PushGround or 0.0, P.Backoff_Dirs)
+	if P.Backoff_WayCover and not pushing then
+		-- Back or sideways only; the memory stamped above keeps its cells out of the reach (KeepWalk).
+		local spot = AAI_C.CoverMapFallback(squadInfo, pos, vPos, false, 0.0)
+		cost = cost + P.CombatUnitControl_CoverSearchCost
+		if spot and World_DistancePointToPoint(spot, vPos) >= ring - P.Backoff_Extra then
+			x, z = spot.x, spot.z
+			if log then log.bo_wcv = 1 end
+		end
+	end
+	local dest = World_GetNearestInteractablePoint(World_Pos(x, 0.0, z))
+	local sgS = SGroup_CreateIfNotFound("aai_backoff_self")
+	SGroup_Single(sgS, squad)
+	QueuedMovement_ClearForSquadID(squadInfo.squadID)
+	LocalCommand_SquadMovePos(player, sgS, dest, false, false, false, 3.0)
+	squadInfo.movePos = dest
+	-- Held for the walk out, not re-weighed on the way: a reading halfway out, nearer the edge of the
+	-- reach, said stay often enough to undo the back-off before it was done.
+	local hold = max(P.Backoff_Hold, World_DistancePointToPoint(pos, dest) / max(eps, pace))
+	squadInfo:Lock(AAI_LockStatus.Pullback)
+	squadInfo.pullbackLockTimer = time + hold
+	squadInfo.pullbackHoldUntil = time + hold
+	if log then
+		log.dec = "backoff"
+		log.bo_gun = 0
+		log.bo_side = pushing and 1 or 0
+		log.bo_hold = hold
+		log.bo_ring = ring
+	end
+	return true, cost + 0.05
+end

@@ -1,0 +1,825 @@
+-- Every setting the match setup offers: one record each, read by the setup's state, its menu, the
+-- presets and the code that applies it. Static data, rebuilt at load.
+--
+-- A setting's value is an integer or, for an enum, the item's key. Its id is the key for a global
+-- setting, `key@team` for a team's and `key#player` for a player's (World_GetPlayerAt index).
+
+local floor = math.floor
+local sformat = string.format
+local smatch = string.match
+
+---AI slots a dev-mode test plays as people with no machine behind them (the dev store's
+---AAI_FakeHumans): whatever asks AAI_IsHuman takes them for humans, and the console speaks for them
+---on the match setup (AAI_Setup.FakeSend).
+---@type table<integer, boolean>
+AAI_FakeHumans = {}
+
+---True when a person plays the slot: a human, or a fake one (AAI_FakeHumans). A fake has no machine,
+---so AAI_SingleMachine counts with Player_IsHuman alone.
+---@param player Player
+---@return boolean
+function AAI_IsHuman(player)
+	return Player_IsHuman(player) or AAI_FakeHumans[World_GetPlayerIndex(player)] == true
+end
+
+---@alias AAI_SetupScope 'global'|'team'|'player'
+---@alias AAI_SetupWho 'any'|'ai'|'human'
+---@alias AAI_SetupDecide 'vote'|'self'
+---@alias AAI_SetupFormat 'percent'|'int'|'signed'|'vps'|'enum'
+---@alias AAI_SetupValue integer|string
+
+---Another setting of the same player (or the same team, or the match) this one depends on: it
+---applies only while that one holds one of `values`.
+---@class AAI_SetupRequire
+---@field key string
+---@field values string[]
+
+---@class AAI_SetupDef
+---@field key string
+---@field scope AAI_SetupScope
+---@field who AAI_SetupWho which players a player setting exists for
+---@field decide AAI_SetupDecide 'vote': the humans' majority; 'self': the player it belongs to alone
+---@field type 'int'|'enum'
+---@field min integer?
+---@field max integer?
+---@field step integer?
+---@field items string[]? enum item keys, in display order
+---@field labels table<string, string>? enum item labels by key
+---@field describe (fun(key: string): string?)? more about an item, shown beside its label
+---@field lobby string? AAI_Options key the default is read from; the setting exists only with it, unless lobbyOptional
+---@field lobbyOptional boolean? offered whether or not the lobby has its option, which only gives the default
+---@field cheats boolean? exists only when the lobby enables the cheat mod
+---@field default? AAI_SetupValue|fun(index: integer?): AAI_SetupValue used when there is no lobby value
+---@field section string
+---@field label string
+---@field help string
+---@field format AAI_SetupFormat
+---@field requires AAI_SetupRequire?
+---@field itemRequires table<string, AAI_SetupRequire>? an enum item offered only while its requirement holds
+---@field fallback AAI_SetupValue? what an item no longer offered applies as
+---@field sub boolean? shown indented under the setting it requires
+---@field hidden boolean? never a row of its own: the lobby's value, read through others
+
+---@class AAI_SetupSection
+---@field id string
+---@field tab string
+---@field title string
+
+AAI_SetupDefs = {
+	__skipsave = true,
+}
+
+--#region Labels
+
+local kindLabels = { Current = '当前版', Classic = '经典版', BaseGame = '原版 AI' }
+
+local personalityItems = { 'NoOverride', 'Random', 'Aggressive', 'Defensive', 'Passive', 'ExtraMainlines', 'TankRush', 'Mobile' }
+local personalityLabels = {
+	NoOverride = '默认',
+	Random = '随机',
+	Aggressive = '进攻型',
+	Defensive = '防守型',
+	Passive = '被动型',
+	ExtraMainlines = '主力步兵',
+	TankRush = '重型载具',
+	Mobile = '机动型',
+}
+
+-- The game's own names for the four AI difficulties (locale 1309..1312, without "CPU - ").
+local difficultyItems = { 'easy', 'standard', 'hard', 'expert' }
+local difficultyLabels = { easy = '简单', standard = '标准', hard = '困难', expert = '专家' }
+
+local generalModeItems = { 'disabled', 'enabled', 'enabled_withcontrol' }
+local generalModeLabels = { disabled = '关闭', enabled = '开启', enabled_withcontrol = '开启（可接管控制）' }
+
+local toggleItems = { 'off', 'on' }
+local toggleLabels = { off = '关闭', on = '开启' }
+
+AAI_SetupDefs.DifficultyItems = difficultyItems
+AAI_SetupDefs.PersonalityItems = personalityItems
+
+--#endregion Labels
+
+--#region Lobby reads
+
+---Which of `items` an enum option is set to. Walked in the list's order rather than over the
+---option's own table, so nothing hangs on hash order.
+---@param option AAI_Options_Enum?
+---@param items string[]
+---@return string?
+local function enumKey(option, items)
+	local value = option and option.value
+	if not (value and value.enum_items) then return nil end
+	local enumItems = value.enum_items
+	for i = 1, #items do
+		local item = enumItems[items[i]]
+		if item ~= nil and item == value.enum_value then return items[i] end
+	end
+	return nil
+end
+AAI_SetupDefs.EnumKey = enumKey
+
+---The first of the options that names one of `items`. An option may be absent (nil), so they are
+---counted with select rather than packed into a table, whose length would stop at the hole.
+---@param items string[]
+---@param ... AAI_Options_Enum?
+---@return string?
+local function lobbyItem(items, ...)
+	for i = 1, select('#', ...) do
+		local key = enumKey((select(i, ...)), items)
+		if key then return key end
+	end
+	return nil
+end
+
+---A personality from the lobby: the all-slots override when it names one ("No override" leaves the
+---choice to the slot), else the slot's own.
+---@param index integer
+---@return string
+local function lobbyPersonality(index)
+	local key = enumKey(AAI_Options.personality_override, personalityItems)
+	if key and key ~= 'NoOverride' then return key end
+	return enumKey(AAI_Options['personality_'..index], personalityItems) or 'NoOverride'
+end
+
+local cheatsItems = { 'disabled', 'enabled', 'team_0', 'team_1', 'team_first_players',
+	'player_1', 'player_2', 'player_3', 'player_4', 'player_5', 'player_6', 'player_7', 'player_8' }
+
+---The lobby's cheat mod option, nil when it is absent or set to disabled.
+---@return string?
+local function cheatsKey()
+	local option = AAI_Options.cheats
+	local key = option and enumKey({ value = option.cheats } --[[@as AAI_Options_Enum]], cheatsItems)
+	if key == 'disabled' then return nil end
+	return key
+end
+AAI_SetupDefs.CheatsKey = cheatsKey
+
+---The dev store's forced kind for a player, where the setting offers it: a held match starts the
+---slot on it, as a skipped one plays it.
+---@param index integer
+---@param items string[]
+---@return string?
+local function forcedKind(index, items)
+	local key = AAI_Manager and AAI_Manager.ForcedKindKey and AAI_Manager.ForcedKindKey(index)
+	for i = 1, #items do
+		if items[i] == key then return key end
+	end
+	return nil
+end
+
+---Fog of war off and every AI paused suit one person trying things against the AI; a match with
+---more people starts as it is.
+---@return string
+local function ccmStartDefault()
+	local people = 0
+	for i = 1, World_GetPlayerCount() do
+		if AAI_IsHuman(World_GetPlayerAt(i)) then people = people + 1 end
+	end
+	return people <= 1 and 'on' or 'off'
+end
+
+---The cheat mod numbers its player slots by team: the first team's players in order, then the
+---second's.
+---@param index integer
+---@return integer
+local function cheatsSlot(index)
+	local team = Player_GetTeam(World_GetPlayerAt(index))
+	local slot = 0
+	for t = 0, team do
+		for i = 1, World_GetPlayerCount() do
+			if Player_GetTeam(World_GetPlayerAt(i)) == t then
+				slot = slot + 1
+				if t == team and i == index then return slot end
+			end
+		end
+	end
+	return slot
+end
+AAI_SetupDefs.CheatsSlot = cheatsSlot
+
+---What a starting resources choice gives, manpower, munitions and fuel: AAI's own amounts, or for
+---'normal' the game's own start as the hold read it (player 1's: every faction starts alike). Nil
+---where that is not known, a match that never held.
+---@param key string
+---@return integer[]?
+local function startingAmounts(key)
+	local amounts = AAI_StartingResources and AAI_StartingResources[key]
+	if amounts then return amounts end
+	if key ~= 'normal' then return nil end
+	local st = AAI_SetupState
+	local row = st and st.resources and st.resources[1]
+	if not row then return nil end
+	return { floor(row[1]), floor(row[2]), floor(row[3]) }
+end
+
+--#endregion Lobby reads
+
+--#region Sections
+
+---@type AAI_SetupSection[]
+AAI_SetupDefs.Sections = {
+	{ id = 'ai',         tab = 'players',   title = 'AI 玩家' },
+	{ id = 'general',    tab = 'players',   title = 'AI 副官' },
+	{ id = 'ccmplayer',  tab = 'players',   title = '作弊指令模组（CCM）' },
+	{ id = 'camera',     tab = 'players',   title = '镜头' },
+	{ id = 'teams',      tab = 'teams',     title = 'AI 加成' },
+	{ id = 'income',     tab = 'handicaps', title = '资源收入' },
+	{ id = 'start',      tab = 'handicaps', title = '开局配置' },
+	{ id = 'combat',     tab = 'handicaps', title = '战斗属性' },
+	{ id = 'match',      tab = 'lobby',     title = '对局' },
+	{ id = 'allplayers', tab = 'lobby',     title = '全部玩家' },
+	{ id = 'aibehaviour',tab = 'lobby',     title = 'AI 行为' },
+	{ id = 'aibonus',    tab = 'teams',     title = 'AI 加成' },
+	{ id = 'ccm',        tab = 'lobby',     title = '作弊指令模组（CCM）' },
+}
+
+--#endregion Sections
+
+--#region Definitions
+
+---A percentage the lobby offers: `def` gives the key, range, section, label and help.
+---@param def table
+---@return AAI_SetupDef
+local function lobbyPercent(def)
+	def.scope = 'global'
+	def.who = 'any'
+	def.decide = 'vote'
+	def.type = 'int'
+	def.lobby = def.key
+	def.step = def.step or 5
+	def.format = def.format or 'percent'
+	return def
+end
+
+local bonusRequire = { key = 'ai_bonus_mode', values = { 'custom' } }
+
+-- Where custom bonuses start in a lobby without the Extra Settings options: near Hard's bonuses.
+AAI_SetupDefs.CustomBonusDefaults = {
+	manpower = 125, munitions = 125, fuel = 110, command = 100, xp = 120, starting_mp = 90,
+	production_rate = 130, upkeep = 95, popcap = 30, infantry_received_acc = 100,
+}
+
+---One of the AI's bonuses as a custom value: the Extra Settings lobby's option, offered in every
+---lobby while the bonuses are custom. It starts at that lobby's value, else at its default there.
+---@param def table
+---@param flat boolean? a flat amount rather than a percentage
+---@return AAI_SetupDef
+local function customBonus(def, flat)
+	if flat then
+		def.scope, def.who, def.decide, def.type, def.lobby = 'global', 'any', 'vote', 'int', def.key
+		def.format = 'signed'
+	else
+		lobbyPercent(def)
+	end
+	def.lobbyOptional = true
+	def.section = 'aibonus'
+	def.requires = bonusRequire
+	def.default = AAI_SetupDefs.CustomBonusDefaults[def.key]
+	return def
+end
+
+---One resource every player starts with, as a slider that begins at the lobby's starting resources
+---choice. Applied only once someone moves it (AAI_Setup.StartingResources), since the game's own
+---start is not known until the hold's first tick.
+---@param key string
+---@param k integer 1 manpower, 2 munitions, 3 fuel
+---@param max integer the slider's reach; a lobby choice above it (At Limit) still starts there
+---@param step integer
+---@param label string
+---@param resource string
+---@return AAI_SetupDef
+local function startingResource(key, k, max, step, label, resource)
+	return {
+		key = key, scope = 'global', who = 'any', decide = 'vote', type = 'int',
+		min = 0, max = max, step = step, format = 'int', section = 'match', label = label,
+		default = function()
+			local lobby = AAI_SetupDefs.ByKey.g_resources
+			local amounts = startingAmounts(enumKey(AAI_Options.g_resources, lobby and lobby.items or {}) or 'normal')
+			return amounts and amounts[k] or 0
+		end,
+		help = sformat('每位玩家开局拥有的%s。初始值继承自大厅的初始资源设置，优劣势调整与 AI 的额外初始人力会在此基础上叠加。', resource),
+	}
+end
+
+---@type AAI_SetupDef[]
+AAI_SetupDefs.List = {
+	-- Each AI player.
+	{
+		key = 'ai_kind', scope = 'player', who = 'ai', decide = 'vote', type = 'enum',
+		items = { 'Current', 'Classic', 'BaseGame' }, labels = kindLabels, format = 'enum',
+		section = 'ai', label = 'AI 版本',
+		help = '控制该玩家的 AI 版本。\n\n当前版 - 最新版本的 AI。\n经典版 - 基于 2026 年 7 月 29 日发布版本的 AI 行为，包含后续问题修复、微调及对新单位的支持。\n原版 AI - 游戏自带的原生 AI，其性格与难度保持大厅设定不变。\n\n三种版本均适用相同的难度加成。',
+		default = function(index)
+			return forcedKind(index, { '当前版', '经典版', 'BaseGame' })
+				or lobbyItem({ '当前版', '经典版', 'BaseGame' }, AAI_Options.ai_version_override, AAI_Options['ai_version_'..index])
+				or '当前版'
+		end,
+	},
+	{
+		key = 'ai_difficulty', scope = 'player', who = 'ai', decide = 'vote', type = 'enum',
+		items = difficultyItems, labels = difficultyLabels, format = 'enum',
+		section = 'ai', label = '难度',
+		help = 'AI 的战术水平与加成幅度。具体调整项可在“AI 难度说明”标签页查看。\n\n开局继承大厅难度；载入对局后，游戏原生 AI 无法更改难度。',
+		requires = { key = 'ai_kind', values = { 'Current', 'Classic' } },
+		default = function(index)
+			return difficultyItems[AIDifficulty and AIDifficulty[index] or 4] or 'expert'
+		end,
+	},
+	{
+		key = 'ai_personality', scope = 'player', who = 'ai', decide = 'vote', type = 'enum',
+		items = personalityItems, labels = personalityLabels, format = 'enum',
+		section = 'ai', label = '性格',
+		help = 'How the AI plays its game. A personality leans what the AI buys and a few of its choices in battle; everything else plays the same.\n\nDefault\nNo leaning.\n\nAggressive\nMore: tanks, light vehicles, assault infantry. Less: artillery, tech upgrades, economy.\nGoes into assaults sooner, spreads its squads out in a fight sooner, pushes sooner, goes for victory points earlier.\n\nDefensive\nMore: emplacements, team weapons, tank destroyers, economy, tech upgrades. Less: light vehicles, assault infantry.\nGoes into assaults later, holds emplacements back only until 2:30 instead of 5:00, lays more sandbags and wire, goes for victory points later.\n\nPassive\nDefensive, pushed further: light vehicles and assault infantry about half as often, many more emplacements, held back only until 1:15 and placed in more spots, many more sandbags.\nGoes into assaults much later, retreats its infantry a little sooner.\n\nMainline infantry\nMore: line infantry, tech upgrades. Less: machine guns, mortars and artillery, tanks, economy.\n\nHeavier vehicles\nMore: tanks, engineers. Less: tech upgrades.\nKeeps its infantry in a fight a little longer.\n\nMobile (Current AI only)\nMore: light vehicles, assault infantry. Less: tanks, emplacements, team weapons, artillery.\nPrefers points toward the flanks, and swings round the side of a fight it is winning sooner and wider.\n\nRandom\nOne of the above, drawn when the match starts.',
+		requires = { key = 'ai_kind', values = { 'Current', 'Classic' } },
+		itemRequires = { Mobile = { key = 'ai_kind', values = { '当前版' } } },
+		fallback = 'NoOverride',
+		default = lobbyPersonality,
+	},
+
+	-- Each human, for themselves.
+	{
+		key = 'gm_mode', scope = 'player', who = 'human', decide = 'self', type = 'enum',
+		items = generalModeItems, labels = generalModeLabels, format = 'enum',
+		section = 'general', label = 'AI 副官模式',
+		help = 'AI General: an AI commands your units while you build the army and use battlegroup abilities.\n\nOn - your own squads cannot stay selected: they are deselected every eighth of a second, so quick instant abilities still work.\nOn, with control - you may select your squads, and the AI leaves alone whatever you have selected.\n\nThe player AI builds no emplacements, paid defences other than mines or observation posts, cannot use some units (such as the Cannone da 105, Flak 36, 17 pdr and recovery vehicles), and may spend munitions on squad abilities and upgrades.',
+		default = function()
+			return lobbyItem(generalModeItems, AAI_Options.general_mode) or 'disabled'
+		end,
+	},
+	{
+		key = 'gm_kind', scope = 'player', who = 'human', decide = 'self', type = 'enum',
+		items = { 'Current', 'Classic' }, labels = kindLabels, format = 'enum',
+		section = 'general', label = 'AI 版本', sub = true,
+		help = '担任你 AI 副官的 AI 版本。\n\n当前版 - 最新版本的 AI。\n经典版 - 基于 2026 年 7 月 29 日发布版本的 AI 行为，包含后续问题修复、微调及对新单位的支持。\n\n游戏原生 AI 无法仅接管你的部队，只能接管包含经济在内的整个玩家控制权。',
+		requires = { key = 'gm_mode', values = { 'enabled', 'enabled_withcontrol' } },
+		default = function(index) return forcedKind(index, { '当前版', '经典版' }) or '当前版' end,
+	},
+	{
+		key = 'gm_difficulty', scope = 'player', who = 'human', decide = 'self', type = 'enum',
+		items = difficultyItems, labels = difficultyLabels, format = 'enum',
+		section = 'general', label = '难度', sub = true,
+		help = 'AI 副官的战术水平。运作机制与 AI 玩家相同（含资源加成），具体调整项可在“AI 难度说明”标签页查看。',
+		requires = { key = 'gm_mode', values = { 'enabled', 'enabled_withcontrol' } },
+		default = function()
+			return lobbyItem(difficultyItems, AAI_Options.general_mode_diff) or 'expert'
+		end,
+	},
+	{
+		key = 'gm_personality', scope = 'player', who = 'human', decide = 'self', type = 'enum',
+		items = personalityItems, labels = personalityLabels, format = 'enum',
+		section = 'general', label = '性格', sub = true,
+		help = 'AI 副官的战术风格，可选性格与 AI 玩家一致。',
+		requires = { key = 'gm_mode', values = { 'enabled', 'enabled_withcontrol' } },
+		itemRequires = { Mobile = { key = 'gm_kind', values = { '当前版' } } },
+		fallback = 'NoOverride',
+		default = lobbyPersonality,
+	},
+	{
+		key = 'ccm_access', scope = 'player', who = 'human', decide = 'self', type = 'enum',
+		items = toggleItems, labels = toggleLabels, format = 'enum', cheats = true,
+		section = 'ccmplayer', label = '作弊菜单',
+		help = '本局是否启用作弊指令模组（CCM）菜单。开局继承大厅的作弊设置。',
+		default = function(index)
+			local key = cheatsKey()
+			if key == 'enabled' then return 'on' end
+			if key == 'team_0' or key == 'team_1' then
+				return Player_GetTeam(World_GetPlayerAt(index)) == tonumber(smatch(key, '%d+')) and 'on' or 'off'
+			end
+			if key == 'team_first_players' then
+				local team = Player_GetTeam(World_GetPlayerAt(index))
+				for i = 1, World_GetPlayerCount() do
+					if Player_GetTeam(World_GetPlayerAt(i)) == team then return i == index and 'on' or 'off' end
+				end
+			end
+			local slot = key and tonumber(smatch(key, '^player_(%d+)$'))
+			if slot then return cheatsSlot(index) == slot and 'on' or 'off' end
+			return 'off'
+		end,
+	},
+	{
+		key = 'camera_face', scope = 'player', who = 'human', decide = 'self', type = 'enum',
+		items = toggleItems, labels = toggleLabels, format = 'enum',
+		section = 'camera', label = '镜头朝向敌方',
+		help = '开局时镜头会自动旋转，使己方基地位于屏幕下方、敌方基地位于上方，重置镜头也会回到该视角；仅影响你个人的镜头。\n\n开局继承大厅勾选状态。',
+		default = function()
+			local option = AAI_Options.camera_face
+			return option and option.value == true and 'on' or 'off'
+		end,
+	},
+
+	-- Each team.
+	{
+		key = 'team_bonus', scope = 'team', who = 'any', decide = 'vote', type = 'int',
+		min = 0, max = 200, step = 5, format = 'percent',
+		-- The AAI mod's lobby still has the single team modifier: below 100 it weakened team 1's AIs to
+		-- that strength, above it team 2's to 200 minus it.
+		default = function(team)
+			local option = AAI_Options.team_str_mod
+			local v = option and option.value
+			if v and v < 100 then return team == 1 and floor(v) or 100 end
+			if v and v > 100 then return team == 1 and 100 or floor(200 - v) end
+			return 100
+		end,
+		section = 'teams', label = 'AI 加成强度',
+		help = 'Scales every bonus the AI players on this team receive: income, command points, veterancy, starting manpower, production, upkeep, population cap and received accuracy.\n\n100% - the full bonuses of each AI\'s difficulty.\n0% - none: the AI plays on the same economy as a human.\n200% - each bonus doubled.\n\nA bonus moves towards or away from no bonus at all: a 140% income at 50% strength is 120%, and an upkeep of 90% at 50% strength is 95%.',
+	},
+
+	-- Each player's handicap, AIs included.
+	{
+		key = 'hc_manpower', scope = 'player', who = 'any', decide = 'vote', type = 'int',
+		min = 25, max = 300, step = 5, format = 'percent', default = 100,
+		section = 'income', label = '人力',
+		help = '该玩家的人力收入，在对局收入设置与 AI 加成基础上叠加。',
+	},
+	{
+		key = 'hc_munitions', scope = 'player', who = 'any', decide = 'vote', type = 'int',
+		min = 25, max = 300, step = 5, format = 'percent', default = 100,
+		section = 'income', label = '弹药',
+		help = '该玩家的弹药收入，在对局收入设置与 AI 加成基础上叠加。',
+	},
+	{
+		key = 'hc_fuel', scope = 'player', who = 'any', decide = 'vote', type = 'int',
+		min = 25, max = 300, step = 5, format = 'percent', default = 100,
+		section = 'income', label = '油料',
+		help = '该玩家的油料收入，在对局收入设置与 AI 加成基础上叠加。',
+	},
+	{
+		key = 'hc_upkeep', scope = 'player', who = 'any', decide = 'vote', type = 'int',
+		min = 0, max = 300, step = 5, format = 'percent', default = 100,
+		section = 'income', label = '维护费',
+		help = '该玩家部队的维护开销（每支参战单位占用的资源收入），在对局维护费与 AI 加成基础上叠加。高于 100% 时单位维护费增加；为 0% 时部队免维护费。',
+	},
+	{
+		key = 'hc_start', scope = 'player', who = 'any', decide = 'vote', type = 'int',
+		min = 0, max = 300, step = 5, format = 'percent', default = 100,
+		section = 'start', label = '初始资源',
+		help = '该玩家开局获得的对局初始人力、弹药与油料比例，AI 的额外初始人力会在此之后叠加。',
+	},
+	{
+		key = 'hc_popcap', scope = 'player', who = 'any', decide = 'vote', type = 'int',
+		min = -50, max = 300, step = 5, format = 'signed', default = 0,
+		section = 'start', label = '个人人口上限加成',
+		help = '在对局人口上限与 AI 加成基础上额外增加的人口上限。',
+	},
+	{
+		key = 'hc_received_acc', scope = 'player', who = 'any', decide = 'vote', type = 'int',
+		min = 25, max = 300, step = 5, format = 'percent', default = 100,
+		section = 'combat', label = '受击命中率',
+		help = '该玩家步兵的受击命中率，在对局受击命中率与 AI 加成基础上叠加。低于 100% 时轻武器抗打击能力更强，高于 100% 则更脆弱。',
+	},
+
+	-- The lobby's settings, which the setup can change again.
+	{
+		key = 'vps', scope = 'global', who = 'any', decide = 'vote', type = 'int', lobby = 'vps',
+		min = 0, max = 5000, step = 10, format = 'vps',
+		section = 'match', label = '胜利点数',
+		help = '各队初始胜利点数，率先归零的一方失败。\n\n设为 0 时对局模式为歼灭战。',
+	},
+	{
+		key = 'g_resources', scope = 'global', who = 'any', decide = 'vote', type = 'enum', lobby = 'g_resources',
+		items = { 'zero', 'normal', 'high', 'extrahigh', 'veryhigh', 'infinite' },
+		labels = { zero = '零', normal = '普通', high = '高', extrahigh = '极高', veryhigh = '很高', infinite = '上限' },
+		describe = function(key)
+			local amounts = startingAmounts(key)
+			return amounts and sformat('%d 人力，%d 弹药，%d 油料', amounts[1], amounts[2], amounts[3])
+		end,
+		format = 'enum', section = 'match', label = '初始资源', hidden = true,
+		help = '每位玩家的开局人力、弹药与油料，各选项均标明了具体数值；优劣势调整与 AI 的额外初始人力会在此基础上叠加。',
+	},
+	startingResource('g_start_manpower', 1, 5000, 10, '初始人力', 'manpower'),
+	startingResource('g_start_munitions', 2, 1000, 5, '初始弹药', 'munitions'),
+	startingResource('g_start_fuel', 3, 1000, 5, '初始油料', 'fuel'),
+	{
+		key = 'g_cps', scope = 'global', who = 'any', decide = 'vote', type = 'int', lobby = 'g_cps',
+		min = 0, max = 32, step = 1, format = 'int',
+		section = 'match', label = '初始指挥点',
+		help = '每位玩家开局拥有的指挥点。',
+	},
+	{
+		key = 'g_custom_popcap', scope = 'global', who = 'any', decide = 'vote', type = 'int', lobby = 'g_custom_popcap',
+		min = 50, max = 600, step = 5, format = 'int',
+		section = 'match', label = '全局基础人口上限',
+		help = '每位玩家的基础人口上限。\n\n设置过高可能会严重影响游戏性能。',
+	},
+	lobbyPercent({ key = 'g_income_manpower', min = 0, max = 1000, section = 'allplayers', label = '人力收入',
+		help = '每位玩家的人力收入。' }),
+	lobbyPercent({ key = 'g_income_munitions', min = 0, max = 1000, section = 'allplayers', label = '弹药收入',
+		help = '每位玩家的弹药收入。' }),
+	lobbyPercent({ key = 'g_income_fuel', min = 0, max = 1000, section = 'allplayers', label = '油料收入',
+		help = '每位玩家的油料收入。' }),
+	lobbyPercent({ key = 'g_upkeep', min = 0, max = 500, section = 'allplayers', label = '维护费',
+		help = '每位玩家的维护费：每支参战单位占用的资源收入。高于 100% 时所有单位开销增加。' }),
+	lobbyPercent({ key = 'g_received_acc', min = 25, max = 500, section = 'allplayers', label = '受击命中率',
+		help = '每位玩家步兵的受击命中率。' }),
+	{
+		key = 'camera_zoom', scope = 'global', who = 'any', decide = 'vote', type = 'enum', lobby = 'camera_zoom',
+		items = { 'vanilla', 'standard', 'extra', 'far', 'veryfar' },
+		labels = { vanilla = '原版', standard = '标准', extra = '较远', far = '更远', veryfar = '最远' },
+		format = 'enum', section = 'allplayers', label = '镜头拉远上限',
+		help = '每位玩家镜头可拉远的最大距离。\n\n原版：游戏自带的原生镜头，保持不变。\n标准：本模组调整后的镜头。\n较远、更远、最远会依次进一步拉远视野，一次看到更多战场区域，但会带来一定性能开销。',
+	},
+	{
+		key = 'custom_economy', scope = 'global', who = 'any', decide = 'vote', type = 'enum', lobby = 'custom_economy',
+		items = { 'disabled', 'enabled' }, labels = { disabled = '关闭', enabled = '开启' }, format = 'enum',
+		section = 'aibehaviour', label = '自定义 AI 经济',
+		help = '由 AI 自行购买单位与升级，而非交由游戏原生 AI 托管。',
+	},
+	lobbyPercent({ key = 'update_budget', min = 0, max = 100, section = 'aibehaviour', label = '更新预算',
+		help = 'AI 每个逻辑帧可占用的算力上限。该项属于性能控制而非难度设置：数值越低，AI 反应与资源花费越慢；数值越高，性能开销越大。若想让 AI 更容易被压制，请调低“注意力容量”。' }),
+	lobbyPercent({ key = 'attention_capacity', min = 25, max = 200, section = 'aibehaviour', label = '注意力容量',
+		help = 'AI 在出现决策失误前可同时兼顾的事务上限。处于高压下的 AI 会暂停购兵、暂停组织进攻，且规避能力下降；数值越低越容易进入高压状态，更利于多线分兵牵制。' }),
+	lobbyPercent({ key = 'fog_insight', min = 0, max = 200, section = 'aibehaviour', label = '战争迷雾洞察力',
+		help = '敌方单位进入战争迷雾后，目击情报的有效时长以及 AI 对其动向的预判精度。绝非全图透视（开图）。\n\n100% - 专家级预判较准，简单级几乎无法预判。\n200% - 简单级预判达到专家级 100% 水平，专家级预判极准。\n0% - AI 仅能感知当前视野内正在看到的目标。' }),
+	lobbyPercent({ key = 'idle_attention', min = 0, max = 200, section = 'aibehaviour', label = '闲置单位关注度',
+		help = 'AI 处于高压状态时对闲置待命单位的关注程度。设为 200% 时会始终照看这些单位；设为 0% 时放弃照看的速度翻倍。' }),
+	lobbyPercent({ key = 'dodge_delay', min = 0, max = 200, section = 'aibehaviour', label = '规避速度',
+		help = 'AI 对瞄准己方单位的技能作出反应的快慢。200% 快于专家级，0% 慢于简单级，100% 为各难度原本的反应节奏。' }),
+	lobbyPercent({ key = 'dodge_miss', min = 0, max = 200, section = 'aibehaviour', label = '规避稳定性',
+		help = 'AI 触发技能规避/反应的频率。200% 为始终反应，0% 为永不反应，100% 为各难度原本的概率。' }),
+	lobbyPercent({ key = 'hmg_mult', min = 0, max = 1000, section = 'aibehaviour', label = '重机枪使用',
+		help = 'AI 在编组中对重机枪的偏好程度，以及其重新占领无人重机枪的积极性。' }),
+	lobbyPercent({ key = 'atg_mult', min = 0, max = 1000, section = 'aibehaviour', label = '反坦克炮使用',
+		help = 'AI 在编组中对反坦克炮的偏好程度，以及其重新占领无人反坦克炮的积极性。' }),
+	lobbyPercent({ key = 'indirect_mult', min = 0, max = 1000, section = 'aibehaviour', label = '间接火力使用',
+		help = 'AI 在编组中对迫击炮与火炮的偏好程度，以及其重新占领无人炮兵的积极性。' }),
+	{
+		key = 'ai_bonus_mode', scope = 'global', who = 'any', decide = 'vote', type = 'enum',
+		items = { 'difficulty', 'custom' }, labels = { difficulty = '按难度', custom = '自定义' }, format = 'enum',
+		section = 'aibonus', label = '加成数值',
+		help = '按难度 - 每个 AI 获得各自难度的加成，具体数值见下方各 AI 显示及“AI 难度说明”标签页。\n\n自定义 - 无论 AI 处于何种难度，均获得此处设定的加成，此时难度仅决定其战术水平。初始值接近困难级加成（或在部分项上继承大厅原有数值）。\n\n无论哪种方式，最终均会按各队“AI 加成强度”进行缩放。',
+		-- The Extra Settings lobby carries the custom values; the Presets lobby has none.
+		default = function()
+			return AAI_Options.manpower ~= nil and 'custom' or 'difficulty'
+		end,
+	},
+	customBonus({ key = 'manpower', min = 25, max = 300, label = '人力收入',
+		help = '在队伍加成强度为 100% 时，每个 AI 的人力收入。' }),
+	customBonus({ key = 'munitions', min = 0, max = 300, label = '弹药收入',
+		help = '每个 AI 的弹药收入。设得过高可能导致支援技/场外技能高频刷屏释放。' }),
+	customBonus({ key = 'fuel', min = 0, max = 250, label = '油料收入',
+		help = '每个 AI 的油料收入：决定其升科技与出载具的速度。' }),
+	customBonus({ key = 'command', min = 0, max = 300, label = '指挥点获取速率',
+		help = '每个 AI 提升战斗群进度的快慢。' }),
+	customBonus({ key = 'xp', min = 0, max = 500, label = '老兵经验获取',
+		help = '每个 AI 单位获取老兵经验的速度。' }),
+	customBonus({ key = 'starting_mp', min = 0, max = 1200, step = 10, label = '初始人力',
+		help = '每个 AI 额外获得的开局人力。' }, true),
+	customBonus({ key = 'production_rate', min = 25, max = 500, label = '生产速率',
+		help = '每个 AI 生产单位的速度。' }),
+	customBonus({ key = 'upkeep', min = 0, max = 250, label = '维护费',
+		help = '每个 AI 的维护费。低于 100% 时，相同资源收入下可维持更大规模的部队。' }),
+	customBonus({ key = 'popcap', min = 0, max = 300, step = 5, label = 'AI 额外人口上限',
+		help = '在每个 AI 人口上限基础上额外增加的数值。' }, true),
+	customBonus({ key = 'infantry_received_acc', min = 25, max = 500, label = '受击命中率',
+		help = '每个 AI 步兵的受击命中率。低于 100% 时轻武器抗打击能力更强。' }),
+	{
+		key = 'ccm_fow', scope = 'global', who = 'any', decide = 'vote', type = 'enum', cheats = true,
+		items = toggleItems, labels = { off = '保留', on = '关闭' }, format = 'enum', default = ccmStartDefault,
+		section = 'ccm', label = '开局战争迷雾',
+		help = '对局开局时关闭战争迷雾（全图可见），可通过作弊菜单重新开启。\n\n单人开局默认开启，多人对局默认关闭。仅当房间内所有玩家均加载了作弊指令模组（CCM）时生效，否则会导致不同步。',
+	},
+	{
+		key = 'ccm_aipause', scope = 'global', who = 'any', decide = 'vote', type = 'enum', cheats = true,
+		items = toggleItems, labels = { off = '进行中', on = '已暂停' }, format = 'enum', default = ccmStartDefault,
+		section = 'ccm', label = '开局 AI 数量',
+		help = '开局时所有 AI 默认处于关闭状态，可通过作弊菜单开启。\n\n单人开局默认开启，多人对局默认关闭。仅当房间内所有玩家均加载了作弊指令模组（CCM）时生效，否则会导致不同步。',
+	},
+}
+
+---@type table<string, AAI_SetupDef> lookup only; never walked, the list is the order
+AAI_SetupDefs.ByKey = {}
+for i = 1, #AAI_SetupDefs.List do
+	local def = AAI_SetupDefs.List[i]
+	AAI_SetupDefs.ByKey[def.key] = def
+end
+
+--#endregion Definitions
+
+--#region Helpers
+
+---The id of a setting for the match, a team or a player.
+---@param def AAI_SetupDef
+---@param index integer? team or player index; ignored for a global setting
+---@return string
+function AAI_SetupDefs.Id(def, index)
+	if def.scope == 'team' then return def.key..'@'..index end
+	if def.scope == 'player' then return def.key..'#'..index end
+	return def.key
+end
+
+---The setting an id names, and its team or player index.
+---@param id string
+---@return AAI_SetupDef?
+---@return integer?
+function AAI_SetupDefs.Parse(id)
+	local key, sep, index = smatch(id, '^([%w_]+)([@#])(%d+)$')
+	if key then
+		local def = AAI_SetupDefs.ByKey[key]
+		if not def or def.scope ~= (sep == '@' and 'team' or 'player') then return nil end
+		return def, tonumber(index) --[[@as integer]]
+	end
+	local def = AAI_SetupDefs.ByKey[id]
+	if not def or def.scope ~= 'global' then return nil end
+	return def, nil
+end
+
+---True when the match offers the setting at all: a lobby setting needs its lobby option, the
+---cheat mod's need the lobby to enable it.
+---@param def AAI_SetupDef
+---@return boolean
+function AAI_SetupDefs.Offered(def)
+	if def.lobby and not def.lobbyOptional and AAI_Options[def.lobby] == nil then return false end
+	if def.cheats and not cheatsKey() then return false end
+	return true
+end
+
+---True when a player setting exists for the player: AI settings for AI players, human ones for
+---humans, handicaps for both.
+---@param def AAI_SetupDef
+---@param playerIndex integer
+---@return boolean
+function AAI_SetupDefs.AppliesTo(def, playerIndex)
+	if def.who == 'any' then return true end
+	local human = AAI_IsHuman(World_GetPlayerAt(playerIndex))
+	if def.who == 'human' then return human end
+	return not human
+end
+
+---True when an enum item can be chosen here: a lobby-backed setting offers only the items its lobby
+---option has, since only those can be written back to it.
+---@param def AAI_SetupDef
+---@param key string
+---@return boolean
+function AAI_SetupDefs.Available(def, key)
+	local option = def.lobby and AAI_Options[def.lobby]
+	local items = option and option.value and option.value.enum_items
+	if type(items) ~= 'table' then return true end
+	return items[key] ~= nil
+end
+
+---A valid value nearest to `value`, or nil when there is none: an integer is clamped to the
+---range and put on the step from the minimum, an enum key must be one of the items on offer.
+---@param def AAI_SetupDef
+---@param value any
+---@return AAI_SetupValue?
+function AAI_SetupDefs.Clamp(def, value)
+	if def.type == 'enum' then
+		for i = 1, #def.items do
+			if def.items[i] == value and AAI_SetupDefs.Available(def, value) then return value end
+		end
+		return nil
+	end
+	local n = tonumber(value)
+	if not n then return nil end
+	local min, max, step = def.min or 0, def.max or n, def.step or 1
+	if n < min then n = min elseif n > max then n = max end
+	n = min + floor((n - min) / step + 0.5) * step
+	if n > max then n = n - step end
+	return floor(n)
+end
+
+---The value the setting starts at: the lobby's, else its own default.
+---@param def AAI_SetupDef
+---@param index integer? team or player index
+---@return AAI_SetupValue
+function AAI_SetupDefs.Default(def, index)
+	if def.lobby then
+		local option = AAI_Options[def.lobby]
+		if option ~= nil then
+			if def.type == 'enum' then
+				local key = enumKey(option, def.items)
+				if key then return key end
+			elseif option.value ~= nil then
+				return floor(option.value)
+			end
+		end
+	end
+	local default = def.default
+	if type(default) == 'function' then return default(index) end
+	if default == nil then
+		if def.type == 'enum' then return def.items[1] end
+		return def.min or 0
+	end
+	return default
+end
+
+---The next or previous valid value: one step for an integer, the neighbouring item for an enum.
+---Stays put at either end.
+---@param def AAI_SetupDef
+---@param value AAI_SetupValue
+---@param dir integer 1 or -1
+---@return AAI_SetupValue
+function AAI_SetupDefs.Step(def, value, dir)
+	if def.type == 'enum' then
+		for i = 1, #def.items do
+			if def.items[i] == value then
+				local j = i + dir
+				while def.items[j] and not AAI_SetupDefs.Available(def, def.items[j]) do j = j + dir end
+				return def.items[j] or value
+			end
+		end
+		return def.items[1]
+	end
+	return AAI_SetupDefs.Clamp(def, (tonumber(value) or 0) + dir * (def.step or 1)) or value
+end
+
+---An enum item's name alone.
+---@param def AAI_SetupDef
+---@param value AAI_SetupValue
+---@return string
+function AAI_SetupDefs.Label(def, value)
+	return def.labels and def.labels[value] or tostring(value)
+end
+
+---What an enum item gives, where the setting says (starting resources' amounts), else nil.
+---@param def AAI_SetupDef
+---@param value AAI_SetupValue
+---@return string?
+function AAI_SetupDefs.Describe(def, value)
+	return def.describe and def.describe(value --[[@as string]]) or nil
+end
+
+---The value as the menu and the summary show it.
+---@param def AAI_SetupDef
+---@param value AAI_SetupValue?
+---@return string
+function AAI_SetupDefs.Format(def, value)
+	if value == nil then return '-' end
+	local f = def.format
+	if f == 'enum' then
+		local text = AAI_SetupDefs.Label(def, value)
+		local more = AAI_SetupDefs.Describe(def, value)
+		if more then text = sformat('%s (%s)', text, more) end
+		return text
+	elseif f == 'percent' then
+		return sformat('%d%%', value)
+	elseif f == 'signed' then
+		return sformat('%+d', value)
+	elseif f == 'vps' then
+		if value == 0 then return '歼灭战' end
+		return sformat('%d', value)
+	end
+	return sformat('%d', value)
+end
+
+---@param req AAI_SetupRequire
+---@param index integer?
+---@param valueOf fun(id: string): AAI_SetupValue?
+---@return boolean
+local function requireHolds(req, index, valueOf)
+	local other = AAI_SetupDefs.ByKey[req.key]
+	if not other then return true end
+	local value = valueOf(AAI_SetupDefs.Id(other, index))
+	for i = 1, #req.values do
+		if req.values[i] == value then return true end
+	end
+	return false
+end
+
+---True while the setting's requirement holds. `valueOf` gives another setting's current value by
+---id; a player or team setting's requirement is read on the same player or team.
+---@param def AAI_SetupDef
+---@param index integer?
+---@param valueOf fun(id: string): AAI_SetupValue?
+---@return boolean
+function AAI_SetupDefs.Required(def, index, valueOf)
+	return def.requires == nil or requireHolds(def.requires, index, valueOf)
+end
+
+---Whether an enum item is offered to this player: one with a requirement of its own (a personality
+---only the Current AI has) only while that holds.
+---@param def AAI_SetupDef
+---@param key string
+---@param index integer?
+---@param valueOf fun(id: string): AAI_SetupValue?
+---@return boolean
+function AAI_SetupDefs.ItemOffered(def, key, index, valueOf)
+	local req = def.itemRequires and def.itemRequires[key]
+	return req == nil or requireHolds(req, index, valueOf)
+end
+
+---A value as it applies: an item no longer offered to this player applies as the setting's fallback.
+---@param def AAI_SetupDef
+---@param index integer?
+---@param value AAI_SetupValue?
+---@param valueOf fun(id: string): AAI_SetupValue?
+---@return AAI_SetupValue?
+function AAI_SetupDefs.Resolve(def, index, value, valueOf)
+	if def.itemRequires and type(value) == 'string' and not AAI_SetupDefs.ItemOffered(def, value, index, valueOf) then
+		return def.fallback
+	end
+	return value
+end
+
+---The difficulty, 1..4, an enum key names.
+---@param key string?
+---@return integer?
+function AAI_SetupDefs.DifficultyIndex(key)
+	for i = 1, #difficultyItems do
+		if difficultyItems[i] == key then return i end
+	end
+	return nil
+end
+
+--#endregion Helpers

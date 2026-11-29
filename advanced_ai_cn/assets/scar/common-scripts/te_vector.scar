@@ -1,0 +1,228 @@
+local abs = math.abs
+local sqrt = math.sqrt
+local cos = math.cos
+local sin = math.sin
+local acos = math.acos
+local pi = math.pi
+
+local eps = 0.001
+
+---Return World_Pos(x, 0, z)
+---@param x number
+---@param z number
+function V(x, z)
+	return World_Pos(x, 0.0, z)
+end
+
+---Normalize a vector to unit length
+---@param v Position
+---@return Position
+function VNormalize(v)
+	local lengthM = 1.0/sqrt(v.x^2 + v.y^2 + v.z^2)
+	return World_Pos(v.x * lengthM, 0.0, v.z * lengthM)
+end
+
+---Normalize a vector to unit length
+---@param v Position
+---@return Position
+function VNormalizeSafe(v)
+	if abs(v.x) < eps and abs(v.y) < eps and abs(v.z) < eps then
+		return World_Pos(1.0, 0.0, 0.0)
+	end
+	local lengthM = 1.0/sqrt(v.x^2 + v.y^2 + v.z^2)
+	return World_Pos(v.x * lengthM, 0.0, v.z * lengthM)
+end
+
+---Normalize a vector to unit length in place
+---@param v Position
+---@return Position
+function VNormalizeInPlace(v)
+	local lengthM = 1.0/sqrt(v.x^2 + v.y^2 + v.z^2)
+	v.x = v.x * lengthM
+	v.y = v.y * lengthM
+	v.z = v.z * lengthM
+	return v
+end
+
+---Normalize a vector to unit length in place
+---@param v Position
+---@return Position
+function VNormalizeInPlaceSafe(v)
+	local lenSq = VLenSq(v)
+	if lenSq < eps then
+		v.x = 1.0
+		v.y = 0.0
+		v.z = 0.0
+		return v
+	end
+	local lengthM = 1.0/sqrt(lenSq)
+	v.x = v.x * lengthM
+	v.y = v.y * lengthM
+	v.z = v.z * lengthM
+	return v
+end
+
+---Angle in radians, 0 to pi, between two vectors in the xz plane; they need not be unit length.
+---A vector with no xz length has no direction -- Squad_GetHeading averages its members, so a
+---squad facing every way reads as one -- and then this returns `degenerate`: pi by default, so
+---"is it within X of" tests fail. A caller testing "is it more than X off" passes 0.0.
+---@param v1 Position
+---@param v2 Position
+---@param degenerate? number returned when either vector has no xz length; pi when omitted
+---@return number
+function VAngleBetween(v1, v2, degenerate)
+	local lenSq1 = v1.x * v1.x + v1.z * v1.z
+	local lenSq2 = v2.x * v2.x + v2.z * v2.z
+	if lenSq1 < eps or lenSq2 < eps then
+		return degenerate or pi
+	end
+	-- Rounding can carry the cosine of parallel vectors just past +-1, where acos is NaN.
+	local c = (v1.x * v2.x + v1.z * v2.z) / (sqrt(lenSq1) * sqrt(lenSq2))
+	if c > 1.0 then c = 1.0 elseif c < -1.0 then c = -1.0 end
+	return acos(c)
+end
+
+---@param v1 Position
+---@param v2 Position
+---@return number
+function VDotProduct(v1, v2)
+	return v1.x * v2.x + v1.y * v2.y + v1.z * v2.z
+end
+
+---@param v Position
+---@return number
+function VLen(v)
+	return sqrt(v.x^2 + v.y^2 + v.z^2)
+end
+
+---@param v Position
+---@return number
+function VLenSq(v)
+	return v.x^2 + v.y^2 + v.z^2
+end
+
+---@param v Position
+---@param newLength number
+function VSetLen(v, newLength)
+	local mult = newLength / sqrt(v.x^2 + v.y^2 + v.z^2)
+	v.x = v.x * mult
+	v.y = v.y * mult
+	v.z = v.z * mult
+end
+
+---@param v Position
+---@param newLength number
+---@param curLen number
+function VSetLenExt(v, newLength, curLen)
+	local mult = newLength / curLen
+	v.x = v.x * mult
+	v.y = v.y * mult
+	v.z = v.z * mult
+end
+
+---@param v Position
+---@param newLength number
+function VSetLenSafe(v, newLength)
+	local len = VLen(v)
+	if len > eps then
+		local mult = newLength / len
+		v.x = v.x * mult
+		v.y = v.y * mult
+		v.z = v.z * mult
+	end
+end
+
+---@param v1 Position
+---@param v2 Position
+---@return Position
+function VAdd(v1, v2)
+	return World_Pos(v1.x + v2.x, v1.y + v2.y, v1.z + v2.z)
+end
+
+---@param v1 Position
+---@param v2 Position
+---@return Position
+function VSubtract(v1, v2)
+	return World_Pos(v1.x - v2.x, v1.y - v2.y, v1.z - v2.z)
+end
+
+---Add two vectors with multiplication
+---@param v1 Position
+---@param v2 Position
+---@param mult number
+---@return Position
+function VAddMult(v1, v2, mult)
+	return World_Pos(v1.x + v2.x * mult, v1.y + v2.y * mult, v1.z + v2.z * mult)
+end
+
+---@param v1 Position
+---@param v2 Position
+---@return Position
+function VVMult(v1, v2)
+	return World_Pos(v1.x * v2.x, v1.y * v2.y, v1.z * v2.z)
+end
+
+---@param v Position
+---@param value number
+---@return Position
+function VMult(v, value)
+	return World_Pos(v.x * value, v.y * value, v.z * value)
+end
+
+---@param v Position
+---@param angle number Radians
+---@return Position
+function VRotate(v, angle)
+	local angle_sin = sin(angle)
+	local angle_cos = cos(angle)
+	local result = World_Pos(v.x, v.y, v.z)
+	result.x = angle_cos * v.x - angle_sin * v.z
+	result.z = angle_sin * v.x + angle_cos * v.z
+	return result
+end
+
+---@param v Position
+---@param angle number Radians
+---@return Position
+function VRotateInPlace(v, angle)
+	local angle_sin = sin(angle)
+	local angle_cos = cos(angle)
+	local x = v.x
+	v.x = angle_cos * x - angle_sin * v.z
+	v.z = angle_sin * x + angle_cos * v.z
+	return v
+end
+
+---Calculates a new position by moving towards a position by distance
+---@param pos Position
+---@param towards Position
+---@param distance number
+---@return Position
+function VTowards(pos, towards, distance)
+	if distance < eps then return pos end
+	local diffV = VSubtract(towards, pos)
+	local len = sqrt(diffV.x^2 + diffV.y^2 + diffV.z^2)
+	if len > distance then
+		local lenDiv = 1.0 / len
+		diffV.x = diffV.x * lenDiv
+		diffV.y = diffV.y * lenDiv
+		diffV.z = diffV.z * lenDiv
+		return VAddMult(pos, diffV, distance)
+	end
+	return towards
+end
+
+---Calculates a new position by moving towards an angle (in radians) by distance
+---@param pos Position
+---@param towards number
+---@param distance number
+---@return Position
+function VTowardsAngle(pos, towards, distance)
+	return World_Pos(pos.x + distance * cos(towards), pos.y, pos.z + distance * sin(towards))
+end
+
+---@param v Position
+---@return Position
+function VOnTerrain(v)
+	return World_Pos(v.x, World_GetHeightAt(v.x, v.z), v.z)
+end

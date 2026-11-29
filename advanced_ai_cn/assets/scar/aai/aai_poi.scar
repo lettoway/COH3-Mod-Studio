@@ -1,0 +1,2097 @@
+-- Points of interest built from remembered unit observations, in real distances. Concentrations
+-- and blobs are a coarse and a fine pass over the same per-unit list; POI.md has the design.
+
+AAI_POI = {}
+
+AAI_POI_Kind_Concentration = 1
+AAI_POI_Kind_Blob = 2
+-- A defended position: static, deployed and dug-in units, remembered for minutes. What the
+-- tasking system forms objectives against; nothing in combat reads it.
+AAI_POI_Kind_Stronghold = 3
+
+---@class AAI_POI_Unit
+---@field id integer
+---@field team integer
+---@field x number             where it was when last observed
+---@field z number
+---@field seen number          game time of that observation
+---@field cycle integer        update cycle it was observed in
+---@field deployed boolean     a sync weapon that was not moving, so it must unpack to leave
+---@field persist number       how long to go on believing in it, as a span multiplier
+---@field mobile boolean       false for emplacements and buildings
+---@field line boolean         counts toward the friendly line: no vehicle, no team weapon
+---@field mass number          Base weight: how much army is here, never negative
+---@field cost number          aggregate resource value, so a win can be judged worth taking
+---@field aoe number           suppression / area-damage tooling, from SquadAoeWeights
+---@field heavy number         fear of a heavy tank, from HeavyTanks; 0 for anything else
+---@field heavyInf boolean     a heavy only infantry needs to fear (Brummbar)
+---@field ax number            where the unit really is, tracked through the fog for prediction
+---@field az number
+---@field tracked integer      the cycle the walker last found it in the world
+---@field gone boolean         two cycles without the walker finding it: no longer in the world
+---@field px number            believed position: last seen, drifted toward `ax` as far as it could have gone
+---@field pz number
+---@field located number       0..1, the share of its mass that fits where it is believed to be
+---@field residual number      metres of position uncertainty left after the prediction
+---@field snr number?          its snare's reach (AAI_Snare.RangeOf) when seen with one; nil in a record from before
+---@field rng number?          the range it could fire at when seen; nil in a record from before
+---@field weights number[]
+
+---@class AAI_POI_Group
+---@field id integer           stable while the group stays tracked
+---@field kind integer
+---@field team integer
+---@field x number             mass-weighted centroid
+---@field z number
+---@field radius number        furthest member from the centroid
+---@field axisX number         unit vector along the group's long axis
+---@field axisZ number
+---@field extMajor number      half-extent along that axis
+---@field extMinor number      half-extent across it
+---@field believed number      decayed mass of every member
+---@field seen number          mass of the members visible right now
+---@field confidence number    seen / believed, 0 when entirely remembered
+---@field weights number[]
+---@field cost number          aggregate resource value of the members, decayed like the weights
+---@field guard number         Stationary + Emplacement + AntiTank + weighted aoe: how hard the ground is held
+---@field aoe number           summed SquadAoeWeights + a share of Indirect: the tooling that punishes a clump
+---@field heavy number         summed heavy-tank fear over trust
+---@field heavyInf number      the part of it only infantry needs to fear
+---@field heavyReach number    how far its slowest-remembered heavy could have gone since seen
+---@field vx number
+---@field vz number
+---@field members integer
+---@field speed number fastest member's max speed
+---@field own boolean built from the team's own units rather than from what the enemy saw
+
+AAI_POI_Var = {
+	__skipsave = true,
+}
+
+local sqrt = math.sqrt
+local min = math.min
+local max = math.max
+local sformat = string.format
+
+local scratchUnit = {}
+local scratchUsed = {}
+local scratchTrust = {}
+local scratchMass = {}
+local scratchMember = {}
+
+function AAI_POI_Init()
+	AAI_POI_Var = {
+		__skipsave = true,
+
+		-- Two stores, because the horizons differ. `Units` holds what the other side has seen
+		-- and is what every belief rule applies to; `OwnUnits` holds every unit unconditionally
+		-- and is a team's knowledge of itself, which is never stale and never decays.
+		---@type table<integer, AAI_POI_Unit>
+		Units = {},
+		UnitCount = 0,
+		---@type table<integer, AAI_POI_Unit>
+		OwnUnits = {},
+		OwnUnitCount = 0,
+
+		-- All three are indexed by the team that owns the units. `ObservedConcentrations` and
+		-- `Blobs` are read by the OTHER team; `Concentrations` is read by that team itself, and
+		-- reading another team's is perfect information.
+		---@type table<integer, AAI_POI_Group[]>
+		Concentrations = {{}, {}},
+		---@type table<integer, AAI_POI_Group[]>
+		ObservedConcentrations = {{}, {}},
+		---@type table<integer, AAI_POI_Group[]> the durable ones, rebuilt each cycle
+		DurableConcentrations = {{}, {}},
+		-- Per enemy team: the account (roster, located, unlocated, unaccounted, behind, pool),
+		-- the activity read (sightings, cells, dshare, level) and the share history behind it.
+		Account = {{}, {}},
+		Activity = {{}, {}},
+		ShareHist = {{}, {}},
+		AccountLogged = 0.0,
+		---@type table<integer, AAI_POI_Group[]>
+		Blobs = {{}, {}},
+		-- Observed like `ObservedConcentrations`, read by the other team.
+		---@type table<integer, AAI_POI_Group[]>
+		Strongholds = {{}, {}},
+
+		NextId = 1,
+		Cycle = 1,
+		LastTime = 0.0,
+		LastCost = 0.0,
+		Pruned = 0,
+
+		---@type AAI_POI_Group[]
+		Inserted = {},
+	}
+
+	-- Same bounds the weight grid is built on, read from the one source rather than restated.
+	local minX, minZ, maxX, maxZ = TEUtils.GetWorldInteractableCoordBounds()
+	local halfW = math.max(math.abs(minX), math.abs(maxX))
+	local halfH = math.max(math.abs(minZ), math.abs(maxZ))
+	AAI_POI_Var.Grid = SpatialGrid:new(0.0, 0.0, halfW * 2.0, halfH * 2.0,
+		AAI_D_Settings.POI_LookupCellSize)
+end
+
+-- What a squad is worth, as one number. Manpower is the unit; munitions buy less staying power
+-- per point and fuel buys much more, which is the same weighting the low-hp-enemy read uses --
+-- shared from here so the two cannot drift. Per blueprint and per player, and constant for both,
+-- so it is asked once.
+---@param c table<ResourceName, number>
+---@return number
+function AAI_POI.WeighCost(c)
+	return c.manpower + c.munition * AAI_D_Settings.POI_CostMunitionWeight
+		+ c.fuel * AAI_D_Settings.POI_CostFuelWeight
+end
+
+-- By player id and blueprint name: in game a player or blueprint handle is new on every call, so a memo keyed by
+-- the handles themselves never hits.
+local aai_poi_costOf = {}
+
+---@param player Player
+---@param blueprint SquadPBG
+---@return number
+function AAI_POI.CostOf(player, blueprint)
+	local id = Player_GetID(player)
+	local byBP = aai_poi_costOf[id]
+	if not byBP then
+		byBP = {}
+		aai_poi_costOf[id] = byBP
+	end
+	local name = BP_GetName(blueprint)
+	local c = byBP[name]
+	if c == nil then
+		c = AAI_POI.WeighCost(Player_GetSquadBPCost(player, blueprint))
+		byBP[name] = c
+	end
+	return c
+end
+
+---@param squad Squad
+---@return number
+function AAI_POI.SquadCost(squad)
+	return AAI_POI.CostOf(Squad_GetPlayerOwner(squad), Squad_GetBlueprint(squad))
+end
+
+-- GetSpeedInfo walks a squad's entities, and the answer is per blueprint, so ask it once.
+local aai_poi_speedCache = {}
+
+---@param squad Squad
+---@return number metres per second, or the infantry default when the engine has nothing
+function AAI_POI.SquadSpeed(squad)
+	local bp = BP_GetName(Squad_GetBlueprint(squad))
+	local cached = aai_poi_speedCache[bp]
+	if cached then return cached end
+	local info = TEUtils.GetSpeedInfo(squad)
+	local v = info and info.speed_max or AAI_D_Settings.POI_InfantrySpeed
+	aai_poi_speedCache[bp] = v
+	return v
+end
+
+---Credit a sighting to the history layer: mass times the seconds since the unit's last
+---credit (capped), over the decay constant, so a cell reads as the mass that stood there on
+---average over the last POI_HistoryTau seconds.
+local function aai_poi_historyAdd(unit, teamIndex, x, z, now)
+	local S = AAI_D_Settings
+	local H = AAI_POI_Var.History
+	if not H then H = {{}, {}}; AAI_POI_Var.History = H end
+	local h = H[teamIndex]
+	if not h then return end
+	local tau = S.POI_HistoryTau
+	local dt = min(S.POI_HistoryStepMax, now - (unit.histT or (now - S.POI_HistoryStepMax)))
+	unit.histT = now
+	if dt <= 0.0 or (unit.mass or 0.0) <= 0.0 then return end
+	local cell = S.POI_HistoryCell
+	local key = math.floor(x / cell) * 4096 + math.floor(z / cell)
+	local c = h[key]
+	if not c then
+		c = { v = 0.0, t = now, x = (math.floor(x / cell) + 0.5) * cell, z = (math.floor(z / cell) + 0.5) * cell }
+		h[key] = c
+	end
+	c.v = c.v * math.exp(-(now - c.t) / tau) + unit.mass * dt / tau
+	c.t = now
+end
+
+---The decayed mass of `teamIndex` sighted round a spot over the match: the history layer's cells
+---whose centre lies within `radius` plus half a cell's diagonal. 0 before any sighting.
+---@param teamIndex integer whose units
+---@param x number
+---@param z number
+---@param radius number
+---@param now number?
+---@return number mass
+function AAI_POI.HistoryNear(teamIndex, x, z, radius, now)
+	local H = AAI_POI_Var.History
+	local h = H and H[teamIndex]
+	if not h then return 0.0 end
+	now = now or World_GetGameTime()
+	local S = AAI_D_Settings
+	local cell, tau = S.POI_HistoryCell, S.POI_HistoryTau
+	local reach = radius + cell * 0.7071
+	local reachSq = reach * reach
+	local ix0, ix1 = math.floor((x - reach) / cell), math.floor((x + reach) / cell)
+	local iz0, iz1 = math.floor((z - reach) / cell), math.floor((z + reach) / cell)
+	local total = 0.0
+	for ix = ix0, ix1 do
+		for iz = iz0, iz1 do
+			local c = h[ix * 4096 + iz]
+			if c and (c.x - x) ^ 2 + (c.z - z) ^ 2 <= reachSq then
+				total = total + c.v * math.exp(-(now - c.t) / tau)
+			end
+		end
+	end
+	return total
+end
+
+---Record what was seen of one unit, from the walk that already computed its weights.
+---@param id integer squad or entity id, kept distinct by the caller
+---@param teamIndex integer
+---@param x number
+---@param z number
+---@param weights number[]
+---@param mobile boolean
+---@param deployed boolean
+---@param speed? number max speed, for judging whether a line can disengage from this
+---@param persist? number span multiplier from what the unit was doing when seen
+---@param cost? number aggregate resource value, from AAI_POI.SquadCost
+---@param own? boolean write to `OwnUnits` rather than to the sighting store. Two tables and not
+---one flagged record: a record cannot carry both a sighting time and an always-current one, and
+---every belief rule keys off exactly that field. A flag rather than the table itself, because the
+---caller would have to read `OwnUnits` before the guard below can create it.
+---@param line? boolean counts toward the friendly line. Read from the own store only.
+---@param aoe? number the unit's suppression / area-damage tooling, from
+---AAI_D_Settings.SquadAoeWeights. Not a weight type: Clump measures how punishable a target
+---is, and nothing in the weight vector says what a unit can do to a clump.
+---@param heavy? number heavy-tank fear from AAI_D_Settings.HeavyTanks, 0 for anything else
+---@param heavyInf? boolean the fear is for infantry only
+---@param snareRange? number the reach of its snare (AAI_Snare.RangeOf), when it carries one
+---@param fireRange? number the range it can fire at (Squad_GetEffectiveMaxWeaponRange)
+function AAI_POI.Observe(id, teamIndex, x, z, weights, mobile, deployed, speed, persist, cost, own, line, aoe, heavy, heavyInf, snareRange, fireRange)
+	if not AAI_POI_Var.Units then AAI_POI_Init() end
+	local store = own and AAI_POI_Var.OwnUnits or AAI_POI_Var.Units
+	local unit = store[id]
+	if not unit then
+		unit = { id = id, weights = {} }
+		store[id] = unit
+	end
+	local w = unit.weights
+	for t = 1, AAI_D_WeightType.Count do
+		w[t] = weights[t] or 0.0
+	end
+	-- Base only: some weight types are deliberately negative, so a sum across them is not a
+	-- magnitude. The signs stay meaningful in the vector the composition read uses.
+	local mass = w[AAI_D_WeightType.Base]
+	unit.mass = mass > 0.0 and mass or 0.0
+	unit.cost = cost or 0.0
+	unit.aoe = aoe or 0.0
+	unit.heavy = heavy or 0.0
+	unit.heavyInf = heavyInf == true
+	unit.snr = snareRange
+	unit.rng = fireRange
+	unit.team = teamIndex
+	-- A unit that keeps turning up in the same place is a position; one that moved starts the
+	-- count over. This is what lets the base falloff stay short.
+	local confirmed = 0.0
+	if unit.seen then
+		local dx, dz = x - unit.x, z - unit.z
+		local r = AAI_D_Settings.POI_ConfirmRadius
+		if dx * dx + dz * dz <= r * r then
+			confirmed = min(AAI_D_Settings.POI_ConfirmPersistMax,
+				(unit.confirmed or 0.0) + AAI_D_Settings.POI_ConfirmPersistPerSighting)
+		end
+	end
+	unit.confirmed = confirmed
+	unit.x, unit.z = x, z
+	unit.ax, unit.az = x, z
+	unit.tracked = AAI_POI_Var.Cycle
+	unit.gone = false
+	unit.px, unit.pz, unit.located, unit.residual = x, z, 1.0, 0.0
+	unit.seen = World_GetGameTime()
+	if not own then aai_poi_historyAdd(unit, teamIndex, x, z, unit.seen) end
+	unit.cycle = AAI_POI_Var.Cycle
+	unit.mobile = mobile
+	unit.deployed = deployed
+	unit.line = line == true
+	unit.speed = speed or 0.0
+	unit.persist = min(AAI_D_Settings.POI_PersistMaxConfirmed,
+		(persist or 1.0) * (1.0 + confirmed))
+end
+
+---Seconds a unit's position stays exact before the falloff starts. What cannot move is never
+---wrong about where it is -- until it is not there at all, and then the window has to end or
+---nothing ever forgets it: a destroyed bunker was believed for the rest of the match and held
+---a line in front of itself for 22 minutes.
+---@param unit AAI_POI_Unit
+---@return number
+local function aai_poi_exactWindow(unit)
+	if not unit.mobile then return unit.gone and 0.0 or math.huge end
+	if unit.deployed then return AAI_D_Settings.POI_ExactWindowDeployed end
+	return AAI_D_Settings.POI_ExactWindow
+end
+
+---Share of a unit's remembered mass that still counts, on the caller's horizon: a
+---concentration goes on believing long after a blob has given the same squads up. This is
+---existence, not position -- position is `located`, from the prediction -- so it fades as an
+---exponential with a tail rather than reaching zero on a clock, and a unit the walker no
+---longer finds in the world fades POI_GoneSpanMult as fast.
+---@param unit AAI_POI_Unit
+---@param now number
+---@param span? number falloff seconds; defaults to the short one
+---@return number
+local function aai_poi_trust(unit, now, span)
+	local S = AAI_D_Settings
+	local persist = unit.persist or 1.0
+	local exact = aai_poi_exactWindow(unit)
+	if exact ~= math.huge then exact = exact * persist end
+	local age = now - unit.seen
+	if age <= exact then return 1.0 end
+	span = (span or S.POI_UnitFalloff) * persist
+	if unit.gone then span = span * S.POI_GoneSpanMult end
+	if span <= 0.0 then return 0.0 end
+	local f = math.exp(-(age - exact) / span)
+	return f > S.POI_TrustFloor and f or 0.0
+end
+
+---The walker found this remembered unit in the world but nobody on the other side can see
+---it: its true position is kept for the prediction. Only for units already observed once.
+---@param id integer
+---@param teamIndex integer
+---@param x number
+---@param z number
+function AAI_POI.Track(id, teamIndex, x, z)
+	local units = AAI_POI_Var.Units
+	local unit = units and units[id]
+	if not unit or unit.team ~= teamIndex then return end
+	unit.ax, unit.az = x, z
+	unit.tracked = AAI_POI_Var.Cycle
+end
+
+---Spread, not fade. For every remembered mobile unit past its exact window: how far it could
+---have gone since it was seen (speed x POI_SpreadSpeedFactor x time, capped), the believed
+---position drifted from where it was seen toward where it really is by POI_PredictShare of
+---that -- the way a player guesses right about where a squad went, bounded by physics -- and
+---the rest of the reach left as uncertainty: `located` is the share of its mass that fits
+---within POI_SpreadRadius of the believed position, the remainder is the unlocated reserve.
+---A unit the walker has not found for two cycles is `gone`. Static units never move.
+---@param now number
+---@return integer predicted units with a drift
+---@return number[] unlocated mass per owning team, over the concentration horizon
+function AAI_POI.Predict(now)
+	local S = AAI_D_Settings
+	local units = AAI_POI_Var.Units
+	local cycle = AAI_POI_Var.Cycle
+	-- The guess is the observing team's, at its difficulty and the fog-of-war insight
+	-- setting: Easy does not guess at all by default.
+	local shareFor = {
+		AAI_FogInsightValue(AAI_TeamDifficulty(2), S.POI_PredictShare, S.POI_PredictShareTop),
+		AAI_FogInsightValue(AAI_TeamDifficulty(1), S.POI_PredictShare, S.POI_PredictShareTop),
+	}
+	local spreadR = S.POI_SpreadRadius
+	local span = S.POI_ConcentrationFalloff
+	local predicted = 0
+	local unlocated = { 0.0, 0.0 }
+	local located = { 0.0, 0.0 }
+	-- Per owning team, the mobile squads the belief accounts for, each by its trust: what the opening prior leaves out.
+	local accounted = { 0.0, 0.0 }
+	for _, unit in pairs(units) do
+		if not unit.mobile then
+			-- A static neither seen nor found in the world is one that has been destroyed: the
+			-- same two-cycle rule the mobiles get, without which its window never ends.
+			unit.gone = (shareFor[unit.team] or 0.0) > 0.0 and (unit.tracked or 0) < cycle - 1
+		end
+		local exact = aai_poi_exactWindow(unit)
+		local age = now - (unit.seen or now)
+		if not unit.mobile or age <= exact then
+			unit.px, unit.pz, unit.located, unit.residual = unit.x, unit.z, 1.0, 0.0
+			if located[unit.team] then
+				local tr = aai_poi_trust(unit, now, span)
+				located[unit.team] = located[unit.team] + (unit.mass or 0.0) * tr
+				if unit.mobile and (unit.mass or 0.0) > 0.0 then accounted[unit.team] = accounted[unit.team] + tr end
+			end
+		else
+			local share = shareFor[unit.team] or 0.0
+			-- Knowing a unit is no longer in the world is insight too: none at zero.
+			unit.gone = share > 0.0 and (unit.tracked or 0) < cycle - 1
+			local reach = (unit.speed or S.POI_InfantrySpeed) * S.POI_SpreadSpeedFactor * (age - exact)
+			if reach > S.POI_SpreadReachMax then reach = S.POI_SpreadReachMax end
+			local px, pz, residual = unit.x, unit.z, reach
+			if not unit.gone and unit.ax then
+				local dx, dz = unit.ax - unit.x, unit.az - unit.z
+				local d = math.sqrt(dx * dx + dz * dz)
+				if d > 1e-6 then
+					local step = (d < reach and d or reach) * share
+					px, pz = unit.x + dx / d * step, unit.z + dz / d * step
+					predicted = predicted + 1
+				end
+				residual = reach * (1.0 - share)
+			end
+			unit.px, unit.pz, unit.residual = px, pz, residual
+			local q = residual / spreadR
+			unit.located = 1.0 / (1.0 + q * q)
+			local t = unit.team
+			if unlocated[t] then
+				local tr = aai_poi_trust(unit, now, span)
+				local m = (unit.mass or 0.0) * tr
+				unlocated[t] = unlocated[t] + m * (1.0 - unit.located)
+				located[t] = located[t] + m * unit.located
+				if m > 0.0 then accounted[t] = accounted[t] + tr end
+			end
+		end
+	end
+	AAI_POI_Var.Unlocated = unlocated
+	AAI_POI_Var.Located = located
+	AAI_POI_Var.Accounted = accounted
+	AAI_POI_Var.Predicted = predicted
+	return predicted, unlocated
+end
+
+---The account, per enemy team: its whole roster (`AAI_D_Var.TeamTotalWeights`, Base) against
+---the mass the field has located and the mass it holds as an unlocated reserve; the remainder
+---is unaccounted for -- units nobody has seen, or seen too long ago to trust.
+---@return table[] per team: roster, located, unlocated, unaccounted
+function AAI_POI.Account()
+	local W = AAI_D_WeightType
+	local acc = AAI_POI_Var.Account
+	if not acc then acc = {{}, {}}; AAI_POI_Var.Account = acc end
+	for t = 1, 2 do
+		local tw = AAI_D_Var and AAI_D_Var.TeamTotalWeights and AAI_D_Var.TeamTotalWeights[t]
+		local roster = tw and tw[W.Base] or 0.0
+		local located = AAI_POI_Var.Located and AAI_POI_Var.Located[t] or 0.0
+		local unlocated = AAI_POI_Var.Unlocated and AAI_POI_Var.Unlocated[t] or 0.0
+		local a = acc[t]
+		a.roster, a.located, a.unlocated = roster, located, unlocated
+		a.unaccounted = max(0.0, roster - located - unlocated)
+	end
+	return acc
+end
+
+---How much of the map the enemy team has been active on over POI_ActivityWindow: the distinct
+---POI_ActivityCell cells its sightings fell in, and how far its held share moved. Level 1 is
+---a team attacking all over the map; 0 is silence.
+---@param now number
+---@return table[] per team: sightings, cells, dshare, level
+function AAI_POI.Activity(now)
+	local S = AAI_D_Settings
+	local act = AAI_POI_Var.Activity
+	if not act then act = {{}, {}}; AAI_POI_Var.Activity = act end
+	local hist = AAI_POI_Var.ShareHist
+	if not hist then hist = {{}, {}}; AAI_POI_Var.ShareHist = hist end
+	local cell, window = S.POI_ActivityCell, S.POI_ActivityWindow
+	local seenCells = {{}, {}}
+	local cells, sightings = { 0, 0 }, { 0, 0 }
+	for _, unit in pairs(AAI_POI_Var.Units) do
+		local t = unit.team
+		if seenCells[t] and unit.seen and now - unit.seen <= window then
+			sightings[t] = sightings[t] + 1
+			local key = math.floor(unit.x / cell) * 4096 + math.floor(unit.z / cell)
+			if not seenCells[t][key] then seenCells[t][key] = true; cells[t] = cells[t] + 1 end
+		end
+	end
+	local players = { 0, 0 }
+	for i = 1, World_GetPlayerCount() do
+		local tm = TEUtils.TeamIndex(World_GetPlayerAt(i))
+		if players[tm] then players[tm] = players[tm] + 1 end
+	end
+	for t = 1, 2 do
+		local share = AAI_C and AAI_C.PointsHeldShare and AAI_C.PointsHeldShare(t) or 0.5
+		local h = hist[t]
+		h[#h + 1] = { t = now, s = share }
+		while #h > 1 and now - h[1].t > window do table.remove(h, 1) end
+		local dshare = math.abs(share - h[1].s)
+		local a = act[t]
+		a.sightings, a.cells, a.dshare = sightings[t], cells[t], dshare
+		local cellsFull = S.POI_ActivityCellsPerPlayer * max(1, players[t])
+		a.level = max(min(1.0, cells[t] / cellsFull), min(1.0, dshare / S.POI_ActivityShareFull))
+	end
+	return act
+end
+
+---When the enemy is quiet and the observing team is behind on territory, the unaccounted mass
+---is believed to be reinforcing the enemy's strongholds, in proportion to their mass
+---(`attributed` on each); a team active across the map has no such reserve to give.
+function AAI_POI.Attribute()
+	local S = AAI_D_Settings
+	for t = 1, 2 do
+		local acc = AAI_POI_Var.Account and AAI_POI_Var.Account[t]
+		local act = AAI_POI_Var.Activity and AAI_POI_Var.Activity[t]
+		local list = AAI_POI_Var.Strongholds and AAI_POI_Var.Strongholds[t]
+		local shareOf = AAI_C and AAI_C.PointsHeldShare
+		local ownShare = shareOf and shareOf(3 - t) or 0.5
+		local enemyShare = shareOf and shareOf(t) or 0.5
+		local behind = max(0.0, min(1.0, (enemyShare - ownShare) / S.POI_AttributeBehindFull))
+		local pool = 0.0
+		if acc and act then pool = (acc.unaccounted or 0.0) * (1.0 - (act.level or 0.0)) * behind * S.POI_AttributeShare end
+		local sum = 0.0
+		if list then
+			for i = 1, #list do sum = sum + list[i].believed end
+			for i = 1, #list do
+				local g = list[i]
+				g.attributed = sum > 0.0 and pool * g.believed / sum or 0.0
+			end
+		end
+		if acc then acc.behind, acc.pool = behind, pool end
+	end
+end
+
+---A concentration is durable when it weighs POI_DurableRosterShare of the roster or overlaps a
+---stronghold; a few mobile squads are not a position and dissolve. Rebuilds DurableConcentrations.
+function AAI_POI.Durability()
+	local S = AAI_D_Settings
+	for t = 1, 2 do
+		local roster = AAI_POI_Var.Account and AAI_POI_Var.Account[t] and AAI_POI_Var.Account[t].roster or 0.0
+		local list = AAI_POI_Var.ObservedConcentrations[t]
+		local sh = AAI_POI_Var.Strongholds and AAI_POI_Var.Strongholds[t]
+		local out = AAI_POI_Var.DurableConcentrations[t]
+		for k = #out, 1, -1 do out[k] = nil end
+		for i = 1, #list do
+			local g = list[i]
+			local durable = g.believed >= roster * S.POI_DurableRosterShare
+			if not durable and sh then
+				for k = 1, #sh do
+					local o = sh[k]
+					local dx, dz = o.x - g.x, o.z - g.z
+					local r = (g.radius or 0.0) + (o.radius or 0.0) + S.POI_DurableOverlap
+					if dx * dx + dz * dz <= r * r then durable = true; break end
+				end
+			end
+			g.durable = durable
+			if durable then out[#out + 1] = g end
+		end
+	end
+end
+
+---Can the side that remembers this unit currently see where it was last seen?
+---@param unit AAI_POI_Unit
+---@return boolean
+local function aai_poi_groundVisible(unit)
+	local watchTeam = TEUtils.EnemyTeamIndex(unit.team)
+	local pos = World_Pos(unit.px or unit.x, 0.0, unit.pz or unit.z)
+	for i = 1, World_GetPlayerCount() do
+		if AAI_Players[i] and AAI_EnabledPlayers[i] then
+			local watcher = World_GetPlayerAt(i)
+			if TEUtils.TeamIndex(watcher) == watchTeam
+					and Player_CanSeePosition(watcher, pos) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+---Drop units whose memory has run out.
+---@param now number
+---@return integer remaining
+local function aai_poi_prune(now)
+	local units = AAI_POI_Var.Units
+	local pruned, remaining, contradicted = 0, 0, 0
+	local cycle = AAI_POI_Var.Cycle
+	local contradictP = AAI_D_Settings.POI_PersistContradicted
+	-- The longest horizon any pass uses, or a unit is dropped while a slower pass still
+	-- wants it.
+	local longest = AAI_D_Settings.POI_UnitFalloff
+	if AAI_D_Settings.POI_ConcentrationFalloff > longest then
+		longest = AAI_D_Settings.POI_ConcentrationFalloff
+	end
+	if AAI_D_Settings.POI_StrongholdFalloff > longest then
+		longest = AAI_D_Settings.POI_StrongholdFalloff
+	end
+	for id, unit in pairs(units) do
+		-- Not seen this cycle and we can see where it was: it is gone. Only asked past the
+		-- exact window, where a missed observation would say more about update order.
+		-- Only a sharp belief can be contradicted: seeing an empty spot says nothing about a
+		-- unit that could be anywhere within its residual reach.
+		if unit.cycle ~= cycle and (unit.persist or 1.0) > contradictP
+				and aai_poi_trust(unit, now, longest) < 1.0
+				and (unit.residual or 0.0) <= AAI_D_Settings.POI_ContradictResidual
+				and aai_poi_groundVisible(unit) then
+			unit.persist = contradictP
+			contradicted = contradicted + 1
+		end
+		if aai_poi_trust(unit, now, longest) <= 0.0 then
+			units[id] = nil
+			pruned = pruned + 1
+		else
+			remaining = remaining + 1
+		end
+	end
+	AAI_POI_Var.Pruned = pruned
+	AAI_POI_Var.Contradicted = contradicted
+	AAI_POI_Var.UnitCount = remaining
+	return remaining
+end
+
+---Drop own units the squad walk did not reach. Nothing is believed in this store, so a miss is
+---a death rather than a memory running out -- but the walk is split across ticks, so a squad
+---that spawned behind its own bucket is missed once and only a second miss is gone.
+---@param cycle integer
+---@return integer remaining
+local function aai_poi_pruneOwn(cycle)
+	local units = AAI_POI_Var.OwnUnits
+	local pruned, remaining = 0, 0
+	-- Per team, its mobile squads: the army count the opening prior spreads (an enemy's army total is known).
+	local mobile = { 0, 0 }
+	for id, unit in pairs(units) do
+		if cycle - (unit.cycle or cycle) >= 2 then
+			units[id] = nil
+			pruned = pruned + 1
+		else
+			remaining = remaining + 1
+			local t = unit.team
+			if unit.mobile and (unit.mass or 0.0) > 0.0 and mobile[t] then mobile[t] = mobile[t] + 1 end
+		end
+	end
+	AAI_POI_Var.OwnPruned = pruned
+	AAI_POI_Var.OwnUnitCount = remaining
+	AAI_POI_Var.MobileCount = mobile
+	return remaining
+end
+
+--#region Opening prior
+
+-- Before a team has seen the enemy it still knows where the enemy can be: the enemy's squads its belief does not
+-- account for, spread over the ground they could have walked to from their HQs, more on their own side of the map and
+-- by the capture points. ContactAt reads it for the callers that ask. The geometry is probed once, at load, and saved
+-- in AAI_POI_Prior; the weights and the spread are worked out each cycle in AAI_POI_Var.Prior.
+
+---@class AAI_POI_PriorGrid
+---@field cell number        metres a side
+---@field ox number          world x and z of the grid's first edge; the grid is square
+---@field nx integer         cells a side
+---@field ground number[]    per cell (iz * nx + ix + 1): the share of it a squad can stand on
+---@field dist number[][]    per team, per cell: path metres from the team's nearest HQ, -1 where none reaches
+---@field point number[]     per cell: metres from its centre to the nearest capture point
+
+---@class AAI_POI_PriorTeam
+---@field s number[]         per cell, the static weight of the enemy being there: ground, side and points
+---@field w number[]         per cell, that times how surely the enemy could have walked there by now
+---@field sum number         the sum of w
+---@field full boolean       the enemy could have walked everywhere: w no longer changes
+---@field n number           the enemy's mobile squads the belief does not account for
+---@field scale number       n / sum: expected squads per unit of w
+
+local priorHeapK, priorHeapD = {}, {}
+
+---@param n integer entries in the heap
+---@param k integer
+---@param d number
+---@return integer n
+local function aai_poi_heapPush(n, k, d)
+	local hk, hd = priorHeapK, priorHeapD
+	n = n + 1
+	local i = n
+	while i > 1 do
+		local p = i // 2
+		if hd[p] <= d then break end
+		hk[i], hd[i] = hk[p], hd[p]
+		i = p
+	end
+	hk[i], hd[i] = k, d
+	return n
+end
+
+---@param n integer entries in the heap, at least one
+---@return integer n
+---@return integer k
+---@return number d
+local function aai_poi_heapPop(n)
+	local hk, hd = priorHeapK, priorHeapD
+	local k, d = hk[1], hd[1]
+	local lk, ld = hk[n], hd[n]
+	hk[n], hd[n] = nil, nil
+	n = n - 1
+	if n > 0 then
+		local i = 1
+		while true do
+			local c = i * 2
+			if c > n then break end
+			if c < n and hd[c + 1] < hd[c] then c = c + 1 end
+			if hd[c] >= ld then break end
+			hk[i], hd[i] = hk[c], hd[c]
+			i = c
+		end
+		hk[i], hd[i] = lk, ld
+	end
+	return n, k, d
+end
+
+---Path metres from the nearest source to every square of an m x m grid, eight ways, never cutting a blocked corner.
+---@param pass boolean[] per square (iz * m + ix + 1)
+---@param m integer
+---@param size number metres a square
+---@param sources integer[]
+---@return number[] dist math.huge where none reaches
+local function aai_poi_priorPaths(pass, m, size, sources)
+	local dist = {}
+	local huge = math.huge
+	for k = 1, m * m do dist[k] = huge end
+	local n = 0
+	for i = 1, #sources do
+		local k = sources[i]
+		if dist[k] > 0.0 then
+			dist[k] = 0.0
+			n = aai_poi_heapPush(n, k, 0.0)
+		end
+	end
+	local diag = size * sqrt(2.0)
+	while n > 0 do
+		local k, d
+		n, k, d = aai_poi_heapPop(n)
+		if d <= dist[k] then
+			local ix, iz = (k - 1) % m, (k - 1) // m
+			for dz = -1, 1 do
+				local jz = iz + dz
+				if jz >= 0 and jz < m then
+					for dx = -1, 1 do
+						local jx = ix + dx
+						if (dx ~= 0 or dz ~= 0) and jx >= 0 and jx < m then
+							local j = jz * m + jx + 1
+							if pass[j] and (dx == 0 or dz == 0 or (pass[iz * m + jx + 1] and pass[jz * m + ix + 1])) then
+								local nd = d + ((dx == 0 or dz == 0) and size or diag)
+								if nd < dist[j] then
+									dist[j] = nd
+									n = aai_poi_heapPush(n, j, nd)
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	return dist
+end
+
+---Probes the opening prior's geometry, once, at load (AAI_C_PostInit), from the route graph's passability grid: each
+---cell's ground share; its path metres from either team's nearest HQ, walked over squares of POI_PriorPathCell that are
+---a quarter passable or more; and its metres to the nearest capture point. Saved, since a load does not run PostInit: a
+---save from before it has none, which reads as no prior.
+---@param data (number|false)[][] the passability grid, [x][y], false where nothing stands
+---@param dims integer its squares a side
+---@param step number metres a square
+---@param half number square (x, y) is centred at ((x - 1) * step - half, (y - 1) * step - half)
+function AAI_POI.PriorBuild(data, dims, step, half)
+	---@type AAI_POI_PriorGrid?
+	AAI_POI_Prior = nil
+	local S = AAI_D_Settings
+	local cell = S.POI_PriorCell
+	if not cell or cell <= 0.0 or dims < 1 then return end
+	local floor = math.floor
+	local ox = -half - 0.5 * step
+	local nx = math.ceil(dims * step / cell)
+	local f = max(1, floor(S.POI_PriorPathCell / step + 0.5))
+	local m = math.ceil(dims / f)
+	local mSize = f * step
+	local cTot, cPass, mTot, mPass = {}, {}, {}, {}
+	for k = 1, nx * nx do cTot[k], cPass[k] = 0, 0 end
+	for k = 1, m * m do mTot[k], mPass[k] = 0, 0 end
+	for x = 1, dims do
+		local col = data[x]
+		local cx = floor((x - 0.5) * step / cell)
+		local mx = (x - 1) // f
+		for y = 1, dims do
+			local ck = floor((y - 0.5) * step / cell) * nx + cx + 1
+			local mk = ((y - 1) // f) * m + mx + 1
+			cTot[ck], mTot[mk] = cTot[ck] + 1, mTot[mk] + 1
+			if col[y] then cPass[ck], mPass[mk] = cPass[ck] + 1, mPass[mk] + 1 end
+		end
+	end
+	local pass = {}
+	for k = 1, m * m do pass[k] = mTot[k] > 0 and mPass[k] * 4 >= mTot[k] end
+	local paths = {}
+	for t = 1, 2 do
+		local sources = {}
+		for i = 1, World_GetPlayerCount() do
+			local hq = AAI_D_Var.HQPositions and AAI_D_Var.HQPositions[i]
+			if hq and TEUtils.TeamIndex(World_GetPlayerAt(i)) == t then
+				local best, bestD = nil, math.huge
+				for k = 1, m * m do
+					if pass[k] then
+						local d = (ox + ((k - 1) % m + 0.5) * mSize - hq.x) ^ 2 + (ox + ((k - 1) // m + 0.5) * mSize - hq.z) ^ 2
+						if d < bestD then best, bestD = k, d end
+					end
+				end
+				if best then sources[#sources + 1] = best end
+			end
+		end
+		paths[t] = aai_poi_priorPaths(pass, m, mSize, sources)
+	end
+	-- Each cell takes the mean of its squares that both sides can reach.
+	local sum1, sum2, cnt = {}, {}, {}
+	for k = 1, nx * nx do sum1[k], sum2[k], cnt[k] = 0.0, 0.0, 0 end
+	local p1, p2 = paths[1], paths[2]
+	for k = 1, m * m do
+		local d1, d2 = p1[k], p2[k]
+		if pass[k] and d1 < math.huge and d2 < math.huge then
+			local cx = floor(((k - 1) % m + 0.5) * mSize / cell)
+			local cz = floor(((k - 1) // m + 0.5) * mSize / cell)
+			if cx < nx and cz < nx then
+				local ck = cz * nx + cx + 1
+				sum1[ck], sum2[ck], cnt[ck] = sum1[ck] + d1, sum2[ck] + d2, cnt[ck] + 1
+			end
+		end
+	end
+	local px, pz = {}, {}
+	for i = 1, #AAI_C_MilitaryPoints do
+		local mp = AAI_C_MilitaryPoints[i]
+		if mp.canBeCaptured and mp.entity then
+			local p = Entity_GetPosition(mp.entity)
+			px[#px + 1], pz[#pz + 1] = p.x, p.z
+		end
+	end
+	local ground, dist1, dist2, point = {}, {}, {}, {}
+	for k = 1, nx * nx do
+		ground[k] = cTot[k] > 0 and cPass[k] / cTot[k] or 0.0
+		if cnt[k] > 0 then
+			dist1[k], dist2[k] = sum1[k] / cnt[k], sum2[k] / cnt[k]
+		else
+			dist1[k], dist2[k] = -1.0, -1.0
+		end
+		local x = ox + ((k - 1) % nx + 0.5) * cell
+		local z = ox + ((k - 1) // nx + 0.5) * cell
+		local best = 1e12
+		for j = 1, #px do
+			local d = (px[j] - x) ^ 2 + (pz[j] - z) ^ 2
+			if d < best then best = d end
+		end
+		point[k] = sqrt(best)
+	end
+	AAI_POI_Prior = { cell = cell, ox = ox, nx = nx, ground = ground, dist = { dist1, dist2 }, point = point }
+end
+
+---A team's static weights of the enemy being in each cell: its ground share, the enemy's own side of the map as the
+---opening reads a point's side (AAI_C.OwnSideShare from the enemy's HQs, Tasking_EarlyFuelSideShift), and
+---1 + POI_PriorPointWeight near a capture point, falling off over POI_PriorPointRadius.
+---@param G AAI_POI_PriorGrid
+---@param t integer the asking team
+---@return number[]
+local function aai_poi_priorStatic(G, t)
+	local S = AAI_D_Settings
+	local dE, dT = G.dist[3 - t], G.dist[t]
+	local kp, sp = S.POI_PriorPointWeight, S.POI_PriorPointRadius
+	local inv = sp > 0.0 and 1.0 / (2.0 * sp * sp) or 0.0
+	local shift = AAI_Personality.Tasking_EarlyFuelSideShift
+	local ground, point = G.ground, G.point
+	local s = {}
+	for k = 1, #ground do
+		local g, de, dt = ground[k], dE[k], dT[k]
+		local w = 0.0
+		if g > 0.0 and de >= 0.0 and dt >= 0.0 then
+			w = g * AAI_C.OwnSideShare(de, dt, shift)
+			if w > 0.0 and kp > 0.0 then w = w * (1.0 + kp * math.exp(-point[k] ^ 2 * inv)) end
+		end
+		s[k] = w
+	end
+	return s
+end
+
+---One cycle of the prior, per asking team: the enemy's mobile squads less what the belief accounts for, and each
+---cell's share of them -- its static weight times how surely the enemy could have walked there by now, at
+---POI_InfantrySpeed x POI_SpreadSpeedFactor from its HQs, ramped over POI_PriorFront. After AAI_POI.Predict.
+---@param now number
+---@return number cost
+function AAI_POI.PriorCycle(now)
+	local G = AAI_POI_Prior
+	if not G then return 0.0 end
+	local S = AAI_D_Settings
+	local V = AAI_POI_Var
+	local pr = V.Prior
+	if not pr then
+		pr = {}
+		V.Prior = pr
+	end
+	local front = S.POI_InfantrySpeed * S.POI_SpreadSpeedFactor * now
+	local ramp = max(1.0, S.POI_PriorFront)
+	local walked = 0
+	for t = 1, 2 do
+		local e = 3 - t
+		local p = pr[t]
+		if not p then
+			p = { s = aai_poi_priorStatic(G, t), w = {}, sum = 0.0, full = false, n = 0.0, scale = 0.0 }
+			pr[t] = p
+			walked = walked + #p.s
+		end
+		if not p.full then
+			local s, w, dE = p.s, p.w, G.dist[e]
+			local sum, full = 0.0, true
+			for k = 1, #s do
+				local wk = 0.0
+				local sk = s[k]
+				if sk > 0.0 then
+					local r = (front - dE[k]) / ramp + 1.0
+					if r < 1.0 then full = false end
+					if r > 0.0 then wk = r < 1.0 and sk * r or sk end
+				end
+				w[k] = wk
+				sum = sum + wk
+			end
+			p.sum, p.full = sum, full
+			walked = walked + #s
+		end
+		local mobile = V.MobileCount and V.MobileCount[e] or 0
+		p.n = max(0.0, mobile - (V.Accounted and V.Accounted[e] or 0.0))
+		p.scale = p.sum > 0.0 and p.n / p.sum or 0.0
+	end
+	return walked * S.POI_PriorCellCost
+end
+
+---How many of the enemy's squads the asking team's prior expects within ContactAt's falloff of a spot (in full within
+---`near`, fading out by `far`), and their centre; 0 and nil without a prior.
+---@param pos Position
+---@param teamIndex integer the asking team
+---@param near number
+---@param far number
+---@return number expected
+---@return number? x
+---@return number? z
+function AAI_POI.PriorAt(pos, teamIndex, near, far)
+	local G = AAI_POI_Prior
+	if not G then return 0.0, nil, nil end
+	local p = AAI_POI_Var.Prior and AAI_POI_Var.Prior[teamIndex]
+	if not p or p.scale <= 0.0 or far <= 0.0 then return 0.0, nil, nil end
+	local cell, nx, ox = G.cell, G.nx, G.ox
+	local floor = math.floor
+	local ix0, ix1 = max(0, floor((pos.x - far - ox) / cell)), min(nx - 1, floor((pos.x + far - ox) / cell))
+	local iz0, iz1 = max(0, floor((pos.z - far - ox) / cell)), min(nx - 1, floor((pos.z + far - ox) / cell))
+	local farSq, span = far * far, max(1e-3, far - near)
+	local w = p.w
+	local lam, sx, sz = 0.0, 0.0, 0.0
+	for iz = iz0, iz1 do
+		local cz = ox + (iz + 0.5) * cell
+		local dz = cz - pos.z
+		local row = iz * nx + 1
+		for ix = ix0, ix1 do
+			local wk = w[row + ix]
+			if wk > 0.0 then
+				local cx = ox + (ix + 0.5) * cell
+				local dx = cx - pos.x
+				local dSq = dx * dx + dz * dz
+				if dSq < farSq then
+					local fo = (far - sqrt(dSq)) / span
+					local m = fo < 1.0 and wk * fo or wk
+					lam, sx, sz = lam + m, sx + m * cx, sz + m * cz
+				end
+			end
+		end
+	end
+	if lam <= 0.0 then return 0.0, nil, nil end
+	return lam * p.scale, sx / lam, sz / lam
+end
+
+--#endregion
+
+---Greedy clusters over one unit store, in metres.
+---@param units table<integer, AAI_POI_Unit> `Units` for what the enemy saw, `OwnUnits` for a
+---team's own picture. Provenance is stamped on each group so a lookup cannot mix the two.
+---@param teamIndex integer
+---@param kind integer
+---@param radiusMin number radius for a group of one
+---@param radiusGrow number added per member beyond the first
+---@param radiusMax number never wider than this
+---@param mobileOnly boolean a blob is a shock force, so static members do not belong in one
+---@param out AAI_POI_Group[]
+---@param now number
+---@param accept? fun(unit: AAI_POI_Unit): boolean further membership test, for strongholds
+local function aai_poi_cluster(units, teamIndex, kind, radiusMin, radiusGrow, radiusMax,
+		mobileOnly, out, now, accept)
+	local own = units == AAI_POI_Var.OwnUnits
+	local span = AAI_D_Settings.POI_UnitFalloff
+	if kind == AAI_POI_Kind_Concentration then
+		span = AAI_D_Settings.POI_ConcentrationFalloff
+	elseif kind == AAI_POI_Kind_Stronghold then
+		span = AAI_D_Settings.POI_StrongholdFalloff
+	end
+	local n = 0
+	for _, unit in pairs(units) do
+		if unit.team == teamIndex and (not mobileOnly or unit.mobile)
+				and (not accept or accept(unit)) then
+			n = n + 1
+			scratchUnit[n] = unit
+			local trust = aai_poi_trust(unit, now, span)
+			local located = unit.located or 1.0
+			scratchTrust[n] = trust * located
+			scratchMass[n] = unit.mass * trust * located
+			scratchUsed[n] = false
+		end
+	end
+
+	local prev = {}
+	for k = 1, #out do prev[k] = out[k] end
+	for k = #out, 1, -1 do out[k] = nil end
+	if n == 0 then return end
+
+	local minMass = AAI_D_Settings.POI_GroupMinMass
+	local typeCount = AAI_D_WeightType.Count
+	local maxGroups = AAI_D_Settings.POI_GroupMax
+	-- Observe only runs for a visible unit, so this cycle is a sighting and older is a memory.
+	local cycle = AAI_POI_Var.Cycle
+
+	for _ = 1, maxGroups do
+		local seed, seedMass = 0, minMass
+		for i = 1, n do
+			if not scratchUsed[i] then
+				local unit = scratchUnit[i]
+				local m = scratchMass[i]
+				if m > seedMass then seed, seedMass = i, m end
+			end
+		end
+		if seed == 0 then break end
+
+		-- Absorb, recentre, absorb again, so the group centres on its own mass. The radius
+		-- widens per member found, so it only reaches far out if there is something to reach.
+		local cx, cz = scratchUnit[seed].px or scratchUnit[seed].x, scratchUnit[seed].pz or scratchUnit[seed].z
+		local members, believed, seenMass = 0, 0.0, 0.0
+		local radiusSq = radiusMin * radiusMin
+		for _ = 1, 3 do
+			for m = 1, members do scratchUsed[scratchMember[m]] = false end
+			members, believed, seenMass = 0, 0.0, 0.0
+			local sumX, sumZ = 0.0, 0.0
+			for i = 1, n do
+				if not scratchUsed[i] then
+					local unit = scratchUnit[i]
+					local ux, uz = unit.px or unit.x, unit.pz or unit.z
+					local dx, dz = ux - cx, uz - cz
+					if dx * dx + dz * dz <= radiusSq then
+						local m = scratchMass[i]
+						scratchUsed[i] = true
+						members = members + 1
+						scratchMember[members] = i
+						believed = believed + m
+						-- Same decayed mass on both sides, or confidence could read above 1.
+						if unit.cycle == cycle then seenMass = seenMass + m end
+						sumX = sumX + ux * m
+						sumZ = sumZ + uz * m
+					end
+				end
+			end
+			if members == 0 or believed <= 0.0 then break end
+			cx, cz = sumX / believed, sumZ / believed
+			local r = radiusMin + radiusGrow * (members - 1)
+			if r > radiusMax then r = radiusMax end
+			radiusSq = r * r
+		end
+		if members == 0 then break end
+
+		local weights = {}
+		for t = 1, typeCount do weights[t] = 0.0 end
+		local cost, aoeSum = 0.0, 0.0
+		-- A heavy is planned around: its fear, and how far it could have moved since seen.
+		local heavySum, heavyInfSum, heavyReach = 0.0, 0.0, 0.0
+		local reachMax = AAI_D_Settings.POI_HeavyReachMax
+		-- The fastest member decides whether anything can disengage from this group.
+		local fastest = 0.0
+		local spread = 0.0
+		local sxx, szz, sxz = 0.0, 0.0, 0.0
+		for m = 1, members do
+			local unit = scratchUnit[scratchMember[m]]
+			local trust = scratchTrust[scratchMember[m]]
+			for t = 1, typeCount do weights[t] = weights[t] + unit.weights[t] * trust end
+			cost = cost + (unit.cost or 0.0) * trust
+			aoeSum = aoeSum + (unit.aoe or 0.0) * trust
+			if (unit.heavy or 0.0) > 0.0 then
+				heavySum = heavySum + unit.heavy * trust
+				if unit.heavyInf then heavyInfSum = heavyInfSum + unit.heavy * trust end
+				local reach = (unit.speed or 0.0) * (now - (unit.seen or now))
+				if reach > reachMax then reach = reachMax end
+				if reach > heavyReach then heavyReach = reach end
+			end
+			if (unit.speed or 0.0) > fastest then fastest = unit.speed end
+			local dx, dz = (unit.px or unit.x) - cx, (unit.pz or unit.z) - cz
+			local d = dx * dx + dz * dz
+			if d > spread then spread = d end
+			sxx = sxx + dx * dx
+			szz = szz + dz * dz
+			sxz = sxz + dx * dz
+		end
+
+		-- An oriented box, not a circle: a file along a road is thin across, and a circle would
+		-- charge every approach the worst case. Long axis is the spread's major eigenvector.
+		local axisX, axisZ = 1.0, 0.0
+		if members > 1 and (sxz * sxz > 1e-9 or sxx ~= szz) then
+			local ang = 0.5 * math.atan(2.0 * sxz, sxx - szz)
+			axisX, axisZ = math.cos(ang), math.sin(ang)
+		end
+		local extMajor, extMinor = 0.0, 0.0
+		for m = 1, members do
+			local unit = scratchUnit[scratchMember[m]]
+			local dx, dz = (unit.px or unit.x) - cx, (unit.pz or unit.z) - cz
+			local a = dx * axisX + dz * axisZ
+			local c = -dx * axisZ + dz * axisX
+			if a < 0.0 then a = -a end
+			if c < 0.0 then c = -c end
+			if a > extMajor then extMajor = a end
+			if c > extMinor then extMinor = c end
+		end
+
+		local W = AAI_D_WeightType
+		out[#out + 1] = {
+			id = 0,
+			kind = kind,
+			team = teamIndex,
+			x = cx,
+			z = cz,
+			radius = math.sqrt(spread),
+			axisX = axisX,
+			axisZ = axisZ,
+			extMajor = extMajor,
+			extMinor = extMinor,
+			believed = believed,
+			seen = seenMass,
+			confidence = believed > 0.0 and seenMass / believed or 0.0,
+			weights = weights,
+			cost = cost,
+			-- What holds ground, not what punishes an approach. Clump
+			-- is deliberately absent -- it grades how punishable a target is, not what it can do.
+			guard = max(0.0, weights[W.Stationary]) + max(0.0, weights[W.Emplacement])
+				+ max(0.0, AAI_Snare.ATOf(weights)) + aoeSum * AAI_D_Settings.POI_GuardAoeWeight,
+			aoe = aoeSum + max(0.0, weights[W.Indirect]) * AAI_D_Settings.POI_AoeIndirectWeight,
+			heavy = heavySum,
+			heavyInf = heavyInfSum,
+			heavyReach = heavyReach,
+			vx = 0.0,
+			vz = 0.0,
+			members = members,
+			speed = fastest,
+			own = own,
+		}
+	end
+
+	-- Carry ids and velocity across by nearest previous centroid inside a gate.
+	local gate = kind == AAI_POI_Kind_Stronghold and AAI_D_Settings.POI_StrongholdTrackGate
+		or AAI_D_Settings.POI_TrackGate
+	local gateSq = gate * gate
+	local dt = now - AAI_POI_Var.LastTime
+	local smooth = AAI_D_Settings.POI_TrackSmoothing
+	for k = 1, #out do
+		local group = out[k]
+		local best, bestSq = nil, gateSq
+		for j = 1, #prev do
+			local p = prev[j]
+			if not p.taken then
+				local dx, dz = group.x - p.x, group.z - p.z
+				local dsq = dx * dx + dz * dz
+				if dsq < bestSq then best, bestSq = p, dsq end
+			end
+		end
+		if best and dt > 0.0 then
+			best.taken = true
+			group.id = best.id
+			local vx, vz = (group.x - best.x) / dt, (group.z - best.z) / dt
+			group.vx = best.vx + (vx - best.vx) * smooth
+			group.vz = best.vz + (vz - best.vz) * smooth
+		else
+			group.id = AAI_POI_Var.NextId
+			AAI_POI_Var.NextId = AAI_POI_Var.NextId + 1
+		end
+	end
+end
+
+---Does this remembered unit hold ground? Static and deployed units by nature; a mobile one
+---once it has been seen in the same place often enough.
+---@param unit AAI_POI_Unit
+---@return boolean
+local function aai_poi_holdsGround(unit)
+	if not unit.mobile or unit.deployed then return true end
+	if (unit.confirmed or 0.0) >= AAI_D_Settings.POI_StrongholdConfirm then return true end
+	local w = unit.weights
+	return w[AAI_D_WeightType.Stationary] > 0.0 or w[AAI_D_WeightType.Emplacement] > 0.0
+end
+
+---Rebuild every kind for both teams. One pass per data cycle.
+---@return number cost Approximate performance cost
+function AAI_POI.Update()
+	if not AAI_POI_Var.Units then AAI_POI_Init() end
+	if not AAI_POI_Var.Strongholds then AAI_POI_Var.Strongholds = {{}, {}} end
+	local now = World_GetGameTime()
+	local remaining = aai_poi_prune(now)
+	local ownRemaining = aai_poi_pruneOwn(AAI_POI_Var.Cycle)
+	AAI_POI.Predict(now)
+	local priorCost = AAI_POI.PriorCycle(now)
+
+	for teamIndex = 1, 2 do
+		aai_poi_cluster(AAI_POI_Var.Units, teamIndex, AAI_POI_Kind_Stronghold,
+			AAI_D_Settings.POI_StrongholdRadiusMin,
+			AAI_D_Settings.POI_StrongholdRadiusPerMember,
+			AAI_D_Settings.POI_StrongholdRadius, false,
+			AAI_POI_Var.Strongholds[teamIndex], now, aai_poi_holdsGround)
+		aai_poi_cluster(AAI_POI_Var.Units, teamIndex, AAI_POI_Kind_Concentration,
+			AAI_D_Settings.POI_ConcentrationRadiusMin,
+			AAI_D_Settings.POI_ConcentrationRadiusPerMember,
+			AAI_D_Settings.POI_ConcentrationRadius, false,
+			AAI_POI_Var.ObservedConcentrations[teamIndex], now)
+		-- Fixed: a blob that grew with its membership would stop being a blob.
+		aai_poi_cluster(AAI_POI_Var.Units, teamIndex, AAI_POI_Kind_Blob,
+			AAI_D_Settings.POI_BlobRadius, 0.0,
+			AAI_D_Settings.POI_BlobRadius, true,
+			AAI_POI_Var.Blobs[teamIndex], now)
+		-- The team's own picture, on the same radius. Concentration only: the holistic read is
+		-- whether the engagement is winnable, and a blob answers a shock-force question the
+		-- owning side already knows the answer to.
+		aai_poi_cluster(AAI_POI_Var.OwnUnits, teamIndex, AAI_POI_Kind_Concentration,
+			AAI_D_Settings.POI_ConcentrationRadiusMin,
+			AAI_D_Settings.POI_ConcentrationRadiusPerMember,
+			AAI_D_Settings.POI_ConcentrationRadius, false,
+			AAI_POI_Var.Concentrations[teamIndex], now)
+	end
+
+	-- SpatialGrid has no bulk clear, and there are only ever a few dozen groups.
+	local grid = AAI_POI_Var.Grid
+	local inserted = AAI_POI_Var.Inserted
+	for k = #inserted, 1, -1 do
+		grid:Remove(inserted[k])
+		inserted[k] = nil
+	end
+	for teamIndex = 1, 2 do
+		local lists = { AAI_POI_Var.ObservedConcentrations[teamIndex],
+			AAI_POI_Var.Blobs[teamIndex], AAI_POI_Var.Concentrations[teamIndex],
+			AAI_POI_Var.Strongholds[teamIndex] }
+		for l = 1, #lists do
+			local list = lists[l]
+			for k = 1, #list do
+				grid:Insert(list[k].x, list[k].z, list[k])
+				inserted[#inserted + 1] = list[k]
+			end
+		end
+	end
+
+	AAI_POI.Account()
+	AAI_POI.Activity(now)
+	AAI_POI.Attribute()
+	AAI_POI.Durability()
+	if AAI_CombatLog and now - (AAI_POI_Var.AccountLogged or 0.0) >= AAI_D_Settings.POI_AccountLogEvery then
+		AAI_POI_Var.AccountLogged = now
+		for t = 1, 2 do
+			local a, act = AAI_POI_Var.Account[t], AAI_POI_Var.Activity[t]
+			local pr = AAI_POI_Var.Prior and AAI_POI_Var.Prior[3 - t]
+			AAI_CombatLog_Detachment(3 - t, "poi", nil, nil, "enemy", t, "roster", a.roster or 0.0, "located", a.located or 0.0,
+				"unloc", a.unlocated or 0.0, "unacc", a.unaccounted or 0.0, "act", act.level or 0.0, "cells", act.cells or 0,
+				"dshare", act.dshare or 0.0, "behind", a.behind or 0.0, "pool", a.pool or 0.0,
+				"sh", #AAI_POI_Var.Strongholds[t], "conc", #AAI_POI_Var.ObservedConcentrations[t], "durable", #AAI_POI_Var.DurableConcentrations[t],
+				"mobile", AAI_POI_Var.MobileCount and AAI_POI_Var.MobileCount[t] or nil, "prn", pr and pr.n or nil,
+				"prfull", pr and (pr.full and 1 or 0) or nil)
+		end
+	end
+	AAI_POI_Var.LastTime = now
+	AAI_POI_Var.Cycle = AAI_POI_Var.Cycle + 1
+	local cost = 0.02 + (remaining + ownRemaining) * 0.0009 + priorCost
+	AAI_POI_Var.LastCost = cost
+
+	if AAI_Telemetry and AAI_Telemetry_POI then AAI_Tel_POI(AAI_POI_Var, remaining) end
+	if AAI_DebugDraw and AAI_DebugDraw_POI then AAI_POI.Debug() end
+	return cost
+end
+
+---The unlocated reserve that could bear on a spot: for every remembered unit of `teamIndex`
+---past its exact window, the share of its mass not located where it is believed to be, when
+---the spot lies within its residual reach plus `radius`, thinned by how much ground that
+---reach covers. What a flank read charges an `easy` position with, so that easy means
+---nothing unseen can turn up in time.
+---@param teamIndex integer whose units
+---@param x number
+---@param z number
+---@param radius number
+---@param now number? game time, for the offline tests
+---@return number mass
+function AAI_POI.ReserveNear(teamIndex, x, z, radius, now)
+	local units = AAI_POI_Var.Units
+	if not units then return 0.0 end
+	now = now or World_GetGameTime()
+	local S = AAI_D_Settings
+	local span = S.POI_ConcentrationFalloff
+	local groups = AAI_POI_Var.Concentrations and AAI_POI_Var.Concentrations[teamIndex]
+	local cycle = AAI_POI_Var.Cycle
+	local total = 0.0
+	for _, unit in pairs(units) do
+		if unit.team == teamIndex and (unit.located or 1.0) < 1.0 then
+			local residual = unit.residual or 0.0
+			local dx, dz = (unit.px or unit.x) - x, (unit.pz or unit.z) - z
+			local reach = residual + radius
+			if dx * dx + dz * dz <= reach * reach then
+				local density = residual > radius and (radius / residual) ^ 2 or 1.0
+				-- One squad cannot be behind every position at once. Charged in full to each, the
+				-- reserve made nothing read easy all game: the winning side's positions carried a
+				-- median of 16.8 against a concentration mass of 59, and every focus it ever set
+				-- was set because nothing was easy. It is shared instead, over the positions of its
+				-- own side that it could actually reach, solved once a cycle per unit.
+				if unit.spreadCycle ~= cycle then
+					local n = 0
+					for i = 1, groups and #groups or 0 do
+						local g = groups[i]
+						local gx, gz = g.x - (unit.px or unit.x), g.z - (unit.pz or unit.z)
+						local gr = residual + S.POI_ConcentrationRadius
+						if gx * gx + gz * gz <= gr * gr then n = n + 1 end
+					end
+					unit.spreadCycle, unit.spread = cycle, max(1, n)
+				end
+				total = total + (unit.mass or 0.0) * aai_poi_trust(unit, now, span)
+					* (1.0 - unit.located) * density / unit.spread
+			end
+		end
+	end
+	return total
+end
+
+---How much of what a team believes about the enemy sits in defended positions: stronghold
+---mass over concentration mass, 0..1, 0 when nothing is believed. High means the approaches
+---are held and a push has to be staged; low means their army is mobile and there is still
+---chaos to be caused.
+---@param enemyTeamIndex integer the team whose positions are being weighed
+---@return number share
+---@return number strongholdMass
+---@return number concentrationMass
+function AAI_POI.GuardedShare(enemyTeamIndex)
+	local v = AAI_POI_Var
+	local sh = v.Strongholds and v.Strongholds[enemyTeamIndex]
+	local conc = v.ObservedConcentrations and v.ObservedConcentrations[enemyTeamIndex]
+	local shMass, concMass = 0.0, 0.0
+	if sh then for i = 1, #sh do shMass = shMass + sh[i].believed end end
+	if conc then for i = 1, #conc do concMass = concMass + conc[i].believed end end
+	if concMass <= 0.0 then return 0.0, shMass, concMass end
+	return min(1.0, shMass / concMass), shMass, concMass
+end
+
+---What a concentration has to weigh to be worth answering. Relative, because a fixed bar
+---qualifies nothing early and everything late. The formation and the debug draw share it.
+---@param teamIndex integer whose concentrations are being weighed
+---@return number
+function AAI_POI.MinGroupMass(teamIndex)
+	local fallback = AAI_Personality.Breakthrough_MinGroupMass
+	local list = AAI_POI_Var.ObservedConcentrations and AAI_POI_Var.ObservedConcentrations[teamIndex]
+	if not list or #list == 0 then return fallback end
+	local sum = 0.0
+	for i = 1, #list do sum = sum + list[i].believed end
+	local m = sum / #list * AAI_Personality.Breakthrough_MinGroupMassShare
+	local lo = AAI_Personality.Breakthrough_MinGroupMassFloor
+	local hi = AAI_Personality.Breakthrough_MinGroupMassCeiling
+	if m < lo then return lo end
+	if m > hi then return hi end
+	return m
+end
+
+---The oriented box the group occupies. Shape is the whole point: a line along a road is 6 m
+---across and 40 long, and the standoff is measured against the near face.
+---@param id string
+---@param g AAI_POI_Group
+---@param dur number
+local function aai_poi_drawBox(id, g, dur)
+	local ax, az = g.axisX, g.axisZ
+	local px, pz = -az, ax
+	local major, minor = g.extMajor, g.extMinor
+	local cx = { 1, 1, -1, -1 }
+	local cz = { 1, -1, -1, 1 }
+	local corner = {}
+	for i = 1, 4 do
+		corner[i] = VOnTerrain(World_Pos(
+			g.x + ax * major * cx[i] + px * minor * cz[i], 0.0,
+			g.z + az * major * cx[i] + pz * minor * cz[i]))
+	end
+	for i = 1, 4 do
+		DLine(id .. "_e" .. i, corner[i], corner[i % 4 + 1], dur,
+			AAI_D_Settings.POI_DebugReticuleRadius,
+			AAI_D_Settings.POI_DebugReticuleSpacing,
+			BP_GetReticuleBlueprint('capture_point_reticule_enemy'))
+	end
+end
+
+---Draw what the AI believes is out there. Concentrations and blobs are drawn apart, and
+---believed mass and confidence go on the label: full view and nothing in sight differ.
+function AAI_POI.Debug()
+	local dur = AAI_D_Settings.POI_DebugDrawTime
+	-- Mass is the only filter, and the same number the formation uses, so what is painted is
+	-- what is eligible.
+	local minConcMass
+	local minBlobMass = AAI_D_Settings.POI_DebugMinBlobMass
+	local ret = AAI_D_Settings.POI_DebugReticuleRadius
+	local spacing = AAI_D_Settings.POI_DebugReticuleSpacing
+	for teamIndex = 1, 2 do
+		-- A group belongs to one team; the formation interested in it is the other team's.
+		local watchers = AAI_C_Var and AAI_C_Var.formation
+			and AAI_C_Var.formation[TEUtils.EnemyTeamIndex(teamIndex)]
+		local targeted = {}
+		for i = 1, watchers and #watchers or 0 do
+			targeted[watchers[i].groupId] = true
+		end
+		for kind = 1, 3 do
+			local list = kind == AAI_POI_Kind_Concentration
+				and AAI_POI_Var.ObservedConcentrations[teamIndex]
+				or kind == AAI_POI_Kind_Blob and AAI_POI_Var.Blobs[teamIndex]
+				or AAI_POI_Var.Strongholds[teamIndex]
+			local tag = kind == AAI_POI_Kind_Concentration and "C"
+				or kind == AAI_POI_Kind_Blob and "B" or "S"
+			minConcMass = minConcMass or AAI_POI.MinGroupMass(teamIndex)
+			local minMass = kind == AAI_POI_Kind_Blob and minBlobMass or minConcMass
+			local drawn = 0
+			-- Nothing is hidden: a POI that should not exist is the one worth looking at.
+			for k = 1, #list do
+				local g = list[k]
+				local isTarget = targeted[g.id] == true
+				if g.believed >= minMass then
+					drawn = drawn + 1
+					local id = "aai_poi_" .. tag .. teamIndex .. "_" .. drawn
+					local pos = VOnTerrain(World_Pos(g.x, 0.0, g.z))
+					-- Outline off by default: rings around every believed group buried the orders.
+					if AAI_D_Settings.POI_DebugDrawOutline then
+						DCircle(id, pos, g.radius, dur, ret, spacing)
+					end
+					DText(id, sformat("%s%d%s  %.0f%s  conf %.2f  n%d", tag, teamIndex,
+						isTarget and " *" or "", g.believed,
+						(g.attributed or 0.0) > 0.5 and sformat("+%.0f", g.attributed) or (g.durable == false and " ~" or ""),
+						g.confidence, g.members), pos, dur)
+					-- Only concentrations: a blob is small and round enough that its box would
+					-- say nothing its circle does not.
+					if kind == AAI_POI_Kind_Concentration
+							and AAI_D_Settings.POI_DebugDrawOutline then
+						aai_poi_drawBox(id, g, dur)
+					end
+				end
+			end
+			-- Groups come and go, so clear the slots this pass did not fill.
+			for k = drawn + 1, AAI_D_Settings.POI_GroupMax do
+				DTextClear("aai_poi_" .. tag .. teamIndex .. "_" .. k)
+			end
+		end
+	end
+end
+
+---How far the group reaches toward a direction: the oriented box projected onto it. The
+---`R_enemy` a standoff is measured from, well under the radius for a group along a road.
+---@param group AAI_POI_Group
+---@param dx number direction from the group toward the approach, need not be normalised
+---@param dz number
+---@return number
+function AAI_POI.ExtentToward(group, dx, dz)
+	local len = math.sqrt(dx * dx + dz * dz)
+	if len < 1e-6 then return group.radius end
+	dx, dz = dx / len, dz / len
+	local a = dx * group.axisX + dz * group.axisZ
+	local c = -dx * group.axisZ + dz * group.axisX
+	if a < 0.0 then a = -a end
+	if c < 0.0 then c = -c end
+	return group.extMajor * a + group.extMinor * c
+end
+
+---@class AAI_POI_Force what we are bringing to a push
+---@field antiTankAll number?  anti-tank weight snares included
+---@field antiTankRange number? record only: antiTank with a team weapon counted by its range alone, as before 2026-10-10
+---@field antiTankSetUp number? record only: antiTank with a team weapon counted only set up where it reaches
+---@field escortAT number?   the team's anti-tank in reach of the body that is no part of the push (AAI_C.EscortAT)
+---@field vehicles Squad[]?     the vehicles committed
+---@field base number          summed Base weight
+---@field antiTank number      summed AntiTank weight: snares do not answer armour in a push
+---@field snare number         summed Snare weight, for the recorder
+---@field count integer        squads committed
+---@field concentration number 0..1, the share of us sitting in one blob
+---@field slowest number    the slowest member's speed, which sets any withdrawal's pace
+
+---Where a squad stands in the assault line relative to the rest, in metres further back.
+---Everything is released together, so this is what keeps the wrong units off the front.
+---@param speed number m/s
+---@param armorWeight number the squad's own Armor weight: how much it can take
+---@param rushable number the squad's own Rushable weight
+---@param closeQuarters number its CloseQuarters weight
+---@param standoff number its Standoff weight
+---@param infantryAT boolean infantry carrying anti-tank
+---@return number metres
+function AAI_POI.LagOf(speed, armorWeight, rushable, closeQuarters, standoff, infantryAT)
+	local S = AAI_D_Settings
+	local frag = S.POI_LagArmorRef / (S.POI_LagArmorRef + (armorWeight or 0.0))
+	local over = speed - S.POI_InfantrySpeed
+	if over < 0.0 then over = 0.0 end
+	return over * S.POI_LagPerSpeed * frag
+		+ (rushable or 0.0) * S.POI_LagPerRushable
+		+ (closeQuarters or 0.0) * S.POI_LagNegRushScale * S.POI_LagPerRushable
+		+ (standoff or 0.0) * S.POI_LagPerStandoff
+		+ (infantryAT and S.POI_LagInfantryAT or 0.0)
+end
+
+---@class AAI_POI_Verdict
+---@field armorUnanswered number enemy armour weight our anti-tank cannot account for
+---@field effective number       their strength once composition is applied
+---@field allIn boolean          the position has to be taken in one movement
+---@field viable boolean         false when nothing we have answers what is there
+
+---What happens if this force pushes this group. Composition first: an unanswered class is
+---not a low score, it is not a push.
+---@param group AAI_POI_Group
+---@param force AAI_POI_Force
+---@return AAI_POI_Verdict
+function AAI_POI.Assess(group, force)
+	local S = AAI_D_Settings
+	local W = AAI_D_WeightType
+	local w = group.weights
+
+	-- Emplacements need no rule of their own: AssessDanger already counts them as armour for
+	-- combat, so anti-tank answers them by the same equation. A heavy's armour weighs more
+	-- than its weight: only real anti-tank, in quantity, is an answer to it.
+	local enemyArmor = ((w[W.Armor] or 0.0) + (w[W.Emplacement] or 0.0))
+		* (1.0 + (group.heavy or 0.0) * S.POI_HeavyFearArmorScale)
+	local unanswered = enemyArmor > 0.0 and AAI_Snare.ArmorLeft(enemyArmor, force.antiTank or 0.0) or 0.0
+
+	-- Their indirect hardly fights us; it hurts only to the extent we are bunched for it.
+	local indirect = (w[W.Indirect] or 0.0)
+		* (S.POI_IndirectBase + S.POI_IndirectPerConcentration * (force.concentration or 0.0))
+
+	-- Rushable and Standoff against CloseQuarters decide the shape. Above the threshold the position
+	-- must be taken at once; below zero it is held by units that punish exactly that, so the bar goes
+	-- up instead.
+	local rush = (w[W.Rushable] or 0.0) + (w[W.Standoff] or 0.0) - (w[W.CloseQuarters] or 0.0)
+	local closePenalty = rush < 0.0 and -rush or 0.0
+
+	-- A stronghold reads as what was seen plus what the account attributes to it.
+	local effective = (w[W.Base] or 0.0) + (group.attributed or 0.0) + unanswered + indirect + closePenalty
+	return {
+		armorUnanswered = unanswered,
+		effective = effective,
+		allIn = rush >= S.POI_RushAllInThreshold,
+		viable = unanswered <= 0.0 or enemyArmor <= 0.0,
+	}
+end
+
+-- AAI_POI.ForceOf's scratch: its squads' positions.
+local aai_poi_densX, aai_poi_densZ = {}, {}
+
+---Summarise the force we would push with, summing weights this cycle already computed.
+---@param squads Squad[]
+---@return AAI_POI_Force
+function AAI_POI.ForceOf(squads)
+	local W = AAI_D_WeightType
+	local base, antiTank, snare, n = 0.0, 0.0, 0.0, 0
+	-- The slowest member sets the pace of any withdrawal.
+	local slowest = nil
+	for i = 1, #squads do
+		local weights = AAI_D_Var.SquadWeightsCur[Squad_GetID(squads[i])]
+		if weights then
+			base = base + (weights[W.Base] or 0.0)
+			antiTank = antiTank + (weights[W.AntiTank] or 0.0)
+			snare = snare + (weights[W.Snare] or 0.0)
+			n = n + 1
+			local v = AAI_POI.SquadSpeed(squads[i])
+			if not slowest or v < slowest then slowest = v end
+		end
+	end
+
+	-- Measured on our own squads: the blob pass only sees what the enemy can see, and our own
+	-- concentration should not need vision.
+	local densest = 0
+	local radiusSq = AAI_D_Settings.POI_BlobRadius * AAI_D_Settings.POI_BlobRadius
+	-- Each position read once: a fresh table each read, and every pair is compared.
+	local xs, zs = aai_poi_densX, aai_poi_densZ
+	for i = 1, #squads do
+		local p = Squad_GetPosition(squads[i])
+		xs[i], zs[i] = p.x, p.z
+	end
+	for i = 1, #squads do
+		local ax, az = xs[i], zs[i]
+		local near = 0
+		for j = 1, #squads do
+			local dx, dz = xs[j] - ax, zs[j] - az
+			if dx * dx + dz * dz <= radiusSq then near = near + 1 end
+		end
+		if near > densest then densest = near end
+	end
+
+	return {
+		base = base,
+		antiTank = antiTank,
+		snare = snare,
+		count = n,
+		slowest = slowest or AAI_D_Settings.POI_InfantrySpeed,
+		concentration = n > 0 and densest / n or 0.0,
+	}
+end
+
+---How far out a squad stands when the line forms on this group. Everything releases together,
+---so this times the attack: the group's extent toward us, its sight, a gap, then the squad's lag.
+---@param group AAI_POI_Group
+---@param dirX number from the group toward where we are coming from
+---@param dirZ number
+---@param lag number from AAI_POI.LagOf
+---@param gap? number overrides POI_StageGap; a defensive line stands closer in than an
+---offensive one, so the gap belongs to the formation rather than to the world.
+---@return number distance from the centroid
+function AAI_POI.StandoffFor(group, dirX, dirZ, lag, gap)
+	return AAI_POI.ExtentToward(group, dirX, dirZ)
+		+ AAI_D_Settings.POI_AssumedEnemySight
+		+ (gap or AAI_D_Settings.POI_StageGap)
+		+ (lag or 0.0)
+end
+
+---Can a formation stand here? A crossing cannot: the line would be single file.
+---@param pos Position
+---@return boolean
+function AAI_POI.StandoffClear(pos)
+	if not AAI_D_Var.QT_Bridges then return true end
+	return not AAI_D_Var.QT_Bridges:Any(pos, AAI_D_Settings.POI_BridgeClearance,
+		function(bridgeEntityID) return Entity_IsValid(bridgeEntityID) end)
+end
+
+-- Reachable-set scratch, reused: a flood allocates nothing per call.
+local floodDist = {}
+local floodOpen = {}
+
+---Where a blob could have got to since it was last seen, over the thinned pathfinding graph.
+---The asymmetry a plain decay cannot give: behind a bridge belief stays sharp, in the open it
+---spreads until it means nothing. Concentrations do not move, so they only need longer memory.
+---@param x number where it was seen
+---@param z number
+---@param maxDist number how far it could have travelled since
+---@return integer nodes reached
+---@return number radius furthest reached node, as a distance from the origin
+function AAI_POI.Flood(x, z, maxDist)
+	if not AAI_C_PathfindNodeQT or not AAI_C_PathfindNodeGraph then return 0, 0.0 end
+	local origin = World_Pos(x, 0.0, z)
+	local start = AAI_C_PathfindNodeQT:Closest(origin, maxDist)
+	if not start then return 0, 0.0 end
+
+	-- Dijkstra bounded by distance rather than by node count: the bound is how far the thing
+	-- could physically have gone, so the frontier stays small on its own.
+	local dist, open = floodDist, floodOpen
+	for k in pairs(dist) do dist[k] = nil end
+	dist[start] = 0.0
+	open[1] = start
+	local openCount, reached, radius = 1, 0, 0.0
+	while openCount > 0 do
+		-- Linear scan for the nearest: the open set is a handful of nodes at these distances,
+		-- so a heap would cost more to maintain than it saves.
+		local bestI, bestD = 1, dist[open[1]]
+		for i = 2, openCount do
+			local d = dist[open[i]]
+			if d < bestD then bestI, bestD = i, d end
+		end
+		local node = open[bestI]
+		open[bestI] = open[openCount]
+		open[openCount] = nil
+		openCount = openCount - 1
+
+		reached = reached + 1
+		local npos = node.data and node.data.pos
+		if npos then
+			local dx, dz = npos.x - x, npos.z - z
+			local r = sqrt(dx * dx + dz * dz)
+			if r > radius then radius = r end
+		end
+
+		local conns = node.connections
+		for i = 1, #conns do
+			local c = conns[i]
+			local nd = bestD + (c.cost or 0.0)
+			if nd <= maxDist then
+				local known = dist[c.node]
+				if not known or nd < known then
+					if not known then
+						openCount = openCount + 1
+						open[openCount] = c.node
+					end
+					dist[c.node] = nd
+				end
+			end
+		end
+	end
+	for i = openCount + 1, #open do open[i] = nil end
+	return reached, radius
+end
+---Groups within a radius of a position. Fills and returns `result`.
+---@param result AAI_POI_Group[]
+---@param pos Position
+---@param radius number
+---@param kind? integer restrict to concentrations or to blobs
+---@param teamIndex? integer restrict to one team's groups
+---@param own? boolean the team's own unconditional groups; observed ones otherwise. Never a
+---pass-through: a team owns both an observed and an own concentration list, so a query that did
+---not choose would return the same army twice at two different masses.
+---@return AAI_POI_Group[]
+function AAI_POI.Near(result, pos, radius, kind, teamIndex, own)
+	for i = #result, 1, -1 do result[i] = nil end
+	if not AAI_POI_Var.Grid then return result end
+	own = own == true
+	-- Measured to the group's body, not its centre. A concentration is up to
+	-- POI_ConcentrationRadius across, so one centred well outside the radius can still have
+	-- members standing on top of the caller -- on a recording that read as no enemy present on
+	-- 27% of in-combat rows that had a visible enemy, a third of them inside 40 m. The grid
+	-- query is widened by the largest a group can be and the filter then does the real test.
+	local reachMax = AAI_D_Settings.POI_ConcentrationRadius
+	AAI_POI_Var.Grid:Query(result, pos, radius + reachMax, function(group)
+		if kind and group.kind ~= kind then return false end
+		if teamIndex and group.team ~= teamIndex then return false end
+		if (group.own == true) ~= own then return false end
+		local dx, dz = group.x - pos.x, group.z - pos.z
+		local reach = radius + (group.radius or 0.0)
+		return dx * dx + dz * dz <= reach * reach
+	end)
+	return result
+end
+
+---How much of one weight type the team believes is near a position. Walks the remembered
+---units rather than the concentrations: a group carries the summed weight of every member,
+---so charging a whole group whose body clips the radius read about 13x what the sighted
+---path charged for the same guns. Per unit, with the same distance falloff the sighted read
+---uses, the two land on one scale.
+---
+---`AAI_POI_Var.Units` is sighting-gated at the source -- only written for a unit the
+---watching team could see -- so this reports what was observed, decayed by how long ago.
+---@param pos Position
+---@param teamIndex integer the team the weight belongs to, i.e. the asker's enemy
+---@param radius number
+---@param weightType AAI_D_WeightType
+---@param distExp? number falloff exponent; defaults to the sighted read's 0.35
+---@param extraType? AAI_D_WeightType a second type summed into the first, at `extraShare`
+---@param extraShare? number
+---@param excludeType? AAI_D_WeightType units carrying any of this type are left out (Armor: infantry and guns only)
+---@return number
+function AAI_POI.WeightNear(pos, teamIndex, radius, weightType, distExp, extraType, extraShare, excludeType)
+	local units = AAI_POI_Var.Units
+	if not units then return 0.0 end
+	local now = World_GetGameTime()
+	local radiusDiv = 1.0 / max(1.0, radius)
+	local radiusSq = radius * radius
+	local exp = distExp or 0.35
+	local total = 0.0
+	for _, unit in pairs(units) do
+		if unit.team == teamIndex
+				and not (excludeType and unit.weights and (unit.weights[excludeType] or 0.0) > 0.0) then
+			local w = unit.weights and unit.weights[weightType]
+			if w and extraType then w = w + (unit.weights[extraType] or 0.0) * extraShare end
+			if w and w > 0.0 then
+				local dx, dz = unit.x - pos.x, unit.z - pos.z
+				local distSq = dx * dx + dz * dz
+				if distSq <= radiusSq then
+					total = total + w * aai_poi_trust(unit, now)
+						* max(0.1, 1.0 - sqrt(distSq) * radiusDiv) ^ exp
+				end
+			end
+		end
+	end
+	return total
+end
+
+---The remembered units of a team that carry Armor weight, for the anti-tank lanes: where each was last
+---seen, that weight, and how far the sighting is still trusted (as WeightNear reads it), in id order --
+---the table walk's order differs between machines, and the lanes are built in this one.
+---@param out table
+---@param teamIndex integer the team the units belong to
+---@return { id: integer, x: number, z: number, armor: number, trust: number }[]
+function AAI_POI.ArmorUnits(out, teamIndex)
+	for i = #out, 1, -1 do out[i] = nil end
+	local units = AAI_POI_Var.Units
+	if not units then return out end
+	local now = World_GetGameTime()
+	local A = AAI_D_WeightType.Armor
+	for id, unit in pairs(units) do
+		local w = unit.team == teamIndex and unit.weights and unit.weights[A]
+		if w and w > 0.0 then
+			local trust = aai_poi_trust(unit, now)
+			if trust > 0.0 then
+				out[#out + 1] = { id = id, x = unit.x, z = unit.z, armor = w, trust = trust }
+			end
+		end
+	end
+	table.sort(out, function(a, b) return a.id < b.id end)
+	return out
+end
+
+---The remembered units of a team that carry no Armor weight -- its infantry and guns -- for the machine guns'
+---lanes, as AAI_POI.ArmorUnits reads armour: where each was last seen, its Base weight and its trust, in id
+---order.
+---@param out table
+---@param teamIndex integer the team the units belong to
+---@return { id: integer, x: number, z: number, armor: number, trust: number }[]
+function AAI_POI.InfantryUnits(out, teamIndex)
+	for i = #out, 1, -1 do out[i] = nil end
+	local units = AAI_POI_Var.Units
+	if not units then return out end
+	local now = World_GetGameTime()
+	local A, B = AAI_D_WeightType.Armor, AAI_D_WeightType.Base
+	for id, unit in pairs(units) do
+		local w = unit.team == teamIndex and unit.weights
+		if w and (w[A] or 0.0) <= 0.0 and (w[B] or 0.0) > 0.0 then
+			local trust = aai_poi_trust(unit, now)
+			if trust > 0.0 then
+				out[#out + 1] = { id = id, x = unit.x, z = unit.z, armor = w[B], trust = trust }
+			end
+		end
+	end
+	table.sort(out, function(a, b) return a.id < b.id end)
+	return out
+end
+
+---What a vehicle believes of the enemy's anti-tank near it, in one walk over the remembered
+---units: the AntiTank floor exactly as `WeightNear` reads it over `radius`, and the Snare through
+---each unit's own reach for the standing and the rush read (AAI_Snare.Remembered), which the
+---search radius does not bound. A unit static when seen (an emplacement, a gun set up) holds to
+---its range; a record without a reach (one from before it was kept) takes Snare_Range.
+---@param pos Position
+---@param teamIndex integer the team the weight belongs to, i.e. the asker's enemy
+---@param radius number
+---@param distExp? number the AntiTank falloff exponent; defaults to the sighted read's 0.35
+---@param read? AAI_Snare_Read the update in progress, whose scan a squad is counted once with
+---@return number antiTank
+---@return number snare standing reach
+---@return number snare rush reach
+function AAI_POI.VehicleMemory(pos, teamIndex, radius, distExp, read)
+	local units = AAI_POI_Var.Units
+	if not units then return 0.0, 0.0, 0.0 end
+	local now = World_GetGameTime()
+	local radiusDiv = 1.0 / max(1.0, radius)
+	local radiusSq = radius * radius
+	local exp = distExp or 0.35
+	local AT, SN = AAI_D_WeightType.AntiTank, AAI_D_WeightType.Snare
+	local defRange = AAI_D_Settings.Snare_Range
+	local P = AAI_Personality
+	-- Past this nothing on foot counts for either read, and a static source's own range bounds it.
+	local mobileReach = P.VehicleControl_SnareRushReach + P.VehicleControl_SnareFade
+	local staticReach = P.VehicleControl_SnareStaticFade
+	local at, st, ru = 0.0, 0.0, 0.0
+	for _, unit in pairs(units) do
+		if unit.team == teamIndex then
+			local w = unit.weights
+			if w then
+				local dx, dz = unit.x - pos.x, unit.z - pos.z
+				local distSq = dx * dx + dz * dz
+				local trust
+				local wat = w[AT]
+				if wat and wat > 0.0 and distSq <= radiusSq then
+					trust = aai_poi_trust(unit, now)
+					at = at + wat * trust * max(0.1, 1.0 - sqrt(distSq) * radiusDiv) ^ exp
+				end
+				local wsn = w[SN]
+				if wsn and wsn > 0.0 then
+					local range = unit.snr or defRange
+					local static = not unit.mobile or unit.deployed == true
+					local reach = range + (static and staticReach or mobileReach)
+					if distSq < reach * reach then
+						trust = trust or aai_poi_trust(unit, now)
+						if trust > 0.0 then
+							local s, r = AAI_Snare.Remembered(unit.id, wsn * trust, sqrt(distSq), range, static, read)
+							st, ru = st + s, ru + r
+						end
+					end
+				end
+			end
+		end
+	end
+	return at, st, ru
+end
+
+---Share of a remembered unit's weight that reaches a spot `d` from where it is believed to be,
+---when it could be anywhere within `residual` of that: the density of that disc, counted from its
+---near edge with the sighted read's falloff. With no residual it is the falloff alone.
+---@param d number
+---@param residual number
+---@param radius number
+---@param distExp number
+---@return number
+function AAI_POI.SpreadShare(d, residual, radius, distExp)
+	local near = d - residual
+	if near < 0.0 then near = 0.0 end
+	if near > radius or radius <= 0.0 then return 0.0 end
+	return radius * radius / (radius * radius + residual * residual) * max(0.1, 1.0 - near / radius) ^ distExp
+end
+
+---The anti-tank a vehicle believes round a spot. `known` is every remembered enemy gun or tank
+---(AntiTank of `hard` and up) on a horizon of `span` seconds, at its predicted position and spread
+---over where it could have gone since, plus lighter anti-tank the same way on `softSpan`. `fog` is the rest of the enemy's guns and tanks, which the
+---team's hard total says exist and nobody has seen (bought since, or never met), shared over the
+---enemy's believed concentrations by their mass: a gun stands behind its infantry.
+---@param pos Position
+---@param teamIndex integer the enemy team
+---@param radius number
+---@param distExp number
+---@param span number existence horizon for guns and tanks, seconds
+---@param hard number the AntiTank weight from which a unit is a gun or a tank
+---@param softSpan number existence horizon for lighter anti-tank, seconds
+---@param softReach? number 0..1, the share of a remembered unit's lighter anti-tank on foot that counts only as far as
+---it can reach the spot (AAI_C.ATReachShare, from the near edge of where it could be); nil is 0
+---@return number known
+---@return number fog
+---@return number held share of the enemy's guns and tanks the belief holds, 0..1
+---@return number total the enemy's anti-tank in guns and tanks
+---@return number knownHard the guns' and tanks' part of `known`
+---@return number knownStatic the part of `knownHard` seen static or set up: the guns
+---@return number knownFloor the part of `known` that is AntiTank floor (AAI_D_Settings.ATFloorPart)
+function AAI_POI.VehicleATBelief(pos, teamIndex, radius, distExp, span, hard, softSpan, softReach)
+	local AT = AAI_D_WeightType.AntiTank
+	local total = AAI_D_Var.TeamHardAT and AAI_D_Var.TeamHardAT[teamIndex] or 0.0
+	local units = AAI_POI_Var.Units
+	local known, knownHard, knownStatic, held, knownFloor = 0.0, 0.0, 0.0, 0.0, 0.0
+	local floorPart = AAI_D_Settings.ATFloorPart
+	local reachShare = softReach or 0.0
+	if units then
+		local now = World_GetGameTime()
+		for _, unit in pairs(units) do
+			if unit.team == teamIndex then
+				local w = unit.weights
+				local wat = w and w[AT]
+				if wat and wat > 0.0 then
+					local isHard = wat >= hard
+					local exist = aai_poi_trust(unit, now, isHard and span or softSpan)
+					if exist > 0.0 then
+						local dx, dz = (unit.px or unit.x) - pos.x, (unit.pz or unit.z) - pos.z
+						local d = sqrt(dx * dx + dz * dz)
+						local k = wat * exist
+							* AAI_POI.SpreadShare(d, unit.residual or 0.0, radius, distExp)
+						-- The sighted read's rule for what is on foot: anti-tank that cannot reach the hull is not anti-tank yet.
+						if reachShare > 0.0 and not isHard and unit.rng and unit.mobile and not unit.deployed and k > 0.0 then
+							k = k * (1.0 - reachShare + reachShare
+								* AAI_C.ATReachShare(max(0.0, d - (unit.residual or 0.0)), unit.rng, unit.speed or 0.0))
+						end
+						known = known + k
+						if floorPart and not isHard then knownFloor = knownFloor + k * floorPart(wat) / wat end
+						if isHard then
+							held = held + wat * exist
+							knownHard = knownHard + k
+							if not unit.mobile or unit.deployed then knownStatic = knownStatic + k end
+						end
+					end
+				end
+			end
+		end
+	end
+	local unseen = total - held
+	local fog = 0.0
+	local groups = AAI_POI_Var.Concentrations and AAI_POI_Var.Concentrations[teamIndex]
+	if unseen > 0.0 and groups then
+		local sum, near = 0.0, 0.0
+		for i = 1, #groups do
+			local g = groups[i]
+			local b = g.believed or 0.0
+			if b > 0.0 then
+				sum = sum + b
+				local dx, dz = g.x - pos.x, g.z - pos.z
+				near = near + b * AAI_POI.SpreadShare(sqrt(dx * dx + dz * dz), g.radius or 0.0, radius, distExp)
+			end
+		end
+		if sum > 0.0 then fog = unseen * near / sum end
+	end
+	return known, fog, total > 0.0 and min(1.0, held / total) or 0.0, total, knownHard, knownStatic, knownFloor
+end
+
+---How surely the asking team's believed enemy can reach a spot, 0..1, and from where: every believed enemy unit, set up
+---or not, counts its trust (aai_poi_trust, by how well it is located) in full within `near` and fading to nothing at
+---`far`; the surest of them is the answer. The centre is that of the units within `far`, weighted by mass and that
+---trust; nil with none. With `prior`, the opening prior counts too, at that share: the chance one of the squads it
+---expects there (AAI_POI.PriorAt) is, up to POI_PriorContact, faded with the opening's fuel focus (AAI_C.FuelFocus);
+---the surer of it and the belief is the answer, and the centre is both centres weighted by their reads.
+---@param pos Position
+---@param teamIndex integer the asking team
+---@param near number
+---@param far number
+---@param prior? number 0..1, the share of the opening prior counted; nil or 0 is the belief alone
+---@return number contact
+---@return number? x
+---@return number? z
+---@return number prior the prior's read, before the belief's
+function AAI_POI.ContactAt(pos, teamIndex, near, far, prior)
+	if far <= 0.0 then return 0.0, nil, nil, 0.0 end
+	local units = AAI_POI_Var.Units
+	local contact, w, ex, ez = 0.0, 0.0, 0.0, 0.0
+	if units then
+		local now = World_GetGameTime()
+		local enemyTeam = TEUtils.EnemyTeamIndex(teamIndex)
+		local farSq = far * far
+		local span = max(1e-3, far - near)
+		for _, unit in pairs(units) do
+			if unit.team == enemyTeam and unit.mass > 0.0 then
+				local ux, uz = unit.px or unit.x, unit.pz or unit.z
+				local dx, dz = ux - pos.x, uz - pos.z
+				local distSq = dx * dx + dz * dz
+				if distSq < farSq then
+					local t = aai_poi_trust(unit, now) * (unit.located or 1.0) * min(1.0, (far - sqrt(distSq)) / span)
+					if t > contact then contact = t end
+					local m = unit.mass * t
+					w, ex, ez = w + m, ex + m * ux, ez + m * uz
+				end
+			end
+		end
+	end
+	local cx, cz = nil, nil
+	if w > 0.0 then cx, cz = ex / w, ez / w end
+	local ep = 0.0
+	if prior and prior > 0.0 then
+		local lam, px, pz = AAI_POI.PriorAt(pos, teamIndex, near, far)
+		if lam > 0.0 and px and pz then
+			ep = prior * AAI_D_Settings.POI_PriorContact * (1.0 - math.exp(-lam)) * AAI_C.FuelFocus()
+			if ep > 0.0 then
+				if cx and cz then
+					local s = contact + ep
+					cx, cz = (contact * cx + ep * px) / s, (contact * cz + ep * pz) / s
+				else
+					cx, cz = px, pz
+				end
+				if ep > contact then contact = ep end
+			end
+		end
+	end
+	return contact, cx, cz, ep
+end
+
+---The balance of force round a spot, as the asking team knows it, each unit's mass fading
+---linearly to nothing at `radius`. `enemy` is the believed enemy that could take the spot: mobile
+---and not set up, at its believed position, decayed on the concentration horizon and by how well
+---it is located. A unit holding ground is not about to take anything. `own` is the team's own
+---units where they stand. Unlike WeightNear, `teamIndex` is the asker's team.
+---@param pos Position
+---@param teamIndex integer the asking team
+---@param radius number
+---@return number enemy
+---@return number own
+---@return number? x the believed enemy's centre there, weighted as its mass is; nil with none
+---@return number? z
+function AAI_POI.BalanceAt(pos, teamIndex, radius)
+	local enemy, own = 0.0, 0.0
+	if radius <= 0.0 then return enemy, own, nil, nil end
+	local radiusDiv = 1.0 / radius
+	local radiusSq = radius * radius
+	local ex, ez = 0.0, 0.0
+	local units = AAI_POI_Var.Units
+	if units then
+		local now = World_GetGameTime()
+		local span = AAI_D_Settings.POI_ConcentrationFalloff
+		local enemyTeam = TEUtils.EnemyTeamIndex(teamIndex)
+		for _, unit in pairs(units) do
+			if unit.team == enemyTeam and unit.mobile and not unit.deployed and unit.mass > 0.0 then
+				local ux, uz = unit.px or unit.x, unit.pz or unit.z
+				local dx, dz = ux - pos.x, uz - pos.z
+				local distSq = dx * dx + dz * dz
+				if distSq < radiusSq then
+					local w = unit.mass * aai_poi_trust(unit, now, span) * (unit.located or 1.0)
+						* (1.0 - sqrt(distSq) * radiusDiv)
+					enemy = enemy + w
+					ex, ez = ex + w * ux, ez + w * uz
+				end
+			end
+		end
+	end
+	units = AAI_POI_Var.OwnUnits
+	if units then
+		for _, unit in pairs(units) do
+			if unit.team == teamIndex and not unit.gone and unit.mass > 0.0 then
+				local dx, dz = unit.x - pos.x, unit.z - pos.z
+				local distSq = dx * dx + dz * dz
+				if distSq < radiusSq then
+					own = own + unit.mass * (1.0 - sqrt(distSq) * radiusDiv)
+				end
+			end
+		end
+	end
+	if enemy > 0.0 then return enemy, own, ex / enemy, ez / enemy end
+	return enemy, own, nil, nil
+end
+
+--#region Save restore
+
+-- A save serialises this table and hands its functions back without the file-scope locals they
+-- closed over, so a restored AAI_POI.Update finds aai_poi_prune nil. Plain global functions keep
+-- their upvalues, which is what lets the fresh closures be captured here and put back.
+local aai_poi_freshMethods = {}
+for name, value in pairs(AAI_POI) do
+	if type(value) == "function" then
+		aai_poi_freshMethods[name] = value
+	end
+end
+
+---Replace the save's copies of this table's functions with the ones this load built.
+function AAI_POI_OnGameRestore()
+	for name, value in pairs(aai_poi_freshMethods) do
+		AAI_POI[name] = value
+	end
+end
+
+--#endregion

@@ -1,0 +1,64 @@
+
+local eps = 0.001
+
+---@alias TERule_Func fun(data: any)
+
+---@param delay number
+---@param func TERule_Func
+---@param data? any
+function TERule_Add(delay, func, data)
+	delay = World_GetGameTime() + delay
+	local entry = {delay, func, data}
+	local count = #TERule_Data
+	for i=1,count do
+		if TERule_Data[i][1] <= delay then
+			for j=count,i,-1 do
+				TERule_Data[j+1] = TERule_Data[j]
+			end
+			TERule_Data[i] = entry
+			return
+		end
+	end
+	TERule_Data[count+1] = entry
+end
+
+---@param func TERule_Func
+---@param data? any
+function TERule_Tick(func, data)
+	TERule_Add(0.0, func, data)
+end
+
+function TERule_Update()
+	local time = World_GetGameTime() + eps
+	local data = TERule_Data
+	local count = #data
+	local i = count
+	while i >= 1 and data[i][1] <= time do
+		i = i - 1
+	end
+	if i == count then return end
+	-- Take every due entry out before calling any: a callback may TERule_Add, which shifts the array.
+	local due = {}
+	for j=count,i+1,-1 do
+		due[#due+1] = data[j]
+		data[j] = nil
+	end
+	for k=1,#due do
+		local entry = due[k]
+		entry[2](entry[3])
+	end
+end
+
+function TERule_OnGameRestore()
+	TERule_Data = {}
+
+	Rule_Add(TERule_Update)
+end
+
+function TERule_OnInit()
+	TERule_Data = {}
+
+	Rule_Add(TERule_Update)
+end
+
+Core_RegisterModule("TERule")

@@ -1,0 +1,384 @@
+-- Saved setups: presets of the match setup's settings, kept in the game's data store on this
+-- machine, apart from the dev switches in the "AAI" store.
+--
+-- Nothing here may reach the simulation. The store is a file on one machine, so a preset only ever
+-- leaves it as the local player's opinions, sent through the setup's broadcast like any click.
+--
+-- A preset names players by what they are to the player who saved it -- themselves, a friendly or
+-- enemy human, a friendly or enemy AI, numbered in lobby order within each -- so it carries over to
+-- another match of the same shape whatever the spawns. Teams are the saver's own and the enemy.
+
+local sformat = string.format
+local sgsub = string.gsub
+local ssub = string.sub
+
+local TeamIndex = TEUtils.TeamIndex
+
+---@class AAI_SetupStoreEntry
+---@field k string setting key
+---@field r string? 'f'/'e' for a team setting, a player's relative id for a player setting
+---@field v AAI_SetupValue
+
+---@class AAI_SetupStorePreset
+---@field name string
+---@field values AAI_SetupStoreEntry[]
+
+---@class AAI_SetupStoreData
+---@field schema integer
+---@field presets AAI_SetupStorePreset[]
+---@field auto string? the preset applied at match start when both the lobby and autoApply allow it
+---@field autoApply boolean
+
+AAI_SetupStore = {
+	__skipsave = true,
+	-- The data store id, which is also the file name. Both mods share it: a setting one of them does
+	-- not have is skipped where it is read and kept where it is written. Must not name a global: the
+	-- game loads the store into a global of that name.
+	Id = 'AAI_Presets',
+	Schema = 1,
+	NameMax = 32,
+}
+
+-- Upgrades a store from schema n to n + 1. None yet: the first layout is schema 1.
+---@type table<integer, fun(data: table): table>
+local migrations = {}
+
+-- Renamed settings and items, applied whenever a preset is read, so an old preset still means what
+-- it meant. Old key -> new key; per new key, old item -> new item.
+---@type table<string, string>
+local keyAliases = {}
+---@type table<string, table<string, string>>
+local itemAliases = {
+	ai_kind = { Advanced = '当前版', Legacy = '经典版', Vanilla = 'BaseGame' },
+	gm_kind = { Advanced = '当前版', Legacy = '经典版' },
+}
+
+---@type AAI_SetupStoreData?
+local data = nil
+
+---@return AAI_SetupStoreData
+local function fresh()
+	return { schema = AAI_SetupStore.Schema, presets = {}, auto = nil, autoApply = true }
+end
+
+---Drops whatever a hand edit or an older build left in a shape this one cannot read.
+---@param raw table
+---@return AAI_SetupStoreData
+local function sanitise(raw)
+	local out = fresh()
+	out.autoApply = raw.autoApply ~= false
+	if type(raw.auto) == 'string' then out.auto = raw.auto end
+	if type(raw.presets) == 'table' then
+		for i = 1, #raw.presets do
+			local p = raw.presets[i]
+			if type(p) == 'table' and type(p.name) == 'string' and type(p.values) == 'table' then
+				local values = {}
+				for j = 1, #p.values do
+					local e = p.values[j]
+					if type(e) == 'table' and type(e.k) == 'string'
+							and (type(e.v) == 'number' or type(e.v) == 'string')
+							and (e.r == nil or type(e.r) == 'string') then
+						values[#values + 1] = { k = e.k, r = e.r, v = e.v }
+					end
+				end
+				out.presets[#out.presets + 1] = { name = p.name, values = values }
+			end
+		end
+	end
+	return out
+end
+
+---The store, read from disk on first use and brought up to the current schema. A store from a
+---newer build is read as far as this one understands it and is not written back over.
+---@return AAI_SetupStoreData
+local function load()
+	if data then return data end
+	local id = AAI_SetupStore.Id
+	local raw = nil
+	if pcall(Game_LoadDataStore, id, '', true) then
+		local ok, result = pcall(Game_RetrieveTableData, id, false)
+		if ok and type(result) == 'table' then raw = result end
+	end
+	-- The game also binds the store to a global of the same name; a save would otherwise carry it.
+	_G[id] = nil
+	if not raw then
+		data = fresh()
+		return data
+	end
+	local schema = tonumber(raw.schema) or 1
+	while schema < AAI_SetupStore.Schema and migrations[schema] do
+		raw = migrations[schema](raw)
+		schema = schema + 1
+	end
+	data = sanitise(raw)
+	data.schema = schema
+	return data
+end
+
+---@return boolean
+local function save()
+	local d = load()
+	if d.schema > AAI_SetupStore.Schema then
+		print('[setup] Preset store is from a newer version; not saving over it')
+		return false
+	end
+	local ok = pcall(Game_StoreTableData, AAI_SetupStore.Id, d) and pcall(Game_SaveDataStore, AAI_SetupStore.Id, '', true)
+	_G[AAI_SetupStore.Id] = nil
+	return ok
+end
+
+---Forgets the cached copy, so the next read comes from disk.
+function AAI_SetupStore.Reload()
+	data = nil
+end
+
+---Where the file lives, for the menu's note on keeping presets.
+---@return string
+function AAI_SetupStore.Location()
+	return sformat('Documents\\My Games\\Company of Heroes 3\\users\\<your Steam ID>\\datastore\\%s.rld', AAI_SetupStore.Id)
+end
+
+--#region Players by relation
+
+---Every player's id relative to `localIndex`, and the reverse.
+---@param localIndex integer
+---@return table<integer, string> rel by player index
+---@return table<string, integer> abs player index by rel
+local function relations(localIndex)
+	local localTeam = TeamIndex(World_GetPlayerAt(localIndex))
+	local counts = {}
+	local rel, abs = {}, {}
+	for i = 1, World_GetPlayerCount() do
+		local id
+		if i == localIndex then
+			id = 'self'
+		else
+			local p = World_GetPlayerAt(i)
+			local class = (TeamIndex(p) == localTeam and 'f' or 'e')..(AAI_IsHuman(p) and 'h' or 'a')
+			counts[class] = (counts[class] or 0) + 1
+			id = class..counts[class]
+		end
+		rel[i] = id
+		abs[id] = i
+	end
+	return rel, abs
+end
+
+local relationLabels = { fh = '友方真人玩家', eh = '敌方真人玩家', fa = '友方 AI', ea = '敌方 AI' }
+
+---What a player is to the local player, as a preset names them: "You", "Friendly AI 2", ...
+---@param localIndex integer
+---@param playerIndex integer
+---@return string
+function AAI_SetupStore.RelationLabel(localIndex, playerIndex)
+	local rel = relations(localIndex)[playerIndex]
+	if rel == 'self' then return '你' end
+	return sformat('%s %s', relationLabels[ssub(rel, 1, 2)] or rel, ssub(rel, 3))
+end
+
+--#endregion Players by relation
+
+--#region Presets
+
+---@param name any
+---@return string?
+local function cleanName(name)
+	if type(name) ~= 'string' then return nil end
+	name = sgsub(name, '[%c]', '')
+	name = sgsub(name, '^%s+', '')
+	name = sgsub(name, '%s+$', '')
+	if #name > AAI_SetupStore.NameMax then name = ssub(name, 1, AAI_SetupStore.NameMax) end
+	if name == '' then return nil end
+	return name
+end
+
+---@param name string
+---@return integer?
+local function find(name)
+	local presets = load().presets
+	for i = 1, #presets do
+		if presets[i].name == name then return i end
+	end
+	return nil
+end
+
+---The saved presets' names, in the order they were first saved.
+---@return string[]
+function AAI_SetupStore.Names()
+	local presets = load().presets
+	local names = {}
+	for i = 1, #presets do names[i] = presets[i].name end
+	return names
+end
+
+---A name that is not taken yet: "Preset 1", "Preset 2", ...
+---@return string
+function AAI_SetupStore.FreeName()
+	local n = #load().presets + 1
+	while find(sformat('预设 %d', n)) do n = n + 1 end
+	return sformat('预设 %d', n)
+end
+
+---Saves what the match's setup changes from the lobby under `name`, replacing a preset of that name.
+---Only a setting whose value differs from the lobby's is kept, players by relation, so the preset
+---never speaks for a setting its owner left alone; other humans' own choices (their General Mode and
+---cheat access) are theirs and are left out.
+---@param name string
+---@param localIndex integer
+---@param valueOf fun(id: string): AAI_SetupValue? the setting's current value
+---@return string? name the name saved under, nil when nothing was saved
+function AAI_SetupStore.SavePreset(name, localIndex, valueOf)
+	local clean = cleanName(name) or AAI_SetupStore.FreeName()
+	local rel = relations(localIndex)
+	local localTeam = TeamIndex(World_GetPlayerAt(localIndex))
+	local values = {}
+	---@param def AAI_SetupDef
+	---@param index integer?
+	---@param r string?
+	local function keep(def, index, r)
+		local v = valueOf(AAI_SetupDefs.Id(def, index))
+		if v ~= nil and v ~= AAI_SetupStore.LobbyValue(def, index, valueOf) then values[#values + 1] = { k = def.key, r = r, v = v } end
+	end
+	local defs = AAI_SetupDefs.List
+	for i = 1, #defs do
+		local def = defs[i]
+		if AAI_SetupDefs.Offered(def) then
+			if def.scope == 'global' then
+				keep(def, nil, nil)
+			elseif def.scope == 'team' then
+				for t = 1, 2 do keep(def, t, t == localTeam and 'f' or 'e') end
+			else
+				for p = 1, World_GetPlayerCount() do
+					if AAI_SetupDefs.AppliesTo(def, p) and (def.decide == 'vote' or p == localIndex) then keep(def, p, rel[p]) end
+				end
+			end
+		end
+	end
+	local presets = load().presets
+	local at = find(clean)
+	if at then
+		-- The store is shared by both mods and every lobby: what this match does not offer -- the
+		-- other mod's settings, the cheat mod's without it -- stays as it was saved.
+		local old = presets[at].values
+		for i = 1, #old do
+			local def = AAI_SetupDefs.ByKey[keyAliases[old[i].k] or old[i].k]
+			if not (def and AAI_SetupDefs.Offered(def)) then values[#values + 1] = old[i] end
+		end
+	end
+	local preset = { name = clean, values = values }
+	if at then presets[at] = preset else presets[#presets + 1] = preset end
+	if not save() then return nil end
+	return clean
+end
+
+---The lobby's value for a setting as it applies, what a preset is measured against.
+---@param def AAI_SetupDef
+---@param index integer?
+---@param valueOf fun(id: string): AAI_SetupValue? where a requirement reads other settings
+---@return AAI_SetupValue?
+function AAI_SetupStore.LobbyValue(def, index, valueOf)
+	return AAI_SetupDefs.Resolve(def, index, AAI_SetupDefs.Default(def, index), valueOf)
+end
+
+---@param name string
+---@return boolean
+function AAI_SetupStore.DeletePreset(name)
+	local at = find(name)
+	if not at then return false end
+	table.remove(load().presets, at)
+	local d = load()
+	if d.auto == name then d.auto = nil end
+	return save()
+end
+
+---A preset as the local player's opinions in this match: every setting the match offers, for every
+---player and team it can be matched to, clamped to what this build allows. Entries that match
+---nothing here are skipped, and so is a value equal to this lobby's: a preset only moves a setting
+---off the lobby, never votes for the lobby against someone else's change.
+---@param name string
+---@param localIndex integer
+---@return {id: string, value: AAI_SetupValue}[]
+function AAI_SetupStore.PresetOpinions(name, localIndex)
+	local out = {}
+	local at = find(name)
+	if not at then return out end
+	local _, abs = relations(localIndex)
+	local localTeam = TeamIndex(World_GetPlayerAt(localIndex))
+	local values = load().presets[at].values
+	for i = 1, #values do
+		local e = values[i]
+		local key = keyAliases[e.k] or e.k
+		local def = AAI_SetupDefs.ByKey[key]
+		if def and AAI_SetupDefs.Offered(def) then
+			local aliases = itemAliases[key]
+			local v = AAI_SetupDefs.Clamp(def, aliases and aliases[e.v] or e.v)
+			local id = nil
+			if v == nil then
+				id = nil
+			elseif def.scope == 'global' then
+				if e.r == nil then id = def.key end
+			elseif def.scope == 'team' then
+				if e.r == 'f' then id = AAI_SetupDefs.Id(def, localTeam)
+				elseif e.r == 'e' then id = AAI_SetupDefs.Id(def, 3 - localTeam) end
+			else
+				local p = e.r and abs[e.r]
+				if p and AAI_SetupDefs.AppliesTo(def, p) and (def.decide == 'vote' or p == localIndex) then
+					id = AAI_SetupDefs.Id(def, p)
+				end
+			end
+			if id then
+				local _, index = AAI_SetupDefs.Parse(id)
+				if v ~= AAI_SetupDefs.Default(def, index) then out[#out + 1] = { id = id, value = v } end
+			end
+		end
+	end
+	return out
+end
+
+--#endregion Presets
+
+--#region Applied at match start
+
+---The preset applied at match start, if any.
+---@return string?
+function AAI_SetupStore.Auto()
+	local d = load()
+	if d.auto and find(d.auto) then return d.auto end
+	return nil
+end
+
+---@param name string? nil for none
+---@return boolean
+function AAI_SetupStore.SetAuto(name)
+	local d = load()
+	if name ~= nil and not find(name) then return false end
+	d.auto = name
+	return save()
+end
+
+---The in-game half of the two switches: whether this player's start preset is applied when the
+---lobby allows saved setups.
+---@return boolean
+function AAI_SetupStore.AutoApply()
+	return load().autoApply
+end
+
+---@param on boolean
+---@return boolean
+function AAI_SetupStore.SetAutoApply(on)
+	load().autoApply = on == true
+	return save()
+end
+
+---The local player's opinions from their start preset, or nil when they have none or have it
+---switched off. Whether the lobby allows saved setups at all is the caller's check.
+---@param localIndex integer
+---@return {id: string, value: AAI_SetupValue}[]?
+function AAI_SetupStore.AutoOpinions(localIndex)
+	if not AAI_SetupStore.AutoApply() then return nil end
+	local name = AAI_SetupStore.Auto()
+	if not name then return nil end
+	return AAI_SetupStore.PresetOpinions(name, localIndex)
+end
+
+--#endregion Applied at match start

@@ -1,0 +1,259 @@
+
+local AnsiToLoc = TEUtils.AnsiToLoc
+local UI_CreateReticuleLine = TEUtils.UI_CreateReticuleLine
+local UI_CreateReticuleCircle = TEUtils.UI_CreateReticuleCircle
+
+Core_RegisterModule("TE_Debug")
+
+------------------------------------------
+
+---@class TE_Debug_HintPointDataEntryBase
+---@field hintpoint HintPointID
+---@field expiration number
+---@field text LocString
+---@field offset number
+---@field height number?
+---@field actionType HintPointActionType?
+---@field iconName string?
+---@field priority number?
+---@field visibleInFOW boolean?
+---@field dataTemplate string?
+
+------------------------------------------
+
+---@class TE_Debug_HintPointDataEntry : TE_Debug_HintPointDataEntryBase
+---@field pos Position
+
+---@type table<any, TE_Debug_HintPointDataEntry>
+local debug_posTextHintPointData = {}
+
+---@param data TE_Debug_HintPointDataEntry
+local function recreate(data)
+	if data.hintpoint then
+		HintPoint_Remove(data.hintpoint)
+	end
+	data.hintpoint = HintPoint_Add(data.pos, true, data.text, data.height, data.actionType, data.iconName, data.priority, data.visibleInFOW, data.dataTemplate)
+end
+
+---Using an id, adds or overwrites timed text to display at a position
+---@param id any
+---@param text string
+---@param pos Position
+---@param duration? number
+---@param height? number
+---@param actionType? HintPointActionType
+---@param iconName? string
+---@param priority? number
+---@param visibleInFOW? boolean
+---@param dataTemplate? string
+function DText(id, text, pos, duration, height, actionType, iconName, priority, visibleInFOW, dataTemplate)
+	if not duration then duration = 3.0 end
+
+	---@diagnostic disable-next-line: missing-fields
+	if not debug_posTextHintPointData[id] then debug_posTextHintPointData[id] = {} end
+
+	local data = debug_posTextHintPointData[id]
+	data.expiration = World_GetGameTime() + duration
+	data.text = AnsiToLoc(text)
+	data.pos = pos
+	data.height = height
+	data.actionType = actionType
+	data.iconName = iconName
+	data.priority = priority
+	data.visibleInFOW = visibleInFOW
+	data.dataTemplate = dataTemplate
+
+	recreate(data)
+end
+
+---@param id any
+function DTextClear(id)
+	if debug_posTextHintPointData[id] then
+		HintPoint_Remove(debug_posTextHintPointData[id].hintpoint)
+		debug_posTextHintPointData[id] = nil
+	end
+end
+
+------------------------------------------
+
+---@type table<any, table>
+local debug_reticuleData = {}
+
+---@param id any
+---@param pos1 Position
+---@param pos2 Position
+---@param duration? number
+---@param reticuleRadius? number
+---@param reticuleDistance? number
+---@param reticule? string|PBG
+function DLine(id, pos1, pos2, duration, reticuleRadius, reticuleDistance, reticule)
+	if not duration then duration = 2.0 end
+	local expiration = World_GetGameTime() + duration
+	local newReticules = UI_CreateReticuleLine(pos1, pos2, reticule, reticuleDistance, reticuleRadius)
+	if debug_reticuleData[id] then
+		local reticules = debug_reticuleData[id][2]
+		for i=1,#reticules do
+			UI_DestroyReticule(reticules[i])
+		end
+		debug_reticuleData[id][1] = expiration
+		debug_reticuleData[id][2] = newReticules
+	else
+		debug_reticuleData[id] = {expiration, newReticules}
+	end
+end
+
+---Take a line or circle down now rather than waiting for it to expire. Callers that redraw
+---every pass need this: without it a line that stops being true stays on screen for its
+---whole duration and the picture is always a little out of date.
+---@param id any
+function DLineClear(id)
+	local data = debug_reticuleData[id]
+	if not data then return end
+	local reticules = data[2]
+	for i=1,#reticules do
+		UI_DestroyReticule(reticules[i])
+	end
+	debug_reticuleData[id] = nil
+end
+
+---@param id any
+---@param pos Position
+---@param radius number
+---@param duration? number
+---@param reticuleRadius? number
+---@param reticuleDistance? number spacing around the circumference, in metres
+---@param reticule? string|PBG
+function DCircle(id, pos, radius, duration, reticuleRadius, reticuleDistance, reticule)
+	if not duration then duration = 2.0 end
+	local expiration = World_GetGameTime() + duration
+	-- The defaults draw a dot every metre at 0.225 across, which on a 30 m circle is two
+	-- hundred marks too small to see. Callers that want to be seen say so.
+	local newReticules = UI_CreateReticuleCircle(pos, radius, reticule, reticuleDistance,
+		reticuleRadius)
+	if debug_reticuleData[id] then
+		local reticules = debug_reticuleData[id][2]
+		for i=1,#reticules do
+			UI_DestroyReticule(reticules[i])
+		end
+		debug_reticuleData[id][1] = expiration
+		debug_reticuleData[id][2] = newReticules
+	else
+		debug_reticuleData[id] = {expiration, newReticules}
+	end
+end
+
+------------------------------------------
+
+---@class AAI_Debug_SquadHintPointDataEntry : TE_Debug_HintPointDataEntryBase
+---@field offset number
+
+---@type table<SquadID, table<any, AAI_Debug_SquadHintPointDataEntry>>
+local debug_squadHintPointData = {}
+
+---@param squad Squad
+---@param data AAI_Debug_SquadHintPointDataEntry
+local function recreate_squad(squad, data)
+	local pos = Squad_GetPosition(squad)
+	pos.y = pos.y + data.offset
+	if data.hintpoint then
+		HintPoint_Remove(data.hintpoint)
+	end
+	data.hintpoint = HintPoint_Add(pos, true, data.text, data.height, data.actionType, data.iconName, data.priority, data.visibleInFOW, data.dataTemplate)
+end
+
+---Using an id, adds or overwrites timed text to display above a squad
+---@param squad Squad
+---@param id any
+---@param text string
+---@param offset? number
+---@param duration? number
+---@param height? number
+---@param actionType? HintPointActionType
+---@param iconName? string
+---@param priority? number
+---@param visibleInFOW? boolean
+---@param dataTemplate? string
+function DSText(squad, id, text, offset, duration, height, actionType, iconName, priority, visibleInFOW, dataTemplate)
+	if not duration then duration = 3.0 end
+	if not offset then offset = 0.0 end
+
+	local squadID = Squad_GetID(squad)
+
+	if not debug_squadHintPointData[squadID] then debug_squadHintPointData[squadID] = {} end
+	---@diagnostic disable-next-line: missing-fields
+	if not debug_squadHintPointData[squadID][id] then debug_squadHintPointData[squadID][id] = {} end
+
+	local data = debug_squadHintPointData[squadID][id]
+	data.expiration = World_GetGameTime() + duration
+	data.text = AnsiToLoc(text)
+	data.offset = offset * 1.2 + 6.0
+	data.height = height
+	data.actionType = actionType
+	data.iconName = iconName
+	data.priority = priority
+	data.visibleInFOW = visibleInFOW
+	data.dataTemplate = dataTemplate
+
+	recreate_squad(squad, data)
+end
+
+---@param squad Squad
+---@param id? any
+function DSClear(squad, id)
+	local squadID = Squad_GetID(squad)
+	local data = debug_squadHintPointData[squadID]
+	if not data then return end
+	if id then
+		if data[id] then
+			HintPoint_Remove(data[id].hintpoint)
+			data[id] = nil
+		end
+	else
+		for _,v in pairs(data) do
+			HintPoint_Remove(v.hintpoint)
+		end
+		debug_squadHintPointData[squadID] = {}
+	end
+end
+
+------------------------------------------
+
+function TE_Debug_Tick()
+	for id,data in pairs(debug_posTextHintPointData) do
+		if data.expiration < World_GetGameTime() then
+			HintPoint_Remove(data.hintpoint)
+			debug_posTextHintPointData[id] = nil
+		end
+	end
+	for id,data in pairs(debug_reticuleData) do
+		if data[1] < World_GetGameTime() then
+			local reticules = data[2]
+			for i=1,#reticules do
+				UI_DestroyReticule(reticules[i])
+			end
+			debug_reticuleData[id] = nil
+		end
+	end
+	for squadID,data in pairs(debug_squadHintPointData) do
+		if Squad_IsValid(squadID) then
+			local squad = Squad_FromID(squadID)
+			for id,hpData in pairs(data) do
+				if hpData.expiration < World_GetGameTime() then
+					HintPoint_Remove(hpData.hintpoint)
+					data[id] = nil
+				else
+					recreate_squad(squad, hpData)
+				end
+			end
+		else
+			for _,hpData in pairs(data) do
+				HintPoint_Remove(hpData.hintpoint)
+			end
+			debug_squadHintPointData[squadID] = nil
+		end
+	end
+end
+
+function TE_Debug_OnInit()
+	Rule_Add(TE_Debug_Tick)
+end

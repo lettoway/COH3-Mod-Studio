@@ -1,0 +1,2279 @@
+local min = math.min
+local max = math.max
+local sqrt = math.sqrt
+local sformat = string.format
+
+local IsSquadVehicle = TEUtils.IsSquadVehicle
+local IsSquadStatic = TEUtils.IsSquadStatic
+local TeamIndex = TEUtils.TeamIndex
+local EnemyTeamIndex = TEUtils.EnemyTeamIndex
+local NTableWithOverrides = TEUtils.NTableWithOverrides
+
+local eps = 0.005
+
+---@alias AAI_D_WeightType integer
+
+---@class AAI_D_WeightTypeList
+---@field Base AAI_D_WeightType
+---@field AntiTank AAI_D_WeightType
+---@field Armor AAI_D_WeightType
+---@field Stationary AAI_D_WeightType
+---@field Rushable AAI_D_WeightType
+---@field Clump AAI_D_WeightType
+---@field ClumpFOW AAI_D_WeightType
+---@field Indirect AAI_D_WeightType
+---@field Emplacement AAI_D_WeightType
+---@field Snare AAI_D_WeightType
+---@field CloseQuarters AAI_D_WeightType
+---@field Standoff AAI_D_WeightType
+---@field Count AAI_D_WeightType
+AAI_D_WeightType = {
+	__skipsave = true,
+
+	Base = 1,
+	AntiTank = 2,
+	Armor = 3,
+	Stationary = 4,
+	Rushable = 5,
+	Clump = 6,
+	ClumpFOW = 7,
+	Indirect = 8,
+	Emplacement = 9,
+	Snare = 10,
+	CloseQuarters = 11,
+	Standoff = 12,
+	Count = 12,
+}
+
+-- In type order: pairs() over the enum would also meet `Count`, which shares Standoff's number.
+local weightTypeNames = {
+	"基地", "AntiTank", "装甲", "阵地固守", "易于突袭", "兵力密集", "ClumpFOW", "间接火力",
+	"固定火力点", "限制机动", "CloseQuarters", "远程对峙",
+}
+
+function AAI_D_WeightTypeToString(w)
+	return weightTypeNames[w] or ""
+end
+
+function AAI_D_Weights(overrides)
+	return NTableWithOverrides(AAI_D_WeightType.Count, overrides, 0.0)
+end
+function AAI_D_OWeights(overrides)
+	return NTableWithOverrides(AAI_D_WeightType.Count, overrides, false)
+end
+
+AAI_D_Settings = {
+	__skipsave = true,
+}
+
+AAI_D_Settings.EntitySpawningAbilities = {
+	--[BP_GetName(ABILITY.AMERICAN.WEAPON_CRATE_RANGER_US)] = true,
+	--[BP_GetName(ABILITY.AMERICAN.AIRBORNE_LEFT_2B_SUPPLY_DROP_US)] = true,
+	--[BP_GetName(ABILITY.AMERICAN.SPECIAL_OPERATIONS_RIGHT_3B_AIR_RESUPPLY_OPERATION_US)] = true,
+	--[BP_GetName(ABILITY.GERMAN.LUFTWAFFE_LEFT_2A_WEAPON_DROP_GER)] = true,
+}
+AAI_D_Settings.PickupsThatSpawnEntities = {
+	[BP_GetName(EBP.AMERICAN.WEAPON_CRATE_DROP_US)] = true,
+}
+-- When a pickup weapon is missing type_ext, we can't find them normally, use this table to force add them
+AAI_D_Settings.ForceAddPickups = {
+	['w_m1919a6_riflemen_us'] = true,
+}
+
+-- When a pickup weapon is missing type_ext, we can't find them normally, use this table to force add them
+AAI_D_Settings.IgnoredNeutralEntities = {
+	[BP_GetName(EBP.BRITISH.TW_BASE_HOWITZER_25PDR_UK)] = true,
+	['alliedsupply_stack_l_01_raid'] = true,
+}
+
+AAI_D_Settings.SplitUpdateIncreasePerSquadCount = 14
+AAI_D_Settings.SplitUpdateMinCount = 12 -- Having this too low will result in data init updates happening too quickly and taking up most of the update performance budget
+
+AAI_D_Settings.EntityStageMaxTicks = 4 -- the whole-army entity/squad weight recompute spans at most this many ticks
+AAI_D_Settings.EntityStageMinEntitiesPerTick = 8
+
+AAI_D_Settings.MovingWeight = 0.45 -- When a squad is moving its base weight will be reduced by this number, and the rest of the weight is going to be transfered towards squad's destination
+
+-- POI belief field. A cell keeps its strongest weight and decays from when it was last
+-- refreshed, so cost follows what was observed. Below this the cell leaves the live list.
+AAI_D_Settings.POI_BeliefEpsilon = 0.05
+-- Seconds of exact knowledge once a cell stops being refreshed. A deliberate allowance, since
+-- the AI cannot predict as a player does; the deployed window adds the unpack animation.
+AAI_D_Settings.POI_ExactWindow = 5.0
+AAI_D_Settings.POI_ExactWindowDeployed = 8.0
+-- Seconds from the end of that window to zero belief, per weight type. Starting values, meant to
+-- be set from a real match rather than argued for: things that move lose their position fastest.
+AAI_D_Settings.POI_BeliefFalloff = {
+	[AAI_D_WeightType.Base]        = 10.0,
+	[AAI_D_WeightType.AntiTank]    = 12.0,
+	[AAI_D_WeightType.Armor]       =  8.0,
+	[AAI_D_WeightType.Stationary]  = 25.0,
+	[AAI_D_WeightType.Rushable]    = 10.0,
+	[AAI_D_WeightType.Clump]       = 10.0,
+	[AAI_D_WeightType.ClumpFOW]    = 10.0,
+	[AAI_D_WeightType.Indirect]    = 25.0,
+	[AAI_D_WeightType.Emplacement] = 60.0,
+	[AAI_D_WeightType.Snare]       = 12.0,
+	[AAI_D_WeightType.CloseQuarters] = 10.0,
+	[AAI_D_WeightType.Standoff]    = 10.0,
+}
+
+-- The widest a concentration may get, reached only once enough members are in it: a group
+-- starts at RadiusMin and grows by RadiusPerMember per member beyond the first, so a lone
+-- squad cannot claim the full radius. The cap bounds the standoff, whose runaway term is the
+-- group's own extent.
+AAI_D_Settings.POI_ConcentrationRadius = 52.0
+AAI_D_Settings.POI_ConcentrationRadiusMin = 32.0
+AAI_D_Settings.POI_ConcentrationRadiusPerMember = 5.0
+-- A blob is what one shell punishes, so the radius is the radius that punishes it -- a grenade
+-- is 6/10 and a mortar 8/11 in the avoidance presets. Set wider than the extreme so ordinary
+-- clumping counts too. Members are within this of the seed, so a blob can span twice it.
+-- What a squad is worth, as one number: manpower is the unit, munitions buy less staying power
+-- per point and fuel buys a great deal more. AAI_POI.CostOf is the only place it is applied.
+AAI_D_Settings.POI_CostMunitionWeight = 0.5
+AAI_D_Settings.POI_CostFuelWeight = 2.5
+
+AAI_D_Settings.POI_BlobRadius = 25.0
+-- Strongholds: the third kind, a defended position rather than an army. Membership is
+-- what cannot or does not move -- static and deployed units, and a mobile one seen in the
+-- same place POI_StrongholdConfirm worth of sightings running (0.15 per sighting) -- and
+-- the memory is long, because a bunker line does not stop being there when it drops out of
+-- sight. Tasking reads these; combat does not.
+AAI_D_Settings.POI_StrongholdRadiusMin = 24.0
+AAI_D_Settings.POI_StrongholdRadiusPerMember = 4.0
+AAI_D_Settings.POI_StrongholdRadius = 40.0
+AAI_D_Settings.POI_StrongholdFalloff = 240.0
+AAI_D_Settings.POI_StrongholdConfirm = 0.45
+AAI_D_Settings.POI_StrongholdTrackGate = 20.0
+-- How much of a group's Indirect weight counts toward its area-damage tooling, beside Clump.
+AAI_D_Settings.POI_AoeIndirectWeight = 0.5
+-- A safety bound rather than a tuning knob: it should never be what shapes the output.
+AAI_D_Settings.POI_GroupMax = 32
+AAI_D_Settings.POI_GroupMinMass = 1.0     -- below this a unit cannot seed a group
+-- Seconds from the end of a unit's exact window to being forgotten. Two of them: a position
+-- does not move, so a concentration is remembered long, while a blob in motion gets a short
+-- window and the pathfinding flood says where it could have gone. A glimpsed position stops
+-- steering quickly; the confirmation multiplier below is what keeps a real line believed in.
+-- Pruning uses the longer of the two, or the concentration pass loses units the blob gave up.
+AAI_D_Settings.POI_UnitFalloff = 8.0
+AAI_D_Settings.POI_ConcentrationFalloff = 95.0
+-- Spread, not fade (TASKING.md 2k). The falloffs above are exponential time constants for a
+-- unit's *existence*; its *position* is predicted: past the exact window a mobile unit could
+-- have gone speed x SpreadSpeedFactor x seconds (capped at SpreadReachMax), and its believed
+-- position drifts from where it was seen toward where it really is by PredictShare of that
+-- -- omniscience into the fog, bounded by physics, so the AI guesses like a player who is
+-- usually right. The rest of the reach is uncertainty: the share of its mass that counts
+-- where it is believed to be is 1 / (1 + (residual / SpreadRadius)^2), the remainder is the
+-- unlocated reserve every flank read charges. An empty spot contradicts a belief only when the
+-- residual is within ContradictResidual; existence is pruned below TrustFloor; a unit the
+-- walker no longer finds in the world fades GoneSpanMult as fast, so an abandoned area is not
+-- feared for long.
+AAI_D_Settings.POI_SpreadSpeedFactor = 0.6
+AAI_D_Settings.POI_SpreadReachMax = 250.0
+AAI_D_Settings.POI_SpreadRadius = 40.0
+-- Easy..Expert: Easy does not guess, Expert guesses 0.7 of the way; at the insight option's
+-- 200% Easy is raised to Expert's 0.7 and Expert reaches 0.9, never 1.
+AAI_D_Settings.POI_PredictShare = TEUtils.AIDiffExact(0.0, 0.7)
+AAI_D_Settings.POI_PredictShareTop = TEUtils.AIDiffExact(0.7, 0.9)
+AAI_D_Settings.POI_ContradictResidual = 24.0
+AAI_D_Settings.POI_TrustFloor = 0.03
+AAI_D_Settings.POI_GoneSpanMult = 0.25
+-- The opening prior (AAI_POI.PriorAt): before the enemy is seen, where its squads can be. The ones the belief does not
+-- account for spread over cells of PriorCell metres they could have walked to from their HQs -- path metres, walked at
+-- load over squares of PriorPathCell, against InfantrySpeed x SpreadSpeedFactor x the game time, ramped over
+-- PriorFront -- on their own side of the map as the opening reads a point's side (AAI_C.OwnSideShare), and
+-- 1 + PriorPointWeight times as much near a capture point, falling off over PriorPointRadius. ContactAt reads the chance
+-- one is near, up to PriorContact, for a caller that asks (PreContact_Prior); 0 turns it off. PriorCellCost is charged
+-- per cell a cycle walks while the enemy's reach still grows, PriorReadCost per read, both timed.
+AAI_D_Settings.POI_PriorContact = 0.7
+AAI_D_Settings.POI_PriorCell = 16.0
+AAI_D_Settings.POI_PriorPathCell = 5.0
+AAI_D_Settings.POI_PriorFront = 30.0
+AAI_D_Settings.POI_PriorPointWeight = 4.0
+AAI_D_Settings.POI_PriorPointRadius = 20.0
+AAI_D_Settings.POI_PriorCellCost = 0.000006
+AAI_D_Settings.POI_PriorReadCost = 0.0013
+
+-- How long a unit is believed in, as a multiplier on the falloff above: a gun dug into heavy
+-- cover is still there, a squad caught in the open is not. These multiply, and the product is
+-- clamped so no combination outlives its usefulness or vanishes by accident.
+AAI_D_Settings.POI_PersistHeavyCover = 1.60
+AAI_D_Settings.POI_PersistLightCover = 1.20
+AAI_D_Settings.POI_PersistNoCover = 0.85
+AAI_D_Settings.POI_PersistStationary = 1.35
+AAI_D_Settings.POI_PersistMoving = 0.55
+-- A set-up team weapon has to pack up before it can go anywhere, so it is where it was.
+AAI_D_Settings.POI_PersistDeployed = 1.50
+-- Something badly hurt is about to leave one way or another.
+AAI_D_Settings.POI_PersistHurt = 0.70
+AAI_D_Settings.POI_PersistHurtBelow = 0.55
+AAI_D_Settings.POI_PersistMin = 0.25
+AAI_D_Settings.POI_PersistMax = 2.20
+-- Seen retreating: it is leaving, and belief in it should not outlive the sight of it by
+-- more than a cycle.
+AAI_D_Settings.POI_PersistRetreating = 0.05
+-- Last seen somewhere we can currently see, and not there: that is a contradiction rather
+-- than a memory going stale.
+AAI_D_Settings.POI_PersistContradicted = 0.05
+-- Seeing the same unit in the same place extends how long it is believed in: each sighting
+-- adds PerSighting up to Max, and one further than ConfirmRadius resets the count.
+-- MaxConfirmed caps the product, since PersistMax clamps only the behaviour half. A sighting
+-- is one POI cycle, so seconds rather than ticks; PerSighting is the knob if the cap is wrong.
+AAI_D_Settings.POI_ConfirmRadius = 12.0
+AAI_D_Settings.POI_ConfirmPersistPerSighting = 0.15
+AAI_D_Settings.POI_ConfirmPersistMax = 1.2
+AAI_D_Settings.POI_PersistMaxConfirmed = 3.6
+AAI_D_Settings.POI_TrackGate = 35.0       -- how far a centroid may move and still be the same blob
+AAI_D_Settings.POI_TrackSmoothing = 0.4
+-- Sparse grid, so the cell size tracks the query radius rather than the number of points:
+-- at a small cell a 130 m query would spend its time walking empty cells.
+AAI_D_Settings.POI_LookupCellSize = 56.0
+-- How long a POI's circle stays up. A cycle runs several seconds, so this only has to
+-- outlast one, or the circles blink between updates.
+AAI_D_Settings.POI_DebugDrawTime = 6.0
+-- A blob is a couple of squads packed tight, so the concentration floor would hide every one.
+AAI_D_Settings.POI_DebugMinBlobMass = 8.0
+-- Off: the outlines crowded out the formation and attack lines. Text labels are unaffected.
+AAI_D_Settings.POI_DebugDrawOutline = false
+-- Big and sparse: noticeable from a normal camera height, not a precise boundary.
+AAI_D_Settings.POI_DebugReticuleRadius = 0.45
+AAI_D_Settings.POI_DebugReticuleSpacing = 1.7
+
+-- Where an assault forms up, out from the group: its extent toward us, the enemy's sight so
+-- the build is unwatched, then this gap. Anchored to the enemy, not to our longest gun, so a
+-- unit already in range supports from where it stands and the formation stays shallow.
+AAI_D_Settings.POI_StageGap = 2.0
+-- Sight we credit the enemy with when siting a formation. Infantry sight is 38 m on every
+-- blueprint checked, so this is the measured value rather than a per-unit lookup.
+AAI_D_Settings.POI_AssumedEnemySight = 38.0
+-- A candidate standoff within this of a bridge is redrawn: a formation must not try to
+-- develop on a crossing.
+AAI_D_Settings.POI_BridgeClearance = 30.0
+
+-- Where a squad stands in the assault line. Everything releases at once, so position makes
+-- contact simultaneous and lag keeps the wrong units off the front.
+AAI_D_Settings.POI_InfantrySpeed = 3.60
+-- Metres of lag per m/s above infantry, before fragility damps it. A tank that is quick but
+-- thick should not trail like a scout car, which is what the damping is for.
+AAI_D_Settings.POI_LagPerSpeed = 6.0
+-- Armour weight at which a unit is half as fragile: frag = ref / (ref + armorWeight).
+AAI_D_Settings.POI_LagArmorRef = 5.0
+-- Metres per point of Rushable. Close-quarters units should not lead either, but trail at
+-- NegRushScale of the rate because getting them into contact is close to a win; standoff units
+-- trail at LagPerStandoff, their fight being at range.
+AAI_D_Settings.POI_LagPerRushable = 0.4
+AAI_D_Settings.POI_LagNegRushScale = 0.5
+AAI_D_Settings.POI_LagPerStandoff = 0.2
+-- Infantry carrying anti-tank: valuable and thin, so back of the line unless it is needed
+-- forward, which is the caller's decision rather than this constant's.
+AAI_D_Settings.POI_LagInfantryAT = 12.0
+
+-- How much enemy Armor one point of friendly anti-tank answers (AAI_Snare.ArmorLeft), for a squad's danger read
+-- and a line's push alike.
+AAI_D_Settings.Armor_AnswerOffset = 1.0
+-- Enemy indirect barely fights: it damages slowly and its position is worth taking, so on its
+-- own it is close to a liability for the side that owns it. What makes it matter is us
+-- bunching up, because that is what area damage is for -- so it scales with our concentration.
+AAI_D_Settings.POI_IndirectBase = -0.30
+AAI_D_Settings.POI_IndirectPerConcentration = 1.50
+-- Rushable and Standoff over CloseQuarters select the shape of the attack. Above this a position
+-- has to be taken in one movement, because a cover-to-cover approach is what it punishes.
+AAI_D_Settings.POI_RushAllInThreshold = 14.0
+
+-- The derived weights (AAI_DPS.Weights): a squad's expected fire against infantry close in and at range,
+-- against the median infantry squad of the same DPS table. Close is the better of 0 and 5 m with
+-- CloseMidShare of the fire at CloseMid; far is the mean over FarFrom..FarTo.
+AAI_D_Settings.Weight_CloseMidShare = 0.25
+AAI_D_Settings.Weight_CloseMid = 15.0
+AAI_D_Settings.Weight_FarFrom = 32.0
+AAI_D_Settings.Weight_FarTo = 38.0
+-- Fire is priced per value, the stats site's weighting: 1 / (1 + (cost / base - 1) x weight), cost being
+-- manpower + 0.3 munitions + 2.25 fuel, and the same for one reinforcement. Winning a fight is worth
+-- what it cost: two pioneers forcing a squad off is a good trade for them even when the squad wins.
+AAI_D_Settings.Weight_CostWeight = 0.85
+AAI_D_Settings.Weight_CostBase = 280.0
+AAI_D_Settings.Weight_ReinforceWeight = 0.65
+AAI_D_Settings.Weight_ReinforceBase = 30.0
+-- Per natural log of the ratio to the median: close strength (fire x survivability x value) above it
+-- is CloseQuarters, below it Rushable (infantry only); far fire x value above it is Standoff.
+AAI_D_Settings.Weight_CloseQuartersScale = 31.0
+AAI_D_Settings.Weight_StandoffScale = 15.0
+AAI_D_Settings.Weight_RushableScale = 10.0
+-- The economy rates a squad before it exists, so it reads one leaning UpgradeShare toward the weapon
+-- upgrades it can take, a battlegroup's counting at BattlegroupShare of an ordinary one's, with
+-- AmbushShare of its first strike from camouflage on its close fire.
+AAI_D_Settings.Weight_UpgradeShare = 0.7
+AAI_D_Settings.Weight_BattlegroupShare = 0.3
+AAI_D_Settings.Weight_AmbushShare = 0.25
+
+-- These settings will only be used on game start, changing them later on will not affect the actual values
+AAI_D_Settings.Init_Dimensions_X = 25.0
+AAI_D_Settings.Init_Dimensions_Y = 25.0
+
+AAI_D_Settings.ExcludedSBP = {
+	[""] = true, -- Hack to fix crashes with weird squads that have no blueprint
+
+	[BP_GetName(SBP.COMMON.CASUALTY)] = true,
+	[BP_GetName(SBP.AFRIKA_KORPS.PIONEER_AUTOBUILD_AK)] = true,
+	[BP_GetName(SBP.AMERICAN.ENGINEER_AUTOBUILD_US)] = true,
+	[BP_GetName(SBP.AMERICAN.ENGINEER_AUTOREPAIR_US)] = true,
+	[BP_GetName(SBP.AMERICAN.FORWARD_DEPOT_ENGINEERS_US)] = true,
+	[BP_GetName(SBP.BRITISH.SAPPER_AUTOBUILD_UK)] = true,
+	[BP_GetName(SBP.BRITISH_AFRICA.SAPPER_AUTOBUILD_AFRICA_UK)] = true,
+	[BP_GetName(SBP.BRITISH_AFRICA.HOWITZER_BASE_25PDR_AFRICA_UK)] = true,
+	[BP_GetName(SBP.GERMAN.PIONEER_AUTOBUILD_GER)] = true,
+
+	-- Invincible and not_default_attackable on the ebps, so fire aimed at one is wasted.
+	[BP_GetName(SBP.AFRIKA_KORPS.MEDIC_AK)] = true,
+	[BP_GetName(SBP.AMERICAN.MEDIC_PARTISAN)] = true,
+	[BP_GetName(SBP.AMERICAN.MEDIC_US)] = true,
+	[BP_GetName(SBP.BRITISH.MEDIC_UK)] = true,
+	[BP_GetName(SBP.BRITISH_AFRICA.MEDIC_AFRICA_UK)] = true,
+	[BP_GetName(SBP.GERMAN.MEDIC_GER)] = true,
+}
+AAI_D_Settings.ExcludedEBP = {
+	[BP_GetName(EBP.AFRIKA_KORPS.TRUCK_2_5_PROP_AK)] = true,
+
+	---
+
+	[BP_GetName(EBP.AFRIKA_KORPS.MINE_PANZERGRENADIER_AK)] = true,
+	[BP_GetName(EBP.AFRIKA_KORPS.MINE_PANZERPIONEER_AK)] = true,
+	[BP_GetName(EBP.AFRIKA_KORPS.MINEFIELD_SCHU_42_PANZERPIONEER_AK)] = true,
+	[BP_GetName(EBP.AFRIKA_KORPS.MINE_TELLER_AK)] = true,
+	[BP_GetName(EBP.AMERICAN.MINE_ENGINEER_US)] = true,
+	[BP_GetName(EBP.AMERICAN.MINE_GREYHOUND_US)] = true,
+	[BP_GetName(EBP.AMERICAN.MINE_HEAVY_ENGINEER_US)] = true,
+	[BP_GetName(EBP.AMERICAN.MINE_RIFLEMAN_US)] = true,
+	[BP_GetName(EBP.BRITISH.MINE_BOOBYTRAP_TERRITORY_POINT_UK)] = true,
+	[BP_GetName(EBP.BRITISH.MINE_FIELD_SAPPER_UK)] = true,
+	[BP_GetName(EBP.BRITISH.MINE_HEAVY_SAPPER_UK)] = true,
+	[BP_GetName(EBP.BRITISH.MINE_SAPPER_UK)] = true,
+	[BP_GetName(EBP.BRITISH.MINE_TOMMY_UK)] = true,
+	[BP_GetName(EBP.GERMAN.MINE_FIELD_BORDER_STURMPIONEER_GER)] = true,
+	[BP_GetName(EBP.GERMAN.MINE_FIELD_MINE_STURMPIONEER_GER)] = true,
+	[BP_GetName(EBP.GERMAN.MINE_FIELD_STURMPIONEER_GER)] = true,
+	[BP_GetName(EBP.GERMAN.MINE_PIONEER_GER)] = true,
+	[BP_GetName(EBP.GERMAN.MINE_RIEGEL_43_GER)] = true,
+	[BP_GetName(EBP.GERMAN.MINE_SCHU_MINE_42_GER)] = true,
+	[BP_GetName(EBP.GERMAN.MINE_STURMPIONEER_GER)] = true,
+	[BP_GetName(EBP.GERMAN.MINE_TELLER_GER)] = true,
+}
+
+-- if this is enabled, world will automatically be divided into areas with dimensions closest to supplied dimensions table
+-- Otherwise, init dimensions will be used directly to divide map into that many parts
+AAI_D_Settings.AutoDimensionsEnable = true
+
+AAI_D_Settings.ClumpVehicleMissingHealthMod = 2.0
+AAI_D_Settings.ClumpStaticMissingHealthMod = 15.0
+
+AAI_D_Settings.ClumpRealDataMultiplier = 0.85
+AAI_D_Settings.ClumpFOWRealDataMultiplier = 0.15
+AAI_D_Settings.ClumpHistoryMultiplier = 0.15
+AAI_D_Settings.ClumpFOWHistoryMultiplier = 0.85
+
+AAI_D_Settings.HistoryGrowthExponent = 0.2
+AAI_D_Settings.HistoryGrowthMultiplier = 1.0
+AAI_D_Settings.HistoryFOWModifier = 0.1
+AAI_D_Settings.HistoryDecayExponent = 3.0
+AAI_D_Settings.HistoryDecayExponentInView = 2.5
+AAI_D_Settings.HistoryDecayMultiplier = 0.0001
+AAI_D_Settings.HistoryDecayMultiplierInView = 0.001
+AAI_D_Settings.HistoryDecrementPerTick = 0.005
+AAI_D_Settings.HistoryDecrementPerTickInView = 0.05
+
+AAI_D_Settings.ClumpHistoryGrowthExponent = 0.5
+AAI_D_Settings.ClumpHistoryGrowthMultiplier = 2.25
+AAI_D_Settings.ClumpHistoryFOWModifier = 0.05
+AAI_D_Settings.ClumpHistoryDecayExponent = 2.0
+AAI_D_Settings.ClumpHistoryDecayExponentInView = 2.0
+AAI_D_Settings.ClumpHistoryDecayMultiplier = 0.00075
+AAI_D_Settings.ClumpHistoryDecayMultiplierInView = 0.005
+AAI_D_Settings.ClumpHistoryDecrementPerTick = 0.01
+AAI_D_Settings.ClumpHistoryDecrementPerTickInView = 0.025
+
+AAI_D_Settings.ATHistoryGrowthExponent = 0.5
+AAI_D_Settings.ATHistoryGrowthMultiplier = 2.25
+AAI_D_Settings.ATHistoryFOWModifier = 0.05
+AAI_D_Settings.ATHistoryDecayExponent = 2.0
+AAI_D_Settings.ATHistoryDecayExponentInView = 2.0
+AAI_D_Settings.ATHistoryDecayMultiplier = 0.00075
+AAI_D_Settings.ATHistoryDecayMultiplierInView = 0.005
+AAI_D_Settings.ATHistoryDecrementPerTick = 0.01
+AAI_D_Settings.ATHistoryDecrementPerTickInView = 0.025
+
+AAI_D_Settings.SquadWeightMultipliers = {
+	[BP_GetName(SBP.AFRIKA_KORPS.TIGER_AK)]                           = 0.9,
+	[BP_GetName(SBP.AFRIKA_KORPS.TIGER_ACE_AK)]                       = 0.9,
+	[BP_GetName(SBP.AFRIKA_KORPS.ELEFANT_TANK_DESTROYER_AK)]          = 0.9,
+	[BP_GetName(SBP.AMERICAN.PERSHING_US)]                            = 0.9,
+	[BP_GetName(SBP.GERMAN.TIGER_GER)]                                = 0.9,
+	[BP_GetName(SBP.GERMAN.STURMTIGER_GER)]                           = 2.0,
+	[BP_GetName(SBP.GERMAN.KING_TIGER_SDKFZ_182_GER)]                 = 0.9,
+	[BP_GetName(SBP.BRITISH_AFRICA.CHURCHILL_BLACK_PRINCE_AFRICA_UK)] = 0.9,
+
+	[BP_GetName(SBP.AFRIKA_KORPS.AT_GUN_50MM_PAK_38_AK)]           = 0.1,
+	[BP_GetName(SBP.AFRIKA_KORPS.GUASTATORI_AK)]                   = 1.1,
+	[BP_GetName(SBP.AFRIKA_KORPS.MORTAR_TEAM_AK)]                  = 0.1,
+	[BP_GetName(SBP.AFRIKA_KORPS.PANZERPIONEER_AK)]                = 0.9,
+	[BP_GetName(SBP.AMERICAN.AT_GUN_57MM_PARADROP_US)]             = 0.1,
+	[BP_GetName(SBP.AMERICAN.AT_GUN_57MM_US)]                      = 0.1,
+	[BP_GetName(SBP.AMERICAN.ASSAULT_ENGINEER_US)]                 = 0.95,
+	[BP_GetName(SBP.AMERICAN.BAZOOKA_TEAM_US)]                     = 0.35,
+	[BP_GetName(SBP.AMERICAN.C_SSF_COMMANDOS_US)]                  = 1.05,
+	[BP_GetName(SBP.AMERICAN.ENGINEER_US)]                         = 0.9,
+	[BP_GetName(SBP.AMERICAN.MORTAR_81MM_US)]                      = 0.1,
+	[BP_GetName(SBP.AMERICAN.PACK_HOWITZER_75MM_US)]               = 0.1,
+	[BP_GetName(SBP.AMERICAN.PATHFINDER_US)]                       = 0.9,
+	[BP_GetName(SBP.AMERICAN.RANGER_US)]                           = 1.3,
+	[BP_GetName(SBP.BRITISH_AFRICA.GUARDS_AFRICA_UK)]              = 1.2,
+	[BP_GetName(SBP.BRITISH_AFRICA.AT_GUN_17PDR_MOBILE_AFRICA_UK)] = 0.1,
+	[BP_GetName(SBP.BRITISH_AFRICA.AT_GUN_2PDR_AFRICA_UK)]         = 0.1,
+	[BP_GetName(SBP.BRITISH_AFRICA.AT_GUN_6PDR_AFRICA_RECREW_UK)]  = 0.1,
+	[BP_GetName(SBP.BRITISH_AFRICA.AT_GUN_6PDR_AFRICA_UK)]         = 0.1,
+	[BP_GetName(SBP.BRITISH_AFRICA.MORTAR_81MM_AFRICA_UK)]         = 0.1,
+	[BP_GetName(SBP.BRITISH_AFRICA.POLISH_LANCER_AFRICA_UK)]       = 1.2,
+	[BP_GetName(SBP.GERMAN.AT_GUN_75MM_GER)]                       = 0.1,
+	[BP_GetName(SBP.GERMAN.AT_GUN_LG40_GER)]                       = 0.1,
+	[BP_GetName(SBP.GERMAN.MORTAR_81MM_GER)]                       = 0.1,
+	[BP_GetName(SBP.GERMAN.NEBELWERFER_150MM_GER)]                 = 0.1,
+	[BP_GetName(SBP.GERMAN.STORMTROOPER_GER)]                      = 1.2,
+	[BP_GetName(SBP.GERMAN.STURMPIONEER_GER)]                      = 1.2,
+
+	[BP_GetName(SBP.AMERICAN.SNIPER_US)]                           = 0.25,
+	[BP_GetName(SBP.BRITISH_AFRICA.SNIPER_AFRICA_UK)]              = 0.25,
+	[BP_GetName(SBP.GERMAN.SNIPER_GER)]                            = 0.25,
+
+	[BP_GetName(SBP.AFRIKA_KORPS.ARMORED_TRACTOR_254_AK)]          = 0.1,
+	[BP_GetName(SBP.AFRIKA_KORPS.HALFTRACK_250_MEDICAL_AK)]        = 0.25,
+	[BP_GetName(SBP.AFRIKA_KORPS.HALFTRACK_250_MORTAR_AK)]         = 0.25,
+	[BP_GetName(SBP.AFRIKA_KORPS.HALFTRACK_251_STUKA_AK)]          = 0.25,
+	[BP_GetName(SBP.AFRIKA_KORPS.HALFTRACK_251_WEAPON_SUPPLY_AK)]  = 0.25,
+	[BP_GetName(SBP.AFRIKA_KORPS.HALFTRACK_MEDICAL_AK)]            = 0.25,
+	[BP_GetName(SBP.AFRIKA_KORPS.HALFTRACK_RECOVERY_AK)]           = 0.1,
+	[BP_GetName(SBP.AFRIKA_KORPS.HALFTRACK_SUPPORT_250_AK)]        = 0.25,
+	[BP_GetName(SBP.AFRIKA_KORPS.HALFTRACK_TOWED_88MM_AK)]         = 0.1,
+	[BP_GetName(SBP.AMERICAN.HALFTRACK_MEDICAL_US)]                = 0.25,
+	[BP_GetName(SBP.AMERICAN.LOGISTICS_TRUCK_US)]                  = 0.25,
+	[BP_GetName(SBP.AMERICAN.RECOVERY_VEHICLE_US)]                 = 0.1,
+	[BP_GetName(SBP.AMERICAN.TRUCK_6X6_US)]                        = 0.1,
+	[BP_GetName(SBP.BRITISH_AFRICA.BISHOP_AFRICA_UK)]              = 0.1,
+	[BP_GetName(SBP.GERMAN.HALFTRACK_251_MORTAR_GER)]              = 0.1,
+	[BP_GetName(SBP.GERMAN.HALFTRACK_MEDICAL_GER)]                 = 0.25,
+	[BP_GetName(SBP.GERMAN.KETTENKRAD_GER)]                        = 0.1,
+}
+
+local function w_entityClump(entity, settingWeight)
+	if settingWeight and settingWeight > eps then
+		local healthPercentageMod = 0.0
+		if not World_OwnsEntity(entity) then
+			local playerIndex = World_GetPlayerIndex(Entity_GetPlayerOwner(entity))
+			local entityID = Entity_GetID(entity)
+			if not AAI_C.GetNewUnderConstructionEntities(playerIndex)[entityID] then
+				healthPercentageMod = (1.0 - Entity_GetHealthPercentage(entity)) * AAI_D_Settings.ClumpStaticMissingHealthMod
+			end
+		end
+		return settingWeight + healthPercentageMod
+	end
+	return 0.0
+end
+
+---@type table<AAI_D_WeightType, function>
+AAI_D_Settings.EntityClassTypes = {}
+AAI_D_Settings.EntityClassTypes[AAI_D_WeightType.Base] = function(entity, settingWeight)
+	if settingWeight then return settingWeight end
+	local cost = Player_GetEntityBPCost(Entity_GetPlayerOwner(entity), Entity_GetBlueprint(entity))
+	return cost.manpower * 0.0025 + cost.munition * 0.0005 + cost.fuel * 0.0125 + Entity_GetHealthMax(entity) * 0.0025
+end
+AAI_D_Settings.EntityClassTypes[AAI_D_WeightType.AntiTank] = function(entity, settingWeight)
+	return settingWeight or 0.0
+end
+AAI_D_Settings.EntityClassTypes[AAI_D_WeightType.Armor] = function(entity, settingWeight)
+	return settingWeight or 0.0
+end
+AAI_D_Settings.EntityClassTypes[AAI_D_WeightType.Stationary] = function(entity, settingWeight)
+	return settingWeight or 0.0
+end
+AAI_D_Settings.EntityClassTypes[AAI_D_WeightType.Rushable] = function(entity, settingWeight)
+	return settingWeight or 0.0
+end
+AAI_D_Settings.EntityClassTypes[AAI_D_WeightType.Clump] = function(entity, settingWeight)
+	local enemyPlayer = AAI_FirstPlayers[EnemyTeamIndex(TeamIndex(Entity_GetPlayerOwner(entity)))]
+	if AAI_D.CanSeeEntity(enemyPlayer, entity) then
+		return w_entityClump(entity, settingWeight)
+	end
+	return 0.0
+end
+AAI_D_Settings.EntityClassTypes[AAI_D_WeightType.ClumpFOW] = function(entity, settingWeight)
+	if not settingWeight then
+		local bpName = BP_GetName(Entity_GetBlueprint(entity))
+		local setting = AAI_D_Settings.EntitySettings[bpName]
+		if setting then
+			local classSetting = setting[AAI_D_WeightType.Clump]
+			if classSetting then
+				settingWeight = AAI_D_CalcEntityWeight(entity, classSetting)
+			end
+		end
+	end
+	if not settingWeight or settingWeight < eps then return 0.0 end
+	local result = w_entityClump(entity, settingWeight)
+	local enemyPlayer = AAI_FirstPlayers[EnemyTeamIndex(TeamIndex(Entity_GetPlayerOwner(entity)))]
+	if AAI_D.CanSeeEntity(enemyPlayer, entity) then
+		return result
+	end
+	return result * AAI_D_Settings.ClumpFOWRealDataMultiplier
+end
+AAI_D_Settings.EntityClassTypes[AAI_D_WeightType.Indirect] = function(entity, settingWeight)
+	return settingWeight or 0.0
+end
+AAI_D_Settings.EntityClassTypes[AAI_D_WeightType.Emplacement] = function(entity, settingWeight)
+	return settingWeight or 0.0
+end
+AAI_D_Settings.EntityClassTypes[AAI_D_WeightType.Snare] = function(entity, settingWeight)
+	return settingWeight or 0.0
+end
+AAI_D_Settings.EntityClassTypes[AAI_D_WeightType.CloseQuarters] = function(entity, settingWeight)
+	return settingWeight or 0.0
+end
+AAI_D_Settings.EntityClassTypes[AAI_D_WeightType.Standoff] = function(entity, settingWeight)
+	return settingWeight or 0.0
+end
+
+local function w_squadClump(squad, settingWeight)
+	if not settingWeight then
+		local bpName = BP_GetName(Squad_GetBlueprint(squad))
+		local setting = AAI_D_Settings.SquadSettings[bpName]
+		if setting then
+			local classSetting = setting[AAI_D_WeightType.Clump]
+			if classSetting then
+				settingWeight = AAI_D_CalcSquadWeight(squad, classSetting)
+			end
+		end
+	end
+	local result
+	if settingWeight then
+		result = settingWeight
+		if IsSquadStatic(squad) then
+			result = result + (1.0 - Squad_GetHealthPercentage(squad, true)) * AAI_D_Settings.ClumpVehicleMissingHealthMod
+		end
+	elseif IsSquadVehicle(squad) then
+		result = Squad_GetHealthMax(squad) * 0.002 + (1.0 - Squad_GetHealthPercentage(squad, true)) * AAI_D_Settings.ClumpVehicleMissingHealthMod
+	elseif IsSquadStatic(squad) then
+		result = Squad_GetHealthMax(squad) * 0.002 + (1.0 - Squad_GetHealthPercentage(squad, true)) * AAI_D_Settings.ClumpStaticMissingHealthMod
+	else
+		result = Squad_AliveCount(squad) + Squad_GetHealthMax(squad) * 0.002
+		if Squad_IsMoving(squad) then result = result * 0.25 end
+	end
+	local clumpCount = AAI_C.AllySquadCountNear(squad)
+	result = result * (1.0 + max(0.0, clumpCount - 1.0) * 0.85) * 0.35
+	return result * (AAI_D_Settings.SquadClumpWeightMultipliers[BP_GetName(Squad_GetBlueprint(squad))] or 1.0)
+end
+
+---@type table<AAI_D_WeightType, function>
+AAI_D_Settings.SquadClassTypes = {}
+AAI_D_Settings.SquadClassTypes[AAI_D_WeightType.Base] = function(squad, settingWeight)
+	local bp = Squad_GetBlueprint(squad)
+	local player = Squad_GetPlayerOwner(squad)
+	local cost = Player_GetSquadBPCost(player, bp)
+	local healthMax = Squad_GetHealthMax(squad)
+	local squadMax = Squad_GetMax(squad)
+
+	local weight
+	if settingWeight then
+		weight = settingWeight
+	else
+		weight = cost.manpower * 0.01 + cost.munition * 0.0025 + cost.fuel * 0.03
+		if squadMax == 1 and not IsSquadVehicle(squad) then
+			weight = weight + healthMax * 0.03
+		elseif Squad_HasTeamWeapon(squad) then
+			weight = weight + healthMax * 0.001
+		else
+			weight = weight + healthMax * 0.01
+		end
+	end
+
+	return weight * (AAI_D_Settings.SquadWeightMultipliers[BP_GetName(bp)] or 1.0)
+end
+-- The last squad walked and the tick it was walked on: the AntiTank and Snare types both read
+-- its launchers, one after the other.
+local launcherSquad, launcherTime, launcherSum = nil, -1.0, 0.0
+---An infantry squad's launcher anti-tank (WeaponAntiTank over its members' hardpoints).
+---@param squad Squad
+---@return number
+local function w_launcherAT(squad)
+	local id = Squad_GetID(squad)
+	local now = World_GetGameTime()
+	if id == launcherSquad and now == launcherTime then return launcherSum end
+	local result = 0.0
+	for i=0,Squad_AliveCount(squad)-1 do
+		local squadMember = Squad_EntityAt(squad, i)
+		local hardpointCount = Entity_GetWeaponHardpointCount(squadMember)
+		for j=0,hardpointCount-1 do
+			local weaponBP = Entity_GetWeaponBlueprint(squadMember, j)
+			if weaponBP then
+				local name = BP_GetName(weaponBP)
+				result = result + (AAI_D_Settings.WeaponAntiTank[name]
+					or AAI_D_Settings.WeaponAntiTank[AAI_D_Settings.WeaponSwapAT[name] or ''] or 0)
+			end
+		end
+	end
+	launcherSquad, launcherTime, launcherSum = id, now, result
+	return result
+end
+
+-- A vehicle's AntiTank leans VehicleAT_DerivedShare of the way from its declared value to what its
+-- gun does: its fire on the VehicleAT_Targets at VehicleAT_Range in the baked DPS table, hits and blast on
+-- the hull (AAI_DPS.HullDamage; each target at its share: mostly medium tanks, some light armour, so a
+-- machine gun hull is not read as harmless), at VehicleAT_PerFire weight a point of fire (where anti-tank
+-- guns stand), times 1 + VehicleAT_SpeedWeight per VehicleAT_SpeedRef of top speed, since a vehicle can
+-- chase. Per blueprint: the table row is fixed.
+AAI_D_Settings.VehicleAT_DerivedShare = 0.5
+AAI_D_Settings.VehicleAT_PerFire = 0.52
+AAI_D_Settings.VehicleAT_Range = 30.0
+AAI_D_Settings.VehicleAT_Targets = {
+	{ "panzer_iv_ger", 0.375 }, { "sherman_us", 0.375 }, { "halftrack_ger", 0.125 }, { "halftrack_us", 0.125 },
+}
+AAI_D_Settings.VehicleAT_SpeedWeight = 0.25
+AAI_D_Settings.VehicleAT_SpeedRef = 5.0
+
+local vehicleFireCache = {}
+
+---What a vehicle's gun does against the VehicleAT_Targets, in AntiTank weight with its speed premium; nil
+---where the DPS table has no row for it or for the targets.
+---@param bpName string
+---@param speed number metres per second
+---@return number?
+function AAI_D_Settings.VehicleATDerived(bpName, speed)
+	local S = AAI_D_Settings
+	local fire = vehicleFireCache[bpName]
+	if fire == nil then
+		fire = false
+		local row = AAI_DPS and AAI_DPS.Row(bpName)
+		if row then
+			local sum, share = 0.0, 0.0
+			for i = 1, #S.VehicleAT_Targets do
+				local entry = S.VehicleAT_Targets[i]
+				local t = AAI_DPS.Row(entry[1])
+				if t then
+					sum = sum + entry[2] * AAI_DPS.HullDamage({ row = row, hp = row.hp, cover = 0, moving = false, vet = 0, strength = 1.0 },
+						{ row = t, hp = t.hp, cover = 0, moving = false, vet = 0, strength = 1.0 }, S.VehicleAT_Range)
+					share = share + entry[2]
+				end
+			end
+			if share > 0.0 then fire = sum / share end
+		end
+		vehicleFireCache[bpName] = fire
+	end
+	if not fire then return nil end
+	return S.VehicleAT_PerFire * fire * (1.0 + S.VehicleAT_SpeedWeight * speed / S.VehicleAT_SpeedRef)
+end
+
+AAI_D_Settings.SquadClassTypes[AAI_D_WeightType.AntiTank] = function(squad, settingWeight)
+	local result = settingWeight or 0.0
+	if not IsSquadVehicle(squad) then
+		result = result + w_launcherAT(squad) * (1.0 - AAI_D_Settings.Snare_LauncherShare)
+	else
+		local derived = AAI_D_Settings.VehicleATDerived(BP_GetName(Squad_GetBlueprint(squad)), AAI_POI.SquadSpeed(squad))
+		if derived then result = result + AAI_D_Settings.VehicleAT_DerivedShare * (derived - result) end
+	end
+	return result * (AAI_D_Settings.SquadATWeightMultipliers[BP_GetName(Squad_GetBlueprint(squad))] or 1.0) * (1.0 - 0.5 * (1.0 - Squad_GetHealthPercentage(squad, true)))
+end
+-- No health scaling: a hurt squad still throws a whole snare.
+AAI_D_Settings.SquadClassTypes[AAI_D_WeightType.Snare] = function(squad, settingWeight)
+	local result = settingWeight or 0.0
+	if not IsSquadVehicle(squad) then
+		local launchers = w_launcherAT(squad)
+		if launchers > 0.0 then
+			result = result + launchers * AAI_D_Settings.Snare_LauncherShare
+				* (AAI_D_Settings.SquadATWeightMultipliers[BP_GetName(Squad_GetBlueprint(squad))] or 1.0)
+		end
+	end
+	return result
+end
+AAI_D_Settings.SquadClassTypes[AAI_D_WeightType.Armor] = function(squad, settingWeight)
+	if settingWeight then return settingWeight end
+
+	if IsSquadVehicle(squad) then
+		local entity = Squad_EntityAt(squad, 0)
+		local healthMax = Entity_GetHealthMax(entity)
+		if healthMax > 0.0 then
+			local entityBP = Entity_GetBlueprint(entity)
+			local armorInfo = BP_GetEntityBPArmorInfo(entityBP)
+			local armorValue
+			if armorInfo.armor_side and armorInfo.armor_rear then
+				armorValue = armorInfo.armor * 0.6 + armorInfo.armor_side * 0.3 + armorInfo.armor_rear * 0.1
+			elseif armorInfo.armor_rear then
+				armorValue = armorInfo.armor * 0.75 + armorInfo.armor_rear * 0.25
+			else
+				armorValue = armorInfo.armor
+			end
+			armorValue = max(0.0, armorValue - 1.0)
+
+			return healthMax * 0.05 * (armorValue^0.6 * 0.04 + 0.5)
+		end
+
+		return 0.0
+	end
+
+	return 0.0
+end
+AAI_D_Settings.SquadClassTypes[AAI_D_WeightType.Stationary] = function(squad, settingWeight)
+	return settingWeight or 0.0
+end
+-- CloseQuarters, Standoff and the weak-up-close part of Rushable come from the squad's weapons in the baked
+-- DPS table (AAI_DPS.Weights); a declared value adds to it -- a set-up gun's arc, a base defence.
+AAI_D_Settings.SquadClassTypes[AAI_D_WeightType.Rushable] = function(squad, settingWeight)
+	local _, _, ru = AAI_DPS.Weights(squad)
+	return (settingWeight or 0.0) + ru
+end
+AAI_D_Settings.SquadClassTypes[AAI_D_WeightType.CloseQuarters] = function(squad, settingWeight)
+	local cq = AAI_DPS.Weights(squad)
+	return (settingWeight or 0.0) + cq
+end
+AAI_D_Settings.SquadClassTypes[AAI_D_WeightType.Standoff] = function(squad, settingWeight)
+	local _, so = AAI_DPS.Weights(squad)
+	return (settingWeight or 0.0) + so
+end
+AAI_D_Settings.SquadClassTypes[AAI_D_WeightType.Clump] = function(squad, settingWeight)
+	local enemyPlayer = AAI_FirstPlayers[EnemyTeamIndex(TeamIndex(Squad_GetPlayerOwner(squad)))]
+	local visibilityMult = AAI_D.VisibilityMult(enemyPlayer, squad)
+	if visibilityMult > eps then
+		return w_squadClump(squad, settingWeight) * visibilityMult
+	end
+	return 0.0
+end
+AAI_D_Settings.SquadClassTypes[AAI_D_WeightType.ClumpFOW] = function(squad, settingWeight)
+	if not settingWeight then
+		local bpName = BP_GetName(Squad_GetBlueprint(squad))
+		local setting = AAI_D_Settings.SquadSettings[bpName]
+		if setting then
+			local classSetting = setting[AAI_D_WeightType.Clump]
+			if classSetting then
+				settingWeight = AAI_D_CalcSquadWeight(squad, classSetting)
+			end
+		end
+	end
+	local enemyPlayer = AAI_FirstPlayers[EnemyTeamIndex(TeamIndex(Squad_GetPlayerOwner(squad)))]
+	return w_squadClump(squad, settingWeight) * (1.0 - AAI_D.VisibilityMult(enemyPlayer, squad))
+end
+AAI_D_Settings.SquadClassTypes[AAI_D_WeightType.Indirect] = function(squad, settingWeight)
+	return settingWeight or 0.0
+end
+AAI_D_Settings.SquadClassTypes[AAI_D_WeightType.Emplacement] = function(squad, settingWeight)
+	return settingWeight or 0.0
+end
+
+-- Snares that come with a condition. Each takes (squad, player) so a player alone can be asked, before
+-- the squad exists; a condition on the squad itself then reads 0. "Owns a structure" is the data
+-- layer's entity count, which includes one still being built. A third argument names an upgrade to
+-- read as had: what a purchase would switch on (AAI_Snare.PurchaseWorth).
+
+---Whether the player owns any of these structures.
+---@param player Player
+---@param structures string[] blueprint names
+---@return boolean
+local function ownsAny(player, structures)
+	local counts = AAI_D_Var.EBPCountCur and AAI_D_Var.EBPCountCur[World_GetPlayerIndex(player)]
+	if not counts then return false end
+	for i = 1, #structures do
+		if (counts[structures[i]] or 0) > 0 then return true end
+	end
+	return false
+end
+
+-- The DAK panzergrenadiers' snare (anti_tank_grenade_panzergrenadier_ak) comes with a Mechanized Kompanie
+-- or the t1_unit_unlock_ak research, the test ability_req.dak_grenade makes for the AI's own squads.
+local dak_snare_structures = { 'mechanized_kompanie_ak' }
+---@param squad Squad?
+---@param player Player?
+---@param assume string? an upgrade read as had
+---@return number
+local function dak_snare(squad, player, assume)
+	player = player or Squad_GetPlayerOwner(squad)
+	if assume == 't1_unit_unlock_ak' or ownsAny(player, dak_snare_structures)
+			or Player_HasUpgrade(player, BP_GetUpgradeBlueprint('t1_unit_unlock_ak')) then
+		return 9.0
+	end
+	return 0.0
+end
+
+-- The grenadiers' panzerfaust (panzerfaust_grenadier_ger) and the coastal reserves' OTO grenade
+-- (grenade_anti_tank_coastal_ger): Officer Quarters researched, or one of these standing. The
+-- panzerfaust's list has no Panzer Armory; the OTO grenade's does.
+local ger_panzerfaust_structures = { 'support_armory_ger', 'mechanized_kompanie_ger' }
+local ger_oto_structures = { 'support_armory_ger', 'mechanized_kompanie_ger', 'panzer_armory_ger' }
+
+---@param player Player
+---@param structures string[]
+---@param assume string? an upgrade read as had
+---@return boolean
+local function ger_snare_unlocked(player, structures, assume)
+	return assume == 'infanterie_kompanie_vet_ger'
+		or Player_HasUpgrade(player, BP_GetUpgradeBlueprint('infanterie_kompanie_vet_ger'))
+		or ownsAny(player, structures)
+end
+
+---@param squad Squad?
+---@param player Player?
+---@param assume string? an upgrade read as had
+---@return number
+local function grenadier_snare(squad, player, assume)
+	return ger_snare_unlocked(player or Squad_GetPlayerOwner(squad), ger_panzerfaust_structures, assume) and 9.0 or 0.0
+end
+
+---@param squad Squad?
+---@param player Player?
+---@param assume string? an upgrade read as had
+---@return number
+local function coastal_snare(squad, player, assume)
+	return ger_snare_unlocked(player or Squad_GetPlayerOwner(squad), ger_oto_structures, assume) and 6.0 or 0.0
+end
+
+-- The Guards' Staggered Shot, a veterancy ability.
+---@param squad Squad?
+---@return number
+local function guards_snare(squad)
+	return squad and Squad_GetVeterancyRank(squad) >= 1 and 6.0 or 0.0
+end
+
+-- The bazooka team's satchel (satchel_anti_tank_bazook_team_us): the first of its two vet 1 choices.
+---@param squad Squad?
+---@return number
+local function bazooka_satchel_snare(squad)
+	if squad and Squad_HasUpgrade(squad, BP_GetUpgradeBlueprint('veterancy_1_unlock_a'))
+			and not Squad_HasUpgrade(squad, BP_GetUpgradeBlueprint('veterancy_1_unlock_b')) then
+		return 9.0
+	end
+	return 0.0
+end
+
+-- The DAK Panzerjaeger infantry's assault anti-tank grenades: the Tank Buster package on the squad,
+-- vet 1, and not the battlegroup's GrB requisition.
+---@param squad Squad?
+---@param player Player?
+---@param assume string? an upgrade read as had
+---@return number
+local function panzerjaeger_snare(squad, player, assume)
+	if not squad then return 0.0 end
+	player = player or Squad_GetPlayerOwner(squad)
+	if (assume == 'tank_buster_package_panzerjager_ak'
+			or Squad_HasUpgrade(squad, BP_GetUpgradeBlueprint('tank_buster_package_panzerjager_ak')))
+			and Squad_GetVeterancyRank(squad) >= 1
+			and not Player_HasUpgrade(player, BP_GetUpgradeBlueprint('panzerjager_kommand_grb_requisition_ak')) then
+		return 9.0
+	end
+	return 0.0
+end
+
+---@type table<BPName, table<AAI_D_WeightType, number | any[]>>
+local base_defense_weights = AAI_D_OWeights{
+	[AAI_D_WeightType.Base] = 15.0,
+	[AAI_D_WeightType.CloseQuarters] = 12.0,
+	[AAI_D_WeightType.Clump] = 12.0,
+}
+
+AAI_D_Settings.SquadSettings = {
+
+	[BP_GetName(SBP.AFRIKA_KORPS.BASE_DEFENSE_AK)] = base_defense_weights,
+	[BP_GetName(SBP.AMERICAN.BASE_DEFENSE_US)] = base_defense_weights,
+	[BP_GetName(SBP.BRITISH_AFRICA.BASE_DEFENSE_AFRICA_UK)] = base_defense_weights,
+	[BP_GetName(SBP.GERMAN.BASE_DEFENSE_GER)] = base_defense_weights,
+
+	--#region DAK
+	-- DAK INFANTRY
+
+	[BP_GetName(SBP.AFRIKA_KORPS.PANZERGRENADIER_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Snare] = dak_snare,
+	},
+	['panzerjaeger_inf_ak'] = AAI_D_OWeights{
+		[AAI_D_WeightType.Snare] = panzerjaeger_snare,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.ASSAULT_PANZERGRENADIER_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Stationary] = -2.0,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.GUASTATORI_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Snare] = 6.0,
+	},
+
+	-- DAK TEAM WEAPON
+
+	[BP_GetName(SBP.AFRIKA_KORPS.HMG_MG34_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 6.0,
+		[AAI_D_WeightType.Rushable] = 12.0,
+		[AAI_D_WeightType.Stationary] = 12.0,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.AT_GUN_50MM_PAK_38_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 20.0,
+		[AAI_D_WeightType.Rushable] = 10.0,
+		[AAI_D_WeightType.Stationary] = 13.0,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.AT_GUN_88MM_MOBILE_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 14.0,
+		[AAI_D_WeightType.Snare] = 10.0,
+		[AAI_D_WeightType.Rushable] = 12.0,
+		[AAI_D_WeightType.Stationary] = 18.0,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.MORTAR_TEAM_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 1.0,
+		[AAI_D_WeightType.Rushable] = 8.0,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.LEIG_75MM_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Rushable] = 8.0,
+		[AAI_D_WeightType.Stationary] = 10.0,
+		[AAI_D_WeightType.Indirect] = 15.0,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.HOWITZER_CANNONE_DA_105_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Rushable] = 8.0,
+		[AAI_D_WeightType.Stationary] = 20.0,
+		[AAI_D_WeightType.Indirect] = 25.0,
+	},
+
+	-- DAK EMPLACEMENT
+
+	[BP_GetName(SBP.AFRIKA_KORPS.HMG_BUNKER_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 5.0,
+		[AAI_D_WeightType.Armor] = 2.0,
+		[AAI_D_WeightType.AntiTank] = 2.0,
+		[AAI_D_WeightType.Snare] = 3.0,
+		[AAI_D_WeightType.Clump] = 12.0,
+		[AAI_D_WeightType.Rushable] = 12.0,
+		[AAI_D_WeightType.Stationary] = 26.0,
+		[AAI_D_WeightType.Emplacement] = 10.0,
+	},
+
+	-- DAK VEHICLE
+
+	[BP_GetName(SBP.AFRIKA_KORPS.ARMORED_TRACTOR_254_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 2.5,
+		[AAI_D_WeightType.Indirect] = 15.0,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.HALFTRACK_250_MORTAR_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 1.0,
+		[AAI_D_WeightType.Armor] = 1.5,
+		[AAI_D_WeightType.Indirect] = 7.0,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.HALFTRACK_250_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 6.0,
+		[AAI_D_WeightType.AntiTank] = 3.5,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.HALFTRACK_250_20MM_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 12.0,
+		[AAI_D_WeightType.AntiTank] = 3.5,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.HALFTRACK_251_STUKA_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 2.5,
+		[AAI_D_WeightType.Rushable] = 3.0,
+		[AAI_D_WeightType.Indirect] = 25.0,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.HALFTRACK_7_FLAK_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 15.0,
+		[AAI_D_WeightType.CloseQuarters] = 10.0,
+		[AAI_D_WeightType.AntiTank] = 5.0,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.HALFTRACK_MEDICAL_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 2.5,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.HALFTRACK_RECOVERY_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 2.5,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.HALFTRACK_SUPPORT_250_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 2.5,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.HALFTRACK_TOWED_88MM_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 2.5,
+	},
+
+	-- DAK ARMOR
+
+	[BP_GetName(SBP.AFRIKA_KORPS.ARMORED_CAR_8_RAD_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 3.5,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.ARMORED_CAR_8_RAD_COMMAND_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 3.5,
+		[AAI_D_WeightType.Indirect] = 15.0,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.MARDER_III_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 15.0,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.PANZER_III_37MM_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 7.0,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.PANZER_III_50MM_LONG_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 12.0,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.PANZER_III_50MM_SHORT_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 9.0,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.PANZER_III_75MM_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 8.0,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.PANZER_III_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 12.0,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.PANZER_III_COMMAND_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 9.0,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.PANZER_IV_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 13.0,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.PANZER_IV_COMMAND_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 13.0,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.PANZER_IV_STUBBY_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 10.0,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.M13_40_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 9.0,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.M13_40_COMMAND_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 9.0,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.STUG_III_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 13.0,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.STUG_III_D_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 7.0,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.TIGER_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 16.0,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.TIGER_ACE_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 20.0,
+	},
+	[BP_GetName(SBP.AFRIKA_KORPS.ELEFANT_TANK_DESTROYER_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 22.0,
+		[AAI_D_WeightType.Stationary] = 5.0,
+	},
+
+	--#endregion DAK
+
+	--#region USF
+	-- USF INFANTRY
+
+	[BP_GetName(SBP.AMERICAN.ENGINEER_US)] = AAI_D_OWeights{
+	},
+	[BP_GetName(SBP.AMERICAN.ASSAULT_ENGINEER_US)] = AAI_D_OWeights{
+	},
+	[BP_GetName(SBP.AMERICAN.RIFLEMEN_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Snare] = { 0.0,
+			BP_GetUpgradeBlueprint("grenade_riflemen_us"), true, 9.0,
+		},
+	},
+	[BP_GetName(SBP.AMERICAN.SNIPER_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Stationary] = 3.0,
+		[AAI_D_WeightType.Indirect] = 3.0,
+	},
+	[BP_GetName(SBP.AMERICAN.BAZOOKA_TEAM_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Snare] = bazooka_satchel_snare,
+	},
+	['infantry_assault_bazooka_team_us'] = AAI_D_OWeights{
+		[AAI_D_WeightType.Snare] = bazooka_satchel_snare,
+	},
+	-- The satchel is placed, not thrown at a vehicle.
+	['paratrooper_us'] = AAI_D_OWeights{
+		[AAI_D_WeightType.Snare] = 3.0,
+	},
+	[BP_GetName(SBP.AMERICAN.SCOUT_US)] = AAI_D_OWeights{
+	},
+	[BP_GetName(SBP.AMERICAN.PATHFINDER_US)] = AAI_D_OWeights{
+	},
+	[BP_GetName(SBP.AMERICAN.SSF_COMMANDOS_US)] = AAI_D_OWeights{
+	},
+	[BP_GetName(SBP.AMERICAN.RANGER_US)] = AAI_D_OWeights{
+	},
+	[BP_GetName(SBP.AMERICAN.RESISTANCE_FIGHTERS_BATTLEGROUP_PARTISANS)] = AAI_D_OWeights{
+	},
+
+	-- USF TEAM WEAPON
+
+	[BP_GetName(SBP.AMERICAN.HMG_30CAL_PARADROP_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 6.0,
+		[AAI_D_WeightType.Rushable] = 12.0,
+		[AAI_D_WeightType.Stationary] = 12.0,
+	},
+	[BP_GetName(SBP.AMERICAN.HMG_30CAL_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 6.0,
+		[AAI_D_WeightType.Rushable] = 12.0,
+		[AAI_D_WeightType.Stationary] = 12.0,
+	},
+	[BP_GetName(SBP.AMERICAN.HMG_50CAL_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 8.0,
+		[AAI_D_WeightType.Rushable] = 16.0,
+		[AAI_D_WeightType.Stationary] = 16.0,
+	},
+	[BP_GetName(SBP.AMERICAN.MORTAR_81MM_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 1.0,
+		[AAI_D_WeightType.Rushable] = 8.0,
+		[AAI_D_WeightType.Stationary] = 12.0,
+		[AAI_D_WeightType.Indirect] = 6.0,
+	},
+	[BP_GetName(SBP.AMERICAN.AT_GUN_57MM_PARADROP_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 20.0,
+		[AAI_D_WeightType.Rushable] = 10.0,
+		[AAI_D_WeightType.Stationary] = 15.0,
+	},
+	[BP_GetName(SBP.AMERICAN.AT_GUN_57MM_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 20.0,
+		[AAI_D_WeightType.Rushable] = 10.0,
+		[AAI_D_WeightType.Stationary] = 15.0,
+	},
+	[BP_GetName(SBP.AMERICAN.PACK_HOWITZER_75MM_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Rushable] = 8.0,
+		[AAI_D_WeightType.Indirect] = 15.0,
+		[AAI_D_WeightType.Stationary] = 5.0,
+	},
+	[BP_GetName(SBP.AMERICAN.HOWITZER_105MM_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 6.0,
+		[AAI_D_WeightType.Rushable] = 12.0,
+		[AAI_D_WeightType.Indirect] = 25.0,
+		[AAI_D_WeightType.Stationary] = 25.0,
+	},
+
+	-- USF EMPLACEMENT
+	[BP_GetName(SBP.AMERICAN.HMG_FIGHTING_POSITION_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 5.0,
+		[AAI_D_WeightType.Armor] = 2.0,
+		[AAI_D_WeightType.AntiTank] = 2.0,
+		[AAI_D_WeightType.Snare] = 3.0,
+		[AAI_D_WeightType.Clump] = 23.0,
+		[AAI_D_WeightType.Rushable] = 12.0,
+		[AAI_D_WeightType.Stationary] = 25.0,
+		[AAI_D_WeightType.Emplacement] = 10.0,
+	},
+	[BP_GetName(SBP.AMERICAN.MORTAR_PIT_81MM_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 1.0,
+		[AAI_D_WeightType.Armor] = 2.0,
+		[AAI_D_WeightType.AntiTank] = 1.0,
+		[AAI_D_WeightType.Snare] = 1.0,
+		[AAI_D_WeightType.Clump] = 23.0,
+		[AAI_D_WeightType.Rushable] = 12.0,
+		[AAI_D_WeightType.Stationary] = 25.0,
+		[AAI_D_WeightType.Indirect] = 5.0,
+		[AAI_D_WeightType.Emplacement] = 5.0,
+	},
+	[BP_GetName(SBP.AMERICAN.TOURELLE_EMPLACEMENT_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 10.0,
+		[AAI_D_WeightType.Armor] = 5.0,
+		[AAI_D_WeightType.AntiTank] = 4.0,
+		[AAI_D_WeightType.Snare] = 6.0,
+		[AAI_D_WeightType.Clump] = 23.0,
+		[AAI_D_WeightType.Rushable] = 12.0,
+		[AAI_D_WeightType.Stationary] = 25.0,
+		[AAI_D_WeightType.Emplacement] = 20.0,
+	},
+
+	-- USF VEHICLE
+
+	[BP_GetName(SBP.AMERICAN.TRUCK_4X4_MEDICAL_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 1.5,
+	},
+	[BP_GetName(SBP.AMERICAN.TRUCK_6X6_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 2.5,
+	},
+	[BP_GetName(SBP.AMERICAN.HALFTRACK_75MM_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 15.0,
+		[AAI_D_WeightType.Indirect] = 4.0,
+	},
+	[BP_GetName(SBP.AMERICAN.HALFTRACK_75MM_X2_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 15.0,
+		[AAI_D_WeightType.Indirect] = 4.0,
+	},
+	[BP_GetName(SBP.AMERICAN.HALFTRACK_QUAD_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 6.0,
+	},
+	[BP_GetName(SBP.AMERICAN.HALFTRACK_QUAD_X2_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 6.0,
+	},
+	[BP_GetName(SBP.AMERICAN.RECOVERY_VEHICLE_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 3.5,
+	},
+	[BP_GetName(SBP.AMERICAN.LOGISTICS_TRUCK_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 2.5,
+	},
+	[BP_GetName(SBP.AMERICAN.HALFTRACK_MEDICAL_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 3.5,
+	},
+
+	-- USF ARMOR
+
+	[BP_GetName(SBP.AMERICAN.CHAFFEE_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 11.0,
+	},
+	[BP_GetName(SBP.AMERICAN.CHAFFEE_X2_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 11.0,
+	},
+	[BP_GetName(SBP.AMERICAN.GREYHOUND_RECREWABLE_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 7.0,
+	},
+	[BP_GetName(SBP.AMERICAN.GREYHOUND_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 7.0,
+	},
+	[BP_GetName(SBP.AMERICAN.GREYHOUND_X2_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 7.0,
+	},
+	[BP_GetName(SBP.AMERICAN.HELLCAT_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 18.0,
+	},
+	[BP_GetName(SBP.AMERICAN.HELLCAT_X2_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 18.0,
+	},
+	[BP_GetName(SBP.AMERICAN.SHERMAN_76MM_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 16.0,
+	},
+	[BP_GetName(SBP.AMERICAN.SHERMAN_BULLDOZER_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 7.0,
+	},
+	[BP_GetName(SBP.AMERICAN.SHERMAN_BULLDOZER_X2_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 7.0,
+	},
+	[BP_GetName(SBP.AMERICAN.SHERMAN_EASY_8_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 18.0,
+	},
+	[BP_GetName(SBP.AMERICAN.SHERMAN_RECREWABLE_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 13.0,
+	},
+	[BP_GetName(SBP.AMERICAN.SHERMAN_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 13.0,
+	},
+	[BP_GetName(SBP.AMERICAN.SHERMAN_X2_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 13.0,
+	},
+	[BP_GetName(SBP.AMERICAN.SHERMAN_WHIZBANG_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 4.0,
+		[AAI_D_WeightType.Indirect] = 25.0,
+	},
+	[BP_GetName(SBP.AMERICAN.STUART_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 9.0,
+	},
+	[BP_GetName(SBP.AMERICAN.CHAR_B1_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 13.0,
+	},
+	[BP_GetName(SBP.AMERICAN.PERSHING_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 18.0,
+	},
+
+	--#endregion USF
+
+	--#region UKF
+	-- UKF INFANTRY
+
+	[BP_GetName(SBP.BRITISH_AFRICA.SAPPER_AFRICA_UK)] = AAI_D_OWeights{
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.TOMMY_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Snare] = { 0.0,
+			BP_GetUpgradeBlueprint("rifle_grenade_tommy_uk"), true, 9.0,
+		},
+		[AAI_D_WeightType.Stationary] = 1.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.SSB_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Snare] = { 3.0,
+			BP_GetUpgradeBlueprint("special_services_rear_havoc_uk"), true, 6.0,
+		},
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.COMMANDO_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Snare] = 9.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.SNIPER_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Stationary] = 3.0,
+		[AAI_D_WeightType.Indirect] = 3.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.SSB_SNIPER_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 4.0,
+		[AAI_D_WeightType.Stationary] = 3.0,
+		[AAI_D_WeightType.Indirect] = 3.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.GURKHAS_AFRICA_UK)] = AAI_D_OWeights{
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.GUARDS_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Snare] = guards_snare,
+	},
+	['canadian_heavy_infantry_africa_uk'] = AAI_D_OWeights{
+		[AAI_D_WeightType.Snare] = { 0.0,
+			BP_GetUpgradeBlueprint("piat_package_canadian_heavy_infantry_africa_uk"), false, 4.0,
+		},
+	},
+
+	-- UKF TEAM WEAPON
+
+	[BP_GetName(SBP.BRITISH_AFRICA.HMG_COMMANDO_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 6.0,
+		[AAI_D_WeightType.Rushable] = 12.0,
+		[AAI_D_WeightType.Stationary] = 12.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.HMG_VICKERS_AFRICA_RECREW_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 6.0,
+		[AAI_D_WeightType.Rushable] = 12.0,
+		[AAI_D_WeightType.Stationary] = 12.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.HMG_VICKERS_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 6.0,
+		[AAI_D_WeightType.Rushable] = 12.0,
+		[AAI_D_WeightType.Stationary] = 12.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.MORTAR_81MM_AFRICA_RECREW_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 1.0,
+		[AAI_D_WeightType.Rushable] = 8.0,
+		[AAI_D_WeightType.Stationary] = 8.0,
+		[AAI_D_WeightType.Indirect] = 6.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.MORTAR_81MM_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 1.0,
+		[AAI_D_WeightType.Rushable] = 8.0,
+		[AAI_D_WeightType.Stationary] = 8.0,
+		[AAI_D_WeightType.Indirect] = 6.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.MORTAR_HEAVY_4_2_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 1.0,
+		[AAI_D_WeightType.Rushable] = 8.0,
+		[AAI_D_WeightType.Stationary] = 7.0,
+		[AAI_D_WeightType.Indirect] = 9.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.PACK_HOWITZER_75MM_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Rushable] = 8.0,
+		[AAI_D_WeightType.Stationary] = 5.0,
+		[AAI_D_WeightType.Indirect] = 15.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.AT_GUN_17PDR_MOBILE_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 18.0,
+		[AAI_D_WeightType.Snare] = 12.0,
+		[AAI_D_WeightType.Rushable] = 12.0,
+		[AAI_D_WeightType.Stationary] = 30.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.AT_GUN_2PDR_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 15.0,
+		[AAI_D_WeightType.Rushable] = 12.0,
+		[AAI_D_WeightType.Stationary] = 10.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.AT_GUN_6PDR_AFRICA_RECREW_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 17.0,
+		[AAI_D_WeightType.Rushable] = 10.0,
+		[AAI_D_WeightType.Stationary] = 15.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.AT_GUN_6PDR_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 17.0,
+		[AAI_D_WeightType.Rushable] = 10.0,
+		[AAI_D_WeightType.Stationary] = 15.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.BOFORS_TOWED_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 10.0,
+		[AAI_D_WeightType.Rushable] = 10.0,
+		[AAI_D_WeightType.Stationary] = 15.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.LAND_MATTRESS_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 7.0,
+		[AAI_D_WeightType.Rushable] = 12.0,
+		[AAI_D_WeightType.Stationary] = 20.0,
+		[AAI_D_WeightType.Indirect] = 25.0,
+	},
+
+	-- UKF EMPLACEMENT
+
+	[BP_GetName(SBP.BRITISH_AFRICA.HMG_NEST_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 7.0,
+		[AAI_D_WeightType.Armor] = 2.0,
+		[AAI_D_WeightType.AntiTank] = 2.0,
+		[AAI_D_WeightType.Snare] = 3.0,
+		[AAI_D_WeightType.Clump] = 16.0,
+		[AAI_D_WeightType.Rushable] = 12.0,
+		[AAI_D_WeightType.Stationary] = 26.0,
+		[AAI_D_WeightType.Emplacement] = 10.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.AT_GUN_17PDR_PHEASANT_EMPLACEMENT_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 22.0,
+		[AAI_D_WeightType.Armor] = 12.0,
+		[AAI_D_WeightType.AntiTank] = 14.0,
+		[AAI_D_WeightType.Snare] = 21.0,
+		[AAI_D_WeightType.Clump] = 35.0,
+		[AAI_D_WeightType.Rushable] = 12.0,
+		[AAI_D_WeightType.Stationary] = 33.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.BOFORS_EMPLACEMENT_AFRIKA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 3.0,
+		[AAI_D_WeightType.AntiTank] = 4.0,
+		[AAI_D_WeightType.Snare] = 6.0,
+		[AAI_D_WeightType.Rushable] = 10.0,
+		[AAI_D_WeightType.Stationary] = 28.0,
+		[AAI_D_WeightType.Emplacement] = 15.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.HOWITZER_BL_5_5_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 7.0,
+		[AAI_D_WeightType.Rushable] = 12.0,
+		[AAI_D_WeightType.Stationary] = 25.0,
+		[AAI_D_WeightType.Indirect] = 30.0,
+		[AAI_D_WeightType.Emplacement] = 10.0,
+	},
+
+	-- UKF VEHICLE
+
+	[BP_GetName(SBP.BRITISH_AFRICA.DINGO_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Indirect] = 2.0,
+		[AAI_D_WeightType.AntiTank] = 2.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.BISHOP_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 3.5,
+		[AAI_D_WeightType.Indirect] = 25.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.CWT_15_TRUCK_MEDICAL_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 3.5,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.CWT_15_QUAD_MOUNT_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 5.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.CWT_LRDG_TRUCK_AFRICA_UK_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 2.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.CWT_LRDG_TRUCK_2PDR_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 9.0,
+	},
+
+	-- UKF ARMOR
+
+	[BP_GetName(SBP.BRITISH_AFRICA.HUMBER_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = { 5.0,
+			BP_GetUpgradeBlueprint("vehicle_tulips_africa_uk"), false, 4.0,
+		},
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.STUART_AFRICA_RECREWABLE_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = { 11.0,
+			BP_GetUpgradeBlueprint("vehicle_tulips_africa_uk"), false, 3.0,
+		},
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.STUART_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = { 11.0,
+			BP_GetUpgradeBlueprint("vehicle_tulips_africa_uk"), false, 3.0,
+		},
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.ARCHER_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 18.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.CENTAUR_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 6.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.CHURCHILL_75MM_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 19.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.CHURCHILL_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 16.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.CHURCHILL_BLACK_PRINCE_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 22.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.CHURCHILL_CROCODILE_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 16.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.COMMAND_CHURCHILL_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 17.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.CRUSADER_57MM_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 14.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.CRUSADER_AA_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 4.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.CRUSADER_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 12.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.GRANT_AFRICA_RECREWABLE_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 17.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.GRANT_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 17.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.MATILDA_AFRICA_RECREWABLE_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 13.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.MATILDA_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 13.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.SHERMAN_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 14.0,
+	},
+	[BP_GetName(SBP.BRITISH_AFRICA.SHERMAN_FIREFLY_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = { 20.0,
+			BP_GetUpgradeBlueprint("vehicle_tulips_africa_uk"), false, 5.0,
+		},
+	},
+	--#endregion UKF
+
+	--#region GER
+	-- GER INFANTRY
+
+	[BP_GetName(SBP.GERMAN.PIONEER_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Snare] = { 0.0,
+			BP_GetUpgradeBlueprint("last_stand_volkssturm_training_completed"), true, 5.0,
+		},
+	},
+	[BP_GetName(SBP.GERMAN.STURMPIONEER_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Snare] = { 0.0,
+			BP_GetUpgradeBlueprint("last_stand_volkssturm_training_completed"), true, 5.0,
+		},
+	},
+	[BP_GetName(SBP.GERMAN.GRENADIER_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Snare] = grenadier_snare,
+	},
+	[BP_GetName(SBP.GERMAN.SNIPER_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Stationary] = 3.0,
+		[AAI_D_WeightType.Indirect] = 3.0,
+	},
+	[BP_GetName(SBP.GERMAN.PANZERGRENADIER_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Snare] = { 0.0,
+			BP_GetUpgradeBlueprint("last_stand_volkssturm_training_completed"), true, 5.0,
+		},
+	},
+	[BP_GetName(SBP.GERMAN.JAEGER_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Snare] = { 0.0,
+			BP_GetUpgradeBlueprint("last_stand_volkssturm_training_completed"), true, 5.0,
+		},
+	},
+	[BP_GetName(SBP.GERMAN.STORMTROOPER_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Snare] = { 0.0,
+			BP_GetUpgradeBlueprint("last_stand_volkssturm_training_completed"), true, 5.0,
+		},
+	},
+	[BP_GetName(SBP.GERMAN.FALLSCHIRMPIONEERS_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = { 0.0,
+			BP_GetUpgradeBlueprint("grb_39_grenade_launcher_fallschirmpioneer_ger"), false, 3,
+		},
+		-- The satchel is placed, not thrown at a vehicle.
+		[AAI_D_WeightType.Snare] = 3.0,
+	},
+	[BP_GetName(SBP.GERMAN.FALLSCHIRMJAGERS_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Snare] = 9.0,
+	},
+	[BP_GetName(SBP.GERMAN.COASTAL_RESERVES_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Snare] = coastal_snare,
+		[AAI_D_WeightType.Stationary] = 5.0,
+	},
+	[BP_GetName(SBP.GERMAN.COASTAL_OFFICER_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Stationary] = 5.0,
+	},
+
+	-- GER TEAM WEAPON
+
+	[BP_GetName(SBP.GERMAN.HMG_MG42_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 7.0,
+		[AAI_D_WeightType.Rushable] = 12.0,
+		[AAI_D_WeightType.Stationary] = 12.0,
+	},
+	[BP_GetName(SBP.GERMAN.AA_GUN_20MM_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 6.0,
+		[AAI_D_WeightType.Rushable] = 14.0,
+		[AAI_D_WeightType.Stationary] = 14.0,
+	},
+	[BP_GetName(SBP.GERMAN.AT_GUN_75MM_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 18.0,
+		[AAI_D_WeightType.Rushable] = 10.0,
+		[AAI_D_WeightType.Stationary] = 15.0,
+	},
+	[BP_GetName(SBP.GERMAN.AT_GUN_LG40_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 11.0,
+		[AAI_D_WeightType.Rushable] = 12.0,
+		[AAI_D_WeightType.Stationary] = 10.0,
+	},
+	[BP_GetName(SBP.GERMAN.MORTAR_81MM_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 1.0,
+		[AAI_D_WeightType.Rushable] = 8.0,
+		[AAI_D_WeightType.Stationary] = 8.0,
+		[AAI_D_WeightType.Indirect] = 6.0,
+	},
+	[BP_GetName(SBP.GERMAN.NEBELWERFER_150MM_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 1.0,
+		[AAI_D_WeightType.Rushable] = 8.0,
+		[AAI_D_WeightType.Stationary] = 5.0,
+		[AAI_D_WeightType.Indirect] = 22.0,
+	},
+	[BP_GetName(SBP.GERMAN.LEIG_75MM_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Rushable] = 8.0,
+		[AAI_D_WeightType.Stationary] = 5.0,
+		[AAI_D_WeightType.Indirect] = 15.0,
+	},
+
+	-- GER EMPLACEMENT
+	[BP_GetName(SBP.GERMAN.HMG_MG42_BUNKER_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 5.0,
+		[AAI_D_WeightType.Armor] = 2.0,
+		[AAI_D_WeightType.AntiTank] = 2.0,
+		[AAI_D_WeightType.Snare] = 3.0,
+		[AAI_D_WeightType.Clump] = 26.0,
+		[AAI_D_WeightType.Rushable] = 12.0,
+		[AAI_D_WeightType.Stationary] = 25.0,
+		[AAI_D_WeightType.Emplacement] = 10.0,
+	},
+	[BP_GetName(SBP.GERMAN.ANTI_TANK_BUNKER_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 5.0,
+		[AAI_D_WeightType.Armor] = 2.0,
+		[AAI_D_WeightType.AntiTank] = 10.0,
+		[AAI_D_WeightType.Snare] = 15.0,
+		[AAI_D_WeightType.Clump] = 13.0,
+		[AAI_D_WeightType.Rushable] = 10.0,
+		[AAI_D_WeightType.Stationary] = 30.0,
+		[AAI_D_WeightType.Emplacement] = 10.0,
+	},
+	[BP_GetName(SBP.GERMAN.AT_GUN_88MM_NO_SANDBAGS_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 32.0,
+		[AAI_D_WeightType.Rushable] = 12.0,
+		[AAI_D_WeightType.Clump] = 25.0,
+		[AAI_D_WeightType.Stationary] = 30.0,
+	},
+	[BP_GetName(SBP.GERMAN.AT_GUN_88MM_PAK43_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 32.0,
+		[AAI_D_WeightType.Rushable] = 12.0,
+		[AAI_D_WeightType.Clump] = 35.0,
+		[AAI_D_WeightType.Stationary] = 30.0,
+	},
+	[BP_GetName(SBP.GERMAN.AA_GUN_20MM_EMPLACEMENT_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 10.0,
+		[AAI_D_WeightType.AntiTank] = 6.0,
+		[AAI_D_WeightType.Snare] = 9.0,
+		[AAI_D_WeightType.Stationary] = 27.0,
+		[AAI_D_WeightType.Clump] = 35.0,
+		[AAI_D_WeightType.Rushable] = 10.0,
+	},
+	[BP_GetName(SBP.GERMAN.AT_GUN_88MM_EMPLACEMENT_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 22.0,
+		[AAI_D_WeightType.Armor] = 7.0,
+		[AAI_D_WeightType.AntiTank] = 14.0,
+		[AAI_D_WeightType.Snare] = 21.0,
+		[AAI_D_WeightType.Clump] = 35.0,
+		[AAI_D_WeightType.Rushable] = 12.0,
+		[AAI_D_WeightType.Stationary] = 25.0,
+	},
+	[BP_GetName(SBP.GERMAN.MORTAR_BUNKER_AUTOBUILD_GER)] = AAI_D_OWeights{ -- Siege Camp
+		[AAI_D_WeightType.Base] = 5.0,
+		[AAI_D_WeightType.Rushable] = 8.0,
+		[AAI_D_WeightType.Stationary] = 25.0,
+		[AAI_D_WeightType.Indirect] = 15.0,
+	},
+	[BP_GetName(SBP.GERMAN.PANTHERTURM_EMPLACEMENT_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 5.0,
+		[AAI_D_WeightType.Armor] = 4.0,
+		[AAI_D_WeightType.AntiTank] = 10.0,
+		[AAI_D_WeightType.Snare] = 15.0,
+		[AAI_D_WeightType.Clump] = 13.0,
+		[AAI_D_WeightType.Rushable] = 10.0,
+		[AAI_D_WeightType.Stationary] = 30.0,
+		[AAI_D_WeightType.Emplacement] = 10.0,
+	},
+	[BP_GetName(SBP.GERMAN.HOWITZER_OBICE_210_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 7.0,
+		[AAI_D_WeightType.Rushable] = 8.0,
+		[AAI_D_WeightType.Stationary] = 25.0,
+		[AAI_D_WeightType.Clump] = 25.0,
+		[AAI_D_WeightType.Indirect] = 27.0,
+	},
+
+	-- GER VEHICLE
+
+	[BP_GetName(SBP.GERMAN.KETTENKRAD_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Rushable] = 3.0,
+		[AAI_D_WeightType.Armor] = 0.5,
+	},
+	[BP_GetName(SBP.GERMAN.HALFTRACK_MEDICAL_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 3.5,
+	},
+	[BP_GetName(SBP.GERMAN.HALFTRACK_251_MORTAR_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 1.0,
+		[AAI_D_WeightType.Armor] = 3.5,
+		[AAI_D_WeightType.Indirect] = 7.0,
+	},
+	[BP_GetName(SBP.GERMAN.HALFTRACK_STUMMEL_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 4.0,
+		[AAI_D_WeightType.Indirect] = 5.0,
+	},
+	[BP_GetName(SBP.GERMAN.HALFTRACK_STUMMEL_RECREWABLE_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 4.0,
+		[AAI_D_WeightType.Indirect] = 5.0,
+	},
+	[BP_GetName(SBP.GERMAN.WESPE_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 3.5,
+		[AAI_D_WeightType.Rushable] = 13.0,
+		[AAI_D_WeightType.Stationary] = 3.0,
+		[AAI_D_WeightType.Indirect] = 27.0,
+	},
+
+	-- GER ARMOR
+
+	[BP_GetName(SBP.GERMAN.ARMORED_CAR_8_RAD_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 4.5,
+	},
+	[BP_GetName(SBP.GERMAN.ARMORED_CAR_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 5.0,
+	},
+	[BP_GetName(SBP.GERMAN.BRUMMBAR_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 6.0,
+	},
+	[BP_GetName(SBP.GERMAN.MARDER_III_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 15.0,
+	},
+	[BP_GetName(SBP.GERMAN.NASHORN_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 18.0,
+	},
+	[BP_GetName(SBP.GERMAN.PANTHER_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 20.0,
+	},
+	[BP_GetName(SBP.GERMAN.PANZER_IV_CMD_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 11.0,
+	},
+	[BP_GetName(SBP.GERMAN.PANZER_IV_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 14.0,
+	},
+	[BP_GetName(SBP.GERMAN.STUG_III_D_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 6.0,
+	},
+	[BP_GetName(SBP.GERMAN.STUG_III_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 12.0,
+	},
+	[BP_GetName(SBP.GERMAN.TIGER_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 19.0,
+	},
+	[BP_GetName(SBP.GERMAN.KING_TIGER_SDKFZ_182_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 17.0,
+	},
+	[BP_GetName(SBP.GERMAN.WIRBELWIND_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 7.0,
+	},
+	[BP_GetName(SBP.GERMAN.WIRBELWIND_RECREWABLE_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 7.0,
+	},
+	[BP_GetName(SBP.GERMAN.BORGWARD_IV_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.AntiTank] = 13.0,
+	},
+	--#endregion GER
+}
+
+local observation_post_weights = AAI_D_OWeights{
+	[AAI_D_WeightType.Base] = 0.15,
+	[AAI_D_WeightType.Clump] = 1.0,
+	[AAI_D_WeightType.Rushable] = 2.0,
+	[AAI_D_WeightType.Stationary] = 1.0,
+}
+
+---@type table<BPName, table<AAI_D_WeightType, number | any[]>>
+AAI_D_Settings.EntitySettings = {
+	[BP_GetName(EBP.AFRIKA_KORPS.INFANTERIE_SUPPORT_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 6.0,
+	},
+	[BP_GetName(EBP.AFRIKA_KORPS.MECHANIZED_KOMPANIE_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 12.0,
+	},
+	[BP_GetName(EBP.AFRIKA_KORPS.PANZER_KOMPANIE_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 15.0,
+	},
+	[BP_GetName(EBP.AMERICAN.AIR_SUPPORT_CENTER_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 8.0,
+	},
+	[BP_GetName(EBP.AMERICAN.INFANTRY_SUPPORT_CENTER_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 8.0,
+	},
+	[BP_GetName(EBP.AMERICAN.MECHANIZED_SUPPORT_CENTER_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 9.0,
+	},
+	[BP_GetName(EBP.AMERICAN.MOTOR_POOL_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 15.0,
+	},
+	[BP_GetName(EBP.AMERICAN.TANK_DEPOT_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 20.0,
+	},
+	[BP_GetName(EBP.BRITISH_AFRICA.MOTOR_PLATOON_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 12.0,
+	},
+	[BP_GetName(EBP.BRITISH_AFRICA.ARMOURED_PLATOON_AFRICA_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 20.0,
+	},
+	[BP_GetName(EBP.GERMAN.SUPPORT_ARMORY_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 10.0,
+	},
+	[BP_GetName(EBP.GERMAN.MECHANIZED_KOMPANIE_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 10.0,
+	},
+	[BP_GetName(EBP.GERMAN.PANZER_ARMORY_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Armor] = 20.0,
+	},
+
+	--
+
+	[BP_GetName(EBP.AFRIKA_KORPS.OBSERVATION_POST_AK)] = observation_post_weights,
+	[BP_GetName(EBP.AMERICAN.OBSERVATION_POST_US)] = observation_post_weights,
+	[BP_GetName(EBP.BRITISH.OBSERVATION_POST_UK)] = observation_post_weights,
+	[BP_GetName(EBP.BRITISH.OBSERVATION_POST_REINFORCED_UK)] = observation_post_weights,
+	[BP_GetName(EBP.GERMAN.OBSERVATION_POST_GER)] = observation_post_weights,
+
+	--
+
+	[BP_GetName(EBP.AFRIKA_KORPS.POINT_FORTIFICATION_CACHE_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 0.2,
+		[AAI_D_WeightType.Armor] = 2.0,
+		[AAI_D_WeightType.Clump] = 4.0,
+		[AAI_D_WeightType.Rushable] = 4.0,
+		[AAI_D_WeightType.Stationary] = 20.0,
+	},
+	[BP_GetName(EBP.AFRIKA_KORPS.POINT_FORTIFICATION_CACHE_20MM_AA_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 10.0,
+		[AAI_D_WeightType.Armor] = 3.0,
+		[AAI_D_WeightType.AntiTank] = 3.0,
+		[AAI_D_WeightType.Snare] = 4.0,
+		[AAI_D_WeightType.Clump] = 14.0,
+		[AAI_D_WeightType.Rushable] = 20.0,
+		[AAI_D_WeightType.Stationary] = 30.0,
+	},
+	[BP_GetName(EBP.AMERICAN.FIGHTING_POSITION_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 3.0,
+		[AAI_D_WeightType.Armor] = 1.0,
+		[AAI_D_WeightType.Clump] = 12.0,
+		[AAI_D_WeightType.Rushable] = 6.0,
+		[AAI_D_WeightType.Stationary] = 15.0,
+		[AAI_D_WeightType.Emplacement] = 10.0,
+	},
+	[BP_GetName(EBP.AMERICAN.HMG_FIGHTING_POSITION_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 7.0,
+		[AAI_D_WeightType.Armor] = 2.0,
+		[AAI_D_WeightType.AntiTank] = 2.0,
+		[AAI_D_WeightType.Snare] = 3.0,
+		[AAI_D_WeightType.Clump] = 12.0,
+		[AAI_D_WeightType.Rushable] = 12.0,
+		[AAI_D_WeightType.Stationary] = 26.0,
+		[AAI_D_WeightType.Emplacement] = 10.0,
+	},
+	[BP_GetName(EBP.AMERICAN.MORTAR_PIT_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 1.0,
+		[AAI_D_WeightType.Armor] = 1.0,
+		[AAI_D_WeightType.Clump] = 11.0,
+		[AAI_D_WeightType.Indirect] = 4.0,
+		[AAI_D_WeightType.Rushable] = 12.0,
+		[AAI_D_WeightType.Stationary] = 26.0,
+		[AAI_D_WeightType.Emplacement] = 10.0,
+	},
+	[BP_GetName(EBP.AMERICAN.FRONTLINE_TRIAGE_CENTER_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 7.0,
+		[AAI_D_WeightType.Armor] = 1.0,
+		[AAI_D_WeightType.Clump] = 11.0,
+		[AAI_D_WeightType.Rushable] = 12.0,
+		[AAI_D_WeightType.Stationary] = 20.0,
+		[AAI_D_WeightType.Emplacement] = 5.0,
+	},
+	[BP_GetName(EBP.AMERICAN.AMMO_STORAGE_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 4.0,
+		[AAI_D_WeightType.Armor] = 1.0,
+		[AAI_D_WeightType.Clump] = 11.0,
+		[AAI_D_WeightType.Rushable] = 12.0,
+		[AAI_D_WeightType.Stationary] = 20.0,
+		[AAI_D_WeightType.Emplacement] = 10.0,
+	},
+	[BP_GetName(EBP.AMERICAN.TW_HOWITZER_105MM_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 2.0,
+		[AAI_D_WeightType.Armor] = 1.0,
+		[AAI_D_WeightType.Clump] = 11.0,
+		[AAI_D_WeightType.Rushable] = 8.0,
+		[AAI_D_WeightType.Stationary] = 25.0,
+		[AAI_D_WeightType.Emplacement] = 10.0,
+	},
+	[BP_GetName(EBP.BRITISH.FORWARD_REPAIR_ASSEMBLY_UK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 2.0,
+		[AAI_D_WeightType.Armor] = 1.0,
+		[AAI_D_WeightType.Clump] = 9.0,
+		[AAI_D_WeightType.Rushable] = 3.0,
+		[AAI_D_WeightType.Stationary] = 18.0,
+		[AAI_D_WeightType.Emplacement] = 5.0,
+	},
+	[BP_GetName(EBP.GERMAN.FIGHTING_NEST_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 1.0,
+		[AAI_D_WeightType.Armor] = 1.0,
+		[AAI_D_WeightType.Clump] = 11.0,
+		[AAI_D_WeightType.Rushable] = 10.0,
+		[AAI_D_WeightType.Stationary] = 18.0,
+		[AAI_D_WeightType.Emplacement] = 10.0,
+	},
+	[BP_GetName(EBP.GERMAN.BUNKER_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 5.0,
+		[AAI_D_WeightType.Armor] = 2.0,
+		[AAI_D_WeightType.AntiTank] = 1.0,
+		[AAI_D_WeightType.Snare] = 1.0,
+		[AAI_D_WeightType.Clump] = 11.0,
+		[AAI_D_WeightType.Rushable] = 12.0,
+		[AAI_D_WeightType.Stationary] = 25.0,
+		[AAI_D_WeightType.Emplacement] = 10.0,
+	},
+	[BP_GetName(EBP.GERMAN.BUNKER_REPAIR_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 4.0,
+		[AAI_D_WeightType.Armor] = 1.0,
+		[AAI_D_WeightType.Clump] = 11.0,
+		[AAI_D_WeightType.Rushable] = 3.0,
+		[AAI_D_WeightType.Stationary] = 20.0,
+		[AAI_D_WeightType.Emplacement] = 5.0,
+	},
+	[BP_GetName(EBP.GERMAN.BUNKER_MEDICAL_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 5.0,
+		[AAI_D_WeightType.Armor] = 1.0,
+		[AAI_D_WeightType.Clump] = 12.0,
+		[AAI_D_WeightType.Rushable] = 10.0,
+		[AAI_D_WeightType.Stationary] = 30.0,
+		[AAI_D_WeightType.Emplacement] = 7.0,
+	},
+	[BP_GetName(EBP.GERMAN.BUNKER_COMMAND_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 5.0,
+		[AAI_D_WeightType.Armor] = 1.0,
+		[AAI_D_WeightType.Clump] = 12.0,
+		[AAI_D_WeightType.Rushable] = 3.0,
+		[AAI_D_WeightType.Stationary] = 30.0,
+		[AAI_D_WeightType.Emplacement] = 5.0,
+	},
+	[BP_GetName(EBP.GERMAN.LUFTWAFFE_RELAY_POINT_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 6.0,
+		[AAI_D_WeightType.Armor] = 1.0,
+		[AAI_D_WeightType.Clump] = 10.0,
+		[AAI_D_WeightType.Rushable] = 6.0,
+		[AAI_D_WeightType.Stationary] = 16.0,
+		[AAI_D_WeightType.Emplacement] = 3.0,
+	},
+	[BP_GetName(EBP.GERMAN.PROPAGANDA_TOWER_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Base] = 5.0,
+		[AAI_D_WeightType.Armor] = 2.0,
+		[AAI_D_WeightType.Clump] = 8.0,
+		[AAI_D_WeightType.Rushable] = 8.0,
+		[AAI_D_WeightType.Stationary] = 15.0,
+		[AAI_D_WeightType.Emplacement] = 8.0,
+	},
+
+	-- Static defenses
+
+	--[=[
+	[BP_GetName(EBP.AFRIKA_KORPS.SANDBAG_WALL_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Clump] = 4.0,
+	},
+	[BP_GetName(EBP.AFRIKA_KORPS.BARBED_WIRE_FENCE_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Clump] = 3.0,
+	},
+	[BP_GetName(EBP.AFRIKA_KORPS.BARBED_WIRE_REINFORCED_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Clump] = 3.0,
+	},
+	[BP_GetName(EBP.AFRIKA_KORPS.TANK_TRAP_AK)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Clump] = 6.0,
+	},
+	[BP_GetName(EBP.AMERICAN.SANDBAG_WALL_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Clump] = 4.0,
+	},
+	[BP_GetName(EBP.AMERICAN.BARBED_WIRE_FENCE_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Clump] = 3.0,
+	},
+	[BP_GetName(EBP.AMERICAN.TANK_TRAP_US)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Clump] = 5.0,
+	},
+	[BP_GetName(EBP.GERMAN.SANDBAG_WALL_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Clump] = 4.0,
+	},
+	[BP_GetName(EBP.GERMAN.BARBED_WIRE_FENCE_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Clump] = 3.0,
+	},
+	[BP_GetName(EBP.GERMAN.TANK_TRAP_GER)] = AAI_D_OWeights{
+		[AAI_D_WeightType.Clump] = 6.0,
+	},
+	]=]
+
+}
+
+-- Snares (aai_snare.scar): what a snare squad is worth, the share of a launcher's anti-tank that
+-- counts as snare, the share of Snare that joins AntiTank wherever a reader keeps one number, and
+-- the munitions at which a squad's own snare counts in full as protection.
+AAI_D_Settings.Snare_SquadWeight = 9.0
+AAI_D_Settings.Snare_LauncherShare = 0.3
+AAI_D_Settings.Snare_CombinedShare = 1.0
+AAI_D_Settings.Snare_MunitionsFull = 35.0
+-- A floor a mod puts under every unit's AntiTank that no weapon backs (TE's top-up): given a unit's
+-- AntiTank as its class type returned it, the part of it that is floor, which the data layer sums
+-- per team apart (AAI_D_Var.TeamATFloor) so the economy can count it at a share of its own. None in
+-- AAI.
+---@type (fun(at: number): number)?
+AAI_D_Settings.ATFloorPart = nil
+-- A unit's AntiTank weight from which it counts as a gun or a tank rather than an HMG or a grenade
+-- squad. The data layer sums it per team (AAI_D_Var.TeamHardAT); vehicles read it as
+-- VehicleControl_HardATWeight.
+AAI_D_Settings.HardATWeight = 10.0
+-- Seconds of game time between economy snapshots in warnings.log (`[econ]` rows, AAI_CombatLog_Econ),
+-- printed in every game so purchase ratings can be worked out offline; 0 for none.
+AAI_D_Settings.EconLog_Interval = 30.0
+-- A snare's reach where SnareRange has no entry.
+AAI_D_Settings.Snare_Range = 18.0
+-- What one throw does where the snare table names no weapon for it (the staggered shot).
+AAI_D_Settings.Snare_DefaultDamage = 120.0
+-- When an enemy research or structure that arms a snare is there, before anything seen says so: none
+-- before the first number's minute, then rising to the third share of players by the second's. Seen
+-- in human and AI games; `default` is for any the table does not name.
+---@type table<string, number[]>
+AAI_D_Settings.SnareArrival = {
+	default = { 5.0, 12.0, 0.6 },
+	grenade_riflemen_us = { 4.5, 9.5, 0.8 },
+	rifle_grenade_tommy_uk = { 4.5, 11.0, 0.7 },
+	t1_unit_unlock_ak = { 3.5, 9.5, 0.9 },
+	mechanized_kompanie_ak = { 4.5, 10.5, 0.9 },
+	infanterie_kompanie_vet_ger = { 9.0, 16.0, 0.4 },
+	support_armory_ger = { 3.0, 10.0, 0.85 },
+	mechanized_kompanie_ger = { 3.0, 10.0, 0.6 },
+	last_stand_volkssturm_training_completed = { 12.0, 24.0, 0.15 },
+	special_services_rear_havoc_uk = { 10.0, 20.0, 0.1 },
+}
+-- Each snare source's own reach, metres: a squad's snare ability's cast range, a static gun's or
+-- an emplacement's gun range, and a launcher's weapon range under its weapon blueprint (the keys
+-- WeaponAntiTank uses). Read from the attributes; guastatori and the German bunker have no source
+-- of their own and take Snare_Range.
+---@type table<string, number>
+AAI_D_Settings.SnareRange = {
+	-- snare abilities
+	['grenadier_ger']                        = 18.0,
+	['coastal_reserves_ger']                 = 15.0,
+	['fallschirmjagers_ger']                 = 20.0,
+	['pioneer_ger']                          = 18.0,
+	['sturmpioneer_ger']                     = 18.0,
+	['panzergrenadier_ger']                  = 18.0,
+	['jaeger_ger']                           = 18.0,
+	['stormtrooper_ger']                     = 18.0,
+	['fallschirmpioneers_ger']               = 10.0,
+	['panzergrenadier_ak']                   = 15.0,
+	['panzerjaeger_inf_ak']                  = 20.0,
+	['riflemen_us']                          = 15.0,
+	['bazooka_team_us']                      = 10.0,
+	['infantry_assault_bazooka_team_us']     = 10.0,
+	['paratrooper_us']                       = 10.0,
+	['tommy_africa_uk']                      = 15.0,
+	['commando_africa_uk']                   = 15.0,
+	['ssb_africa_uk']                        = 15.0,
+	['guards_africa_uk']                     = 18.0,
+	['canadian_heavy_infantry_africa_uk']    = 25.0,
+	-- emplacements and towed guns: the gun's full range
+	['pantherturm_emplacement_ger']          = 50.0,
+	['anti_tank_bunker_ger']                 = 69.0,
+	['at_gun_88mm_emplacement_ger']          = 69.0,
+	['aa_gun_20mm_emplacement_ger']          = 45.0,
+	['hmg_mg42_bunker_ger']                  = 50.0,
+	['hmg_bunker_ak']                        = 50.0,
+	['point_fortification_cache_20mm_aa_ak'] = 45.0,
+	['tourelle_emplacement_us']              = 45.0,
+	['hmg_fighting_position_us']             = 50.0,
+	['mortar_pit_81mm_us']                   = 100.0,
+	['at_gun_17pdr_pheasant_emplacement_uk'] = 74.0,
+	['bofors_emplacement_afrika_uk']         = 40.0,
+	['hmg_nest_africa_uk']                   = 50.0,
+	['at_gun_88mm_mobile_ak']                = 74.0,
+	['at_gun_17pdr_mobile_africa_uk']        = 74.0,
+	-- launchers: the snare share of their anti-tank
+	['panzerbuchse39_at_rifle_ak']           = 43.0,
+	['bazooka_bazooka_team_us']              = 43.0,
+	['bazooka_devils_brigade_us']            = 43.0,
+	['bazooka_paratroopers_us']              = 43.0,
+	['bazooka_guards_uk']                    = 43.0,
+	['boys_at_rifle_uk']                     = 43.0,
+	['boys_at_rifle_polish_africa_uk']       = 43.0,
+	['piat_grenade_launcher_canadian_heavy_infantry_africa_uk'] = 35.0,
+	['sapper_piat_uk']                       = 35.0,
+	['bazooka_guards_africa_uk']             = 43.0,
+	['boys_at_rifle_africa_uk']              = 43.0,
+	['grb_39_grenade_launcher_ap_ger']       = 35.0,
+	['panzerbuchse39_at_rifle_ger']          = 35.0,
+	['panzerschreck_stormtrooper_ger']       = 43.0,
+	['panzerschreck_panzerjager_ak']         = 43.0,
+	['grb_39_grenade_launcher_he_ak']        = 35.0,
+}
+-- The snare abilities, in a fixed order: the recorder's cast row names these.
+---@type string[]
+AAI_D_Settings.SnareAbilities = {
+	'panzerfaust_grenadier_ger',
+	'grenade_anti_tank_coastal_ger',
+	'panzerfaust_fallschirmjager_ger',
+	'last_stand_panzerfaust_global_ger',
+	'anti_tank_grenade_panzergrenadier_ak',
+	'assault_anti_tank_grenades_assault_panzerjager_ak',
+	'sticky_bomb_riflemen_us',
+	'satchel_anti_tank_bazook_team_us',
+	'satchel_charge_paratrooper_us',
+	'at_grenade_sapper_africa_uk',
+	'sticky_bomb_guards_uk',
+	'lewes_bomb_special_services_uk',
+	'lewes_bomb_special_services_upgraded_uk',
+	'staggered_shot_guards_uk',
+	'piat_critical_shot_uk',
+}
+-- What switches a snare on, in a fixed order: the purchase (a research, a player ability or a squad
+-- upgrade), the upgrade the declarations above test for it, then the squads it arms.
+---@type string[][]
+AAI_D_Settings.SnareUnlocks = {
+	{ 'grenade_riflemen_us', 'grenade_riflemen_us', 'riflemen_us' },
+	{ 'rifle_grenade_tommy_uk', 'rifle_grenade_tommy_uk', 'tommy_africa_uk' },
+	-- Not the researches that arm snares on the side: Fire Support Elements (t1_unit_unlock_ak) and
+	-- the Infanterie Officer Quarters (infanterie_kompanie_vet_ger) are bought for what else they do.
+	{ 'last_stand_panzerfaust_rollout_upgrade_ger', 'last_stand_volkssturm_training_completed',
+		'pioneer_ger', 'sturmpioneer_ger', 'panzergrenadier_ger', 'jaeger_ger', 'stormtrooper_ger' },
+	{ 'special_services_rear_havoc_uk', 'special_services_rear_havoc_uk', 'ssb_africa_uk' },
+	{ 'piat_package_canadian_heavy_infantry_africa_uk', 'piat_package_canadian_heavy_infantry_africa_uk',
+		'canadian_heavy_infantry_africa_uk' },
+	{ 'tank_buster_package_panzerjager_ak', 'tank_buster_package_panzerjager_ak', 'panzerjaeger_inf_ak' },
+}
+
+AAI_D_Settings.WeaponAntiTank = {
+	['panzerbuchse39_at_rifle_ak']     =  6.0,
+	['bazooka_bazooka_team_us']        =  6.0,
+	['bazooka_devils_brigade_us']      =  7.0,
+	['bazooka_paratroopers_us']        =  6.0,
+	['bazooka_guards_uk']              =  7.0,
+	['boys_at_rifle_uk']               =  5.5,
+	['boys_at_rifle_polish_africa_uk'] =  7.0,
+	['piat_grenade_launcher_canadian_heavy_infantry_africa_uk'] = 11.0,
+	['sapper_piat_uk']                 =  6.0,
+	['bazooka_guards_africa_uk']       =  7.0,
+	['boys_at_rifle_africa_uk']        =  5.5,
+	['grb_39_grenade_launcher_ap_ger'] =  4.0,
+	['panzerbuchse39_at_rifle_ger']    =  6.0,
+	['panzerschreck_stormtrooper_ger'] = 13.0,
+	['panzerschreck_panzerjager_ak']   = 13.0,
+	['grb_39_grenade_launcher_he_ak']  = 5.75,
+
+	-- Flamethrowers have AT weight so that AI uses them to clear mines
+	--['flamethrower_engineer_us']       = 5.5,
+	--['flamethrower_grenadier_ger']     = 5.5,
+	--['flamethrower_guastatori_ak']     = 5.5,
+	--['flamethrower_panzerpioneer_ak']  = 5.5,
+	--['flamethrower_pioneer_us']        = 5.5,
+	--['flamethrower_pioneer_ger']       = 5.5,
+	--['flamethrower_sapper_africa_uk']  = 5.5,
+	--['flamethrower_sapper_uk']         = 5.5,
+}
+
+-- A held weapon the squad can trade at once for an anti-tank one, read as that one: the SSF toggle swaps
+-- each LMG for a bazooka with no recharge, so its bazookas put away are still in reach of any vehicle.
+AAI_D_Settings.WeaponSwapAT = {
+	['m1941_lmg_devils_brigade_us'] = 'bazooka_devils_brigade_us',
+}
+
+AAI_D_Settings.SquadATWeightMultipliers = {
+	[BP_GetName(SBP.AFRIKA_KORPS.HALFTRACK_7_FLAK_AK)] = 1.3,
+	[BP_GetName(SBP.AMERICAN.RANGER_US)] = 1.3,
+	[BP_GetName(SBP.BRITISH_AFRICA.GUARDS_AFRICA_UK)] = 1.2,
+}
+
+AAI_D_Settings.SquadClumpWeightMultipliers = {
+	[BP_GetName(SBP.AFRIKA_KORPS.HMG_MG34_AK)]                    = 1.65,
+	[BP_GetName(SBP.AFRIKA_KORPS.AT_GUN_50MM_PAK_38_AK)]          = 1.65,
+	[BP_GetName(SBP.AFRIKA_KORPS.MORTAR_TEAM_AK)]                 = 1.65,
+	[BP_GetName(SBP.AMERICAN.HMG_30CAL_PARADROP_US)]              = 1.65,
+	[BP_GetName(SBP.AMERICAN.HMG_30CAL_US)]                       = 1.65,
+	[BP_GetName(SBP.AMERICAN.HMG_50CAL_US)]                       = 1.65,
+	[BP_GetName(SBP.AMERICAN.HMG_FIGHTING_POSITION_US)]           = 1.65,
+	[BP_GetName(SBP.AMERICAN.AT_GUN_57MM_PARADROP_US)]            = 1.65,
+	[BP_GetName(SBP.AMERICAN.AT_GUN_57MM_US)]                     = 1.65,
+	[BP_GetName(SBP.AMERICAN.MORTAR_81MM_US)]                     = 1.65,
+	[BP_GetName(SBP.BRITISH_AFRICA.HMG_COMMANDO_AFRICA_UK)]       = 1.65,
+	[BP_GetName(SBP.BRITISH_AFRICA.HMG_VICKERS_AFRICA_RECREW_UK)] = 1.65,
+	[BP_GetName(SBP.BRITISH_AFRICA.HMG_VICKERS_AFRICA_UK)]        = 1.65,
+	[BP_GetName(SBP.BRITISH_AFRICA.AT_GUN_2PDR_AFRICA_UK)]        = 1.65,
+	[BP_GetName(SBP.BRITISH_AFRICA.AT_GUN_6PDR_AFRICA_RECREW_UK)] = 1.65,
+	[BP_GetName(SBP.BRITISH_AFRICA.AT_GUN_6PDR_AFRICA_UK)]        = 1.65,
+	[BP_GetName(SBP.BRITISH_AFRICA.MORTAR_81MM_AFRICA_RECREW_UK)] = 1.65,
+	[BP_GetName(SBP.BRITISH_AFRICA.MORTAR_81MM_AFRICA_UK)]        = 1.65,
+	[BP_GetName(SBP.BRITISH_AFRICA.MORTAR_HEAVY_4_2_AFRICA_UK)]   = 1.65,
+	[BP_GetName(SBP.GERMAN.HMG_MG42_GER)]                         = 1.65,
+	[BP_GetName(SBP.GERMAN.AA_GUN_20MM_GER)]                      = 1.65,
+	[BP_GetName(SBP.GERMAN.AT_GUN_75MM_GER)]                      = 1.65,
+	[BP_GetName(SBP.GERMAN.AT_GUN_LG40_GER)]                      = 1.65,
+	[BP_GetName(SBP.GERMAN.MORTAR_81MM_GER)]                      = 1.65,
+	[BP_GetName(SBP.GERMAN.NEBELWERFER_150MM_GER)]                = 1.65,
+
+	[BP_GetName(SBP.AMERICAN.PACK_HOWITZER_75MM_US)]              = 1.45,
+	[BP_GetName(SBP.BRITISH_AFRICA.PACK_HOWITZER_75MM_AFRICA_UK)] = 1.45,
+	[BP_GetName(SBP.AFRIKA_KORPS.LEIG_75MM_AK)]                   = 1.45,
+	[BP_GetName(SBP.GERMAN.LEIG_75MM_GER)]                        = 1.45,
+
+	[BP_GetName(SBP.AFRIKA_KORPS.KRADSCHUTZEN_MOTORCYCLE_AK)]     = 0.35,
+	[BP_GetName(SBP.AMERICAN.M29_WEASAL_US)]                      = 0.35,
+	[BP_GetName(SBP.AMERICAN.TRUCK_4X4_MEDICAL_US)]               = 0.35,
+	[BP_GetName(SBP.AMERICAN.TRUCK_4X4_US)]                       = 0.35,
+	[BP_GetName(SBP.AMERICAN.TRUCK_4X4_X2_US)]                    = 0.35,
+	[BP_GetName(SBP.BRITISH_AFRICA.DINGO_AFRICA_UK)]              = 0.35,
+	[BP_GetName(SBP.GERMAN.ARMORED_CAR_GER)]                      = 0.35,
+	[BP_GetName(SBP.GERMAN.KETTENKRAD_GER)]                       = 0.35,
+}
+
+-- What a unit can do to a clump: suppression and area damage, as one number per blueprint.
+-- Not a weight type on purpose -- Clump grades how punishable a *target* is, and nothing in the
+-- weight vector says what a unit does to a clump. Artillery and mortars are not listed: their
+-- Indirect weight already carries them (POI_AoeIndirectWeight). Read per squad into the POI
+-- unit record and summed per group as `aoe`; the deliberate tasking's clump-or-spread choice
+-- keys off it (TASKING.md).
+-- Heavy tanks: highly dangerous and slow, so the one thing on the map worth planning around
+-- (TASKING.md 2j). A blueprint table, not an attribute threshold -- the Panther and Pershing
+-- are heavies that move too fast to plan around. `fear` scales the position's armour for the
+-- anti-tank answer and the vehicle wall; `infantryOnly` marks one vehicles can ignore;
+-- `unfiredOnly` reads the Sturmtiger's reload upgrade, since a fired one is a slow box.
+---@type table<BPName, {fear: number, infantryOnly: boolean?, unfiredOnly: boolean?}>
+AAI_D_Settings.HeavyTanks = {
+	[BP_GetName(SBP.GERMAN.TIGER_GER)]                            = { fear = 1.0 },
+	[BP_GetName(SBP.AFRIKA_KORPS.TIGER_AK)]                       = { fear = 1.0 },
+	[BP_GetName(SBP.AFRIKA_KORPS.TIGER_ACE_AK)]                   = { fear = 1.2 },
+	[BP_GetName(SBP.GERMAN.KING_TIGER_SDKFZ_182_GER)]             = { fear = 1.3 },
+	[BP_GetName(SBP.GERMAN.STURMTIGER_GER)]                       = { fear = 1.0, unfiredOnly = true },
+	[BP_GetName(SBP.GERMAN.BRUMMBAR_GER)]                         = { fear = 0.8, infantryOnly = true },
+	[BP_GetName(SBP.BRITISH.CHURCHILL_UK)]                        = { fear = 0.6 },
+	[BP_GetName(SBP.BRITISH.CHURCHILL_75MM_UK)]                   = { fear = 0.6 },
+	[BP_GetName(SBP.BRITISH.CHURCHILL_BLACK_PRINCE_UK)]           = { fear = 0.7 },
+	[BP_GetName(SBP.BRITISH.CHURCHILL_CROCODILE_UK)]              = { fear = 0.6 },
+	[BP_GetName(SBP.BRITISH.COMMAND_CHURCHILL_UK)]                = { fear = 0.6 },
+	[BP_GetName(SBP.BRITISH_AFRICA.CHURCHILL_AFRICA_UK)]          = { fear = 0.6 },
+	[BP_GetName(SBP.BRITISH_AFRICA.CHURCHILL_75MM_AFRICA_UK)]     = { fear = 0.6 },
+	[BP_GetName(SBP.BRITISH_AFRICA.CHURCHILL_BLACK_PRINCE_AFRICA_UK)] = { fear = 0.7 },
+	[BP_GetName(SBP.BRITISH_AFRICA.CHURCHILL_CROCODILE_AFRICA_UK)] = { fear = 0.6 },
+	[BP_GetName(SBP.BRITISH_AFRICA.COMMAND_CHURCHILL_AFRICA_UK)]  = { fear = 0.6 },
+	[BP_GetName(SBP.BRITISH.MATILDA_UK)]                          = { fear = 0.4 },
+	[BP_GetName(SBP.BRITISH.MATILDA_COMMAND_UK)]                  = { fear = 0.4 },
+	[BP_GetName(SBP.BRITISH_AFRICA.MATILDA_AFRICA_UK)]            = { fear = 0.4 },
+	[BP_GetName(SBP.BRITISH_AFRICA.MATILDA_AFRICA_RECREWABLE_UK)] = { fear = 0.4 },
+}
+-- How far a remembered heavy is believed able to have gone since it was seen, at most; and
+-- how much its fear inflates a position's armour for the anti-tank answer.
+AAI_D_Settings.POI_HeavyReachMax = 220.0
+AAI_D_Settings.POI_HeavyFearArmorScale = 1.0
+
+---@type table<BPName, number>
+AAI_D_Settings.SquadAoeWeights = {
+	[BP_GetName(SBP.AFRIKA_KORPS.HMG_MG34_AK)]                    = 1.0,
+	[BP_GetName(SBP.AFRIKA_KORPS.HMG_BUNKER_AK)]                  = 1.0,
+	[BP_GetName(SBP.AFRIKA_KORPS.BASE_DEFENSE_AK)]                = 1.0,
+	[BP_GetName(SBP.AFRIKA_KORPS.HALFTRACK_7_FLAK_AK)]            = 1.0,
+	[BP_GetName(SBP.AMERICAN.HMG_30CAL_PARADROP_US)]              = 1.0,
+	[BP_GetName(SBP.AMERICAN.HMG_30CAL_US)]                       = 1.0,
+	[BP_GetName(SBP.AMERICAN.HMG_50CAL_US)]                       = 1.0,
+	[BP_GetName(SBP.AMERICAN.HMG_FIGHTING_POSITION_US)]           = 1.0,
+	[BP_GetName(SBP.AMERICAN.BASE_DEFENSE_US)]                    = 1.0,
+	[BP_GetName(SBP.BRITISH_AFRICA.HMG_COMMANDO_AFRICA_UK)]       = 1.0,
+	[BP_GetName(SBP.BRITISH_AFRICA.HMG_VICKERS_AFRICA_RECREW_UK)] = 1.0,
+	[BP_GetName(SBP.BRITISH_AFRICA.HMG_VICKERS_AFRICA_UK)]        = 1.0,
+	[BP_GetName(SBP.BRITISH_AFRICA.HMG_NEST_AFRICA_UK)]           = 1.0,
+	[BP_GetName(SBP.BRITISH_AFRICA.BASE_DEFENSE_AFRICA_UK)]       = 1.0,
+	[BP_GetName(SBP.BRITISH_AFRICA.CHURCHILL_CROCODILE_AFRICA_UK)] = 0.7,
+	[BP_GetName(SBP.GERMAN.HMG_MG42_GER)]                         = 1.0,
+	[BP_GetName(SBP.GERMAN.HMG_MG42_BUNKER_GER)]                  = 1.0,
+	[BP_GetName(SBP.GERMAN.BASE_DEFENSE_GER)]                     = 1.0,
+	[BP_GetName(SBP.GERMAN.AA_GUN_20MM_GER)]                      = 1.0,
+	[BP_GetName(SBP.GERMAN.AA_GUN_20MM_EMPLACEMENT_GER)]          = 1.0,
+	[BP_GetName(SBP.GERMAN.WIRBELWIND_GER)]                       = 1.0,
+	[BP_GetName(SBP.GERMAN.WIRBELWIND_RECREWABLE_GER)]            = 1.0,
+}
+-- How much one unit of `aoe` counts toward a group's `guard`, beside its Stationary,
+-- Emplacement and AntiTank weights (team weapons sit at 12-30 on those scales).
+AAI_D_Settings.POI_GuardAoeWeight = 5.0
+-- The account: the enemy's roster against what the field has located and left unlocated; the
+-- remainder is unaccounted for. Activity is how much of the map its sightings and territory
+-- changes touched over ActivityWindow; when it is low and the observing team is behind on
+-- territory by AttributeBehindFull, the unaccounted mass is attributed to its strongholds in
+-- proportion to their mass. A concentration of mobile squads under DurableRosterShare of the
+-- roster, overlapping no stronghold, is not durable: it is not a formation's or a focus's target.
+AAI_D_Settings.POI_ActivityWindow = 90.0
+AAI_D_Settings.POI_ActivityCell = 50.0
+AAI_D_Settings.POI_ActivityCellsPerPlayer = 4  -- full activity at this many cells per enemy player
+AAI_D_Settings.POI_ActivityShareFull = 0.10
+-- Where each team has been seen over the match, as a decayed average of the mass sighted per
+-- HistoryCell square over the last HistoryTau seconds: a place an enemy keeps turning up is a
+-- place a wing should expect one even when nothing is believed there now.
+AAI_D_Settings.POI_HistoryCell = 30.0
+AAI_D_Settings.POI_HistoryTau = 300.0
+AAI_D_Settings.POI_HistoryStepMax = 10.0
+AAI_D_Settings.POI_AttributeBehindFull = 0.2
+AAI_D_Settings.POI_AttributeShare = 1.0
+AAI_D_Settings.POI_DurableRosterShare = 0.25
+AAI_D_Settings.POI_DurableOverlap = 10.0
+AAI_D_Settings.POI_AccountLogEvery = 30.0

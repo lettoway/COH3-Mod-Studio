@@ -1,0 +1,1126 @@
+-- Which AI drives each player -- Current (this AAI), Classic (the AAI before the tasking rework,
+-- aai_legacy/) or Base Game (the game's own AI) -- and the work that has to happen once per game
+-- whichever of them is loaded: the engine AI switches, the scan for units first seen, per-player
+-- General Mode, difficulty, the record of who was given cheats, and the switches every version obeys.
+
+local TeamIndex = TEUtils.TeamIndex
+local EnemyTeamIndex = TEUtils.EnemyTeamIndex
+local IsSquadPlane = TEUtils.IsSquadPlane
+
+---@class AAI_Kind : integer
+---@class AAI_KindTable
+AAI_Kind = {
+	__skipsave = true,
+	---@type AAI_Kind
+	Current = 1,
+	---@type AAI_Kind
+	Classic = 2,
+	---@type AAI_Kind
+	BaseGame = 3,
+}
+
+-- Lobby item keys, indexed by kind.
+local kindKeys = { 'Current', 'Classic', 'BaseGame' }
+-- The names before the rename, still accepted from the dev table in the data store.
+local kindAliases = { advanced = AAI_Kind.Current, legacy = AAI_Kind.Classic, vanilla = AAI_Kind.BaseGame }
+
+-- Every AI version obeys these; none keeps a copy of its own.
+-- false hands every slot to the game's own AI (AAI_Manager.Init).
+AAI_Enable = true
+-- Every version's scheduler stops. AI_Enable and AI_EnableAll set it.
+AAI_Pause = false
+-- Unit control and the economy stop; data updates and adoption go on.
+AAI_C_Pause = false
+AAI_EnableEconomy = true
+-- Players no AI adopts, by index.
+---@type table<integer, boolean>
+AAI_DisabledPlayers = {}
+
+---What a loaded AI version gives the manager. Every field is optional.
+---@class AAI_VersionHooks
+---@field OnSquadFirstSeen? fun(squad: Squad)
+---@field OnEntityFirstSeen? fun(entity: Entity)
+---@field OnAIEnable? fun(playerIndex: integer, enable: boolean)
+---@field OnAIEnableAll? fun(enable: boolean)
+
+---@class AAI_ManagerState
+---@field kind AAI_Kind[] who drives each player when an AI drives it
+---@field generalMode AAI_GeneralMode[] per player; Disabled for every AI slot
+---@field difficulty table<integer, integer> per player, the difficulty the setup chose over the lobby's
+---@field baseGame boolean[] players handed to the game's own AI
+---@field cheatAsked table<integer, number> per player, the game time its cheats were asked for, until they go on
+---@field cheatDifficulty table<integer, integer> per player, the difficulty its cheats went on at
+---@field bgPick table<integer, number>? per AI player, the game time the game's AI began picking its battlegroup, until it has
+---(AAI_Manager.OpenBattlegroupPick); nil on a save from before it
+---@field bgDrain table<integer, number>? per player, the game time its game's AI was switched off after its pick or a drop,
+---for BattlegroupDrainWait (AAI_ManagerBattlegroupPick); nil on a save from before it
+---@field queueKept table<integer, table<integer, integer>>? per dropped seat in its drain, per entity id, how many items
+---at the head of the entity's production queue were the person's and stay (AAI_Manager.NoteTakeovers); nil on a save
+---from before it
+---@field planPick table<integer, boolean>? per Current player whose battlegroup its own plan picks (AAI_BGPlan, PlanPicks):
+---decided once, so a later change of who counts as a person cannot take it back; nil on a save from before it
+---@field taken table<integer, boolean>? per person's seat the game handed to its AI, a drop (AAI_Manager.NoteTakeovers);
+---nil on a save from before it
+
+---Functions only; the state that a save has to carry is AAI_ManagerState.
+AAI_Manager = {
+	__skipsave = true,
+	-- What the lobby and the settings panel call each kind.
+	KindLabels = { 'Current', 'Classic', 'Base Game' },
+	-- The lobby's item keys, also what the recorder writes.
+	KindKeys = kindKeys,
+	-- A fault guard, not a rule: seconds a player's cheats wait for its lobby difficulty before going
+	-- on at the one it has.
+	CheatWait = 10.0,
+	-- A fault guard, not a rule: seconds the game's AI is left on to pick an AI player's battlegroup before it is
+	-- switched off without one.
+	BattlegroupPickWait = 20.0,
+	-- Seconds a player still counts as picking once the game's AI is switched off for it: the engine runs it on for a
+	-- while, queuing production and ordering what is not locked. Fixed, since only the machine simulating it sees it.
+	BattlegroupDrainWait = 2.5,
+	-- How often the pick is looked at, and the player's squads and entities locked from the game's AI again. Every
+	-- tick: a lock set before it comes on does not last, and it acts the tick after it does.
+	BattlegroupPickInterval = 0.125,
+}
+
+-- Filled at load by each version's own file, so a restore rebuilds it.
+---@type AAI_VersionHooks[]
+local versions = {}
+---@type AAI_Kind[]
+local versionKinds = {}
+local active -- defined below, with the kind queries it reads
+---@type table<AAI_Kind, boolean>
+local registered = {}
+
+AAI_AI_Enable_Orig = AI_Enable
+AAI_AI_EnableAll_Orig = AI_EnableAll
+
+AAI_EnabledPlayers = TEUtils.PreallocateTable(8, true)
+
+---@param kind AAI_Kind
+---@param hooks AAI_VersionHooks
+function AAI_Manager.Register(kind, hooks)
+	registered[kind] = true
+	versions[#versions+1] = hooks
+	versionKinds[#versionKinds+1] = kind
+end
+
+function AI_Enable(player, enable)
+	local index = World_GetPlayerIndex(player)
+	AAI_EnabledPlayers[index] = enable
+	if enable then
+		AAI_Pause = false
+	end
+	if AAI_Manager.KindOf(index) == AAI_Kind.BaseGame then
+		AAI_AI_Enable_Orig(player, enable)
+	end
+	for i=1,#versions do
+		local fn = versions[i].OnAIEnable
+		if fn and active(i) then fn(index, enable) end
+	end
+end
+
+function AI_EnableAll(enable)
+	for i=1,8 do
+		AAI_EnabledPlayers[i] = enable
+	end
+	AAI_Pause = not enable
+	local st = AAI_ManagerState
+	if st then
+		for i=1,World_GetPlayerCount() do
+			if st.baseGame[i] then
+				AAI_AI_Enable_Orig(World_GetPlayerAt(i), enable)
+			end
+		end
+	end
+	for i=1,#versions do
+		local fn = versions[i].OnAIEnableAll
+		if fn and active(i) then fn(enable) end
+	end
+end
+
+---A General Mode by the setup's item key.
+---@param key AAI_SetupValue?
+---@return AAI_GeneralMode
+local function generalModeFromKey(key)
+	if key == 'enabled' then return AAI_GeneralMode_Enabled end
+	if key == 'enabled_withcontrol' then return AAI_GeneralMode_EnabledWithControl end
+	return AAI_GeneralMode_Disabled
+end
+
+---A kind by its key, any case, spaces and underscores ignored ('Base Game', 'base_game'), or by
+---its name before the rename.
+---@param name any
+---@return AAI_Kind?
+local function kindFromName(name)
+	if type(name) ~= 'string' then return nil end
+	local key = string.gsub(string.lower(name), '[%s_]', '')
+	for kind=1,#kindKeys do
+		if string.lower(kindKeys[kind]) == key then return kind end
+	end
+	return kindAliases[key]
+end
+
+---The kind a dev table forces on a player: by its index, its team (`team1` / `team2`), or the side its
+---faction fights on (`allied` / `axis`), the first of those it names. The side is what a test batch
+---wants, and a restart re-rolls which team holds which factions.
+---@param forced table
+---@param playerIndex integer
+---@param player Player
+---@return AAI_Kind?
+local function forcedKind(forced, playerIndex, player)
+	local race = Player_GetRaceName(player)
+	local side = (race == 'americans' or race == 'british' or race == 'british_africa') and 'allied' or 'axis'
+	return kindFromName(forced[playerIndex]) or kindFromName(forced['team'..TeamIndex(player)])
+		or kindFromName(forced[side])
+end
+
+---The kind the dev store forces on a player, as the setup's item key; nil when it forces none.
+---@param playerIndex integer
+---@return string?
+function AAI_Manager.ForcedKindKey(playerIndex)
+	local forced = AAI_DevForcedKinds
+	if not forced then return nil end
+	local kind = forcedKind(forced, playerIndex, World_GetPlayerAt(playerIndex))
+	return kind and kindKeys[kind] or nil
+end
+
+---Reads every player's kind, General Mode and difficulty from the setup. Called by this AAI's
+---OnInit before any player is adopted, and again at a hold's commit.
+---@param forced table? dev-only kinds from the data store: by player index, `team1` / `team2`, or `allied` / `axis`
+---@param provisional boolean? while a hold is still to decide: nobody is Classic or in General Mode
+function AAI_Manager.Init(forced, provisional)
+	-- A hold's commit builds the state again; cheats asked for or put on before it stay.
+	local prev = AAI_ManagerState
+	---@type AAI_ManagerState
+	local st = {
+		kind = {},
+		generalMode = {},
+		difficulty = {},
+		baseGame = {},
+		cheatAsked = prev and prev.cheatAsked or {},
+		cheatDifficulty = prev and prev.cheatDifficulty or {},
+		taken = prev and prev.taken or {},
+	}
+	AAI_ManagerState = st
+
+	---@type table<SquadID, number>
+	AAI_SpottedTime_Squad = {}
+	---@type table<EntityID, number>
+	AAI_SpottedTime_Entity = {}
+
+	if not AAI_Enable then
+		print("[ai] AAI_Enable is false: every slot is played by the game's AI")
+	end
+	for i=1,World_GetPlayerCount() do
+		local player = World_GetPlayerAt(i)
+		-- General Mode needs one of the script AIs to command the army.
+		local mode = AAI_GeneralMode_Disabled
+		if AAI_Enable and AAI_IsHuman(player) and not provisional then
+			mode = generalModeFromKey(AAI_Setup.Effective('gm_mode#'..i))
+		end
+		st.generalMode[i] = mode
+
+		local kind = AAI_Kind.Current
+		if not provisional then
+			local id = mode ~= AAI_GeneralMode_Disabled and 'gm_kind#'..i or 'ai_kind#'..i
+			kind = kindFromName(AAI_Setup.Effective(id)) or AAI_Kind.Current
+		end
+		if forced and not provisional then
+			kind = forcedKind(forced, i, player) or kind
+		end
+		if not AAI_Enable then
+			kind = AAI_Kind.BaseGame
+		end
+		if kind ~= AAI_Kind.BaseGame and not registered[kind] then
+			print("[ai] Player "..i.." asked for AI kind "..kindKeys[kind]..", which is not loaded; using Current")
+			kind = AAI_Kind.Current
+		end
+		-- General Mode splits the player's game between the human (economy) and the AI (army);
+		-- the game's own AI cannot take half of it.
+		if kind == AAI_Kind.BaseGame and st.generalMode[i] ~= AAI_GeneralMode_Disabled then
+			kind = AAI_Kind.Current
+		end
+		st.kind[i] = kind
+		if mode ~= AAI_GeneralMode_Disabled then
+			st.difficulty[i] = AAI_SetupDefs.DifficultyIndex(AAI_Setup.Effective('gm_difficulty#'..i) --[[@as string?]])
+		elseif kind ~= AAI_Kind.BaseGame then
+			-- Only a chosen one: the lobby's arrives by event, possibly after this.
+			st.difficulty[i] = AAI_SetupDefs.DifficultyIndex(AAI_Setup.Decided('ai_difficulty#'..i) --[[@as string?]])
+		end
+		-- A held match's kinds are named again at the commit; the log readers take only those.
+		if provisional then
+			print("[ai] Player "..i.." AI kind (held, until the setup decides): "..kindKeys[kind])
+		else
+			print("[ai] Player "..i.." AI kind: "..kindKeys[kind])
+		end
+	end
+end
+
+---Runs the init of every other AI version a slot now asks for, which idled through OnInit and
+---PostInit while a hold had yet to decide. Classic's modules are the AAIL ones, in their order.
+function AAI_Manager.LateInit()
+	if not AAI_Manager.InGame(AAI_Kind.Classic) then
+		AAI_Manager.TakeMapGrid()
+		return
+	end
+	local delegates = { 'OnInit', 'PostInit' }
+	for d = 1, #delegates do
+		---@diagnostic disable-next-line: undefined-global
+		for _, module in ipairs(t_registeredScriptModules) do
+			if module.is_enabled and string.sub(module.name, 1, 4) == 'AAIL' then
+				local fn = _G[module.name..'_'..delegates[d]]
+				if fn then fn() end
+			end
+		end
+	end
+end
+
+---@param playerIndex integer
+---@return AAI_Kind
+function AAI_Manager.KindOf(playerIndex)
+	local st = AAI_ManagerState
+	return st and st.kind[playerIndex] or AAI_Kind.Current
+end
+
+---True when some slot is set to this kind, whether or not an AI drives it yet. A version no slot
+---asks for stays idle from OnInit on: it then draws nothing from the random stream the versions
+---share, and the others play exactly as they would without it loaded.
+---@param kind AAI_Kind
+---@return boolean
+function AAI_Manager.InGame(kind)
+	local st = AAI_ManagerState
+	if not st then return false end
+	for i=1,World_GetPlayerCount() do
+		if st.kind[i] == kind then return true end
+	end
+	return false
+end
+
+---Whether the version registered at this position is to be told anything. This AAI always is: it
+---initialises whatever the slots ask for.
+---@param i integer
+---@return boolean
+function active(i)
+	local kind = versionKinds[i]
+	return kind == AAI_Kind.Current or AAI_Manager.InGame(kind)
+end
+
+---@param playerIndex integer
+---@return AAI_GeneralMode
+function AAI_Manager.GeneralMode(playerIndex)
+	local st = AAI_ManagerState
+	return st and st.generalMode[playerIndex] or AAI_GeneralMode_Disabled
+end
+
+---True when any player plays in the given General Mode.
+---@param mode AAI_GeneralMode
+---@return boolean
+function AAI_Manager.AnyGeneralMode(mode)
+	local st = AAI_ManagerState
+	if not st then return false end
+	for i=1,World_GetPlayerCount() do
+		if st.generalMode[i] == mode then return true end
+	end
+	return false
+end
+
+---True when an AI of this kind should be driving the player now: every AI slot, and a human in
+---General Mode, handed to the AI by the game (a drop) or taken over for debugging. Never a player
+---in AAI_DisabledPlayers.
+---@param kind AAI_Kind
+---@param playerIndex integer
+---@return boolean
+function AAI_Manager.Drives(kind, playerIndex)
+	if AAI_Manager.KindOf(playerIndex) ~= kind or AAI_DisabledPlayers[playerIndex] then return false end
+	local player = World_GetPlayerAt(playerIndex)
+	return not AAI_IsHuman(player) or AAI_Manager.Taken(playerIndex)
+		or AAI_Manager.GeneralMode(playerIndex) > 0 or AAI_Debug
+end
+
+---Whether the game has handed this seat to its AI, a drop (AAI_Manager.NoteTakeovers). Never read from AI_IsEnabled:
+---only the machine simulating the game's AI sees it on, so every other machine's script would leave the seat alone.
+---@param playerIndex integer
+---@return boolean
+function AAI_Manager.Taken(playerIndex)
+	local st = AAI_ManagerState
+	return st ~= nil and st.taken ~= nil and st.taken[playerIndex] == true
+end
+
+---Per entity id of the player's, the size of its production queue now.
+---@param player Player
+---@return table<integer, integer>
+local function queueSizes(player)
+	local out, eg = {}, Player_GetEntities(player)
+	for j = 1, EGroup_CountSpawned(eg) do
+		local e = EGroup_GetSpawnedEntityAt(eg, j)
+		if Entity_HasProductionQueue(e) then out[Entity_GetID(e)] = Entity_GetProductionQueueSize(e) end
+	end
+	return out
+end
+
+---What the game's AI can buy outside a production queue locked for the player, or given back: the HQ's auto-build
+---abilities (AAI_AutobuildTierPurchases), and for the player's race every battlegroup tree's node upgrades, bought
+---with command points at once, and the call-ins and abilities those nodes open (AAI_C_Settings.BattlegroupPurchases).
+---It uses them the tick after it comes on -- the British its Section Command Post, which locks the other choices out;
+---a dropped seat's next node and its call-in -- and no squad or entity lock stops it, so they stay locked through the
+---pick and the drain, which cancels its production. Never the battlegroup itself, which the pick is for. Given back,
+---what General Mode removes for a player in it (AAI_C.ApplyModifiers) stays removed. Sim state, set alike on every
+---machine.
+---@param player Player
+---@param locked boolean
+local function lockPurchases(player, locked)
+	---@type table<string, boolean>
+	local removed = {}
+	if not locked and AAI_Manager.GeneralMode(World_GetPlayerIndex(player)) > 0 then
+		local gm = AAI_C_Settings.GeneralMode_DisabledUnitsAndAbilities or {}
+		for k = 1, #gm do removed[BP_GetName(gm[k])] = true end
+	end
+	---@param pbg PropertyBagGroup
+	local function state(pbg)
+		if locked then return ITEM_LOCKED end
+		return removed[BP_GetName(pbg)] and ITEM_REMOVED or ITEM_DEFAULT
+	end
+	local list = AAI_AutobuildTierPurchases or {}
+	for k = 1, #list do
+		Player_SetAbilityAvailability(player, list[k].pbg, state(list[k].pbg))
+	end
+	local trees = AAI_C_Settings.BattlegroupPurchases[BP_GetName(Player_GetRace(player))] or {}
+	for i = 1, #trees do
+		local tree = trees[i].tree
+		local nodes = tree and tree.nodes or {}
+		for k = 1, #nodes do
+			local node = nodes[k]
+			Player_SetUpgradeAvailability(player, node.upg, state(node.upg))
+			for _, opened in ipairs({ node.units, node.ammo }) do
+				for u = 1, #opened do
+					local pbg = opened[u].pbg
+					if pbg and BP_GetType(pbg) == PBG_Ability then
+						---@cast pbg AbilityPBG
+						Player_SetAbilityAvailability(player, pbg, state(pbg))
+					end
+				end
+			end
+		end
+	end
+end
+
+---Latches the seat core.scar's takeover delegate names and switches the game's AI off on every latched seat, unless
+---it is Base Game or the game's AI runs the economy (AAI_CustomEconomy off). Left on, the game's AI plays the seat
+---beside the script AI that adopts it, for the rest of the match: spending, building and ordering every squad not
+---locked from it. Every adoption pass switches it off again, since the game may switch it on after its delegate; on
+---every machine alike, without reading whether it is on. The delegate comes once the game's AI has the seat, and it
+---runs on after its switch-off, so a newly latched seat drains as a battlegroup pick does (AAI_ManagerBattlegroupPick):
+---locked from the game's AI, nothing spent for it, and what is queued after the person's own production cancelled.
+---@param player Player? the seat the takeover's delegate names
+function AAI_Manager.NoteTakeovers(player)
+	local st = AAI_ManagerState
+	if not st then return end
+	st.taken = st.taken or {}
+	local named = player and World_GetPlayerIndex(player)
+	local fresh = false
+	if named and not st.taken[named] then
+		st.taken[named] = true
+		fresh = true
+		print(string.format("[ai] Player %d: seat handed to the AI at %.1f s", named, World_GetGameTime()))
+	end
+	if not AAI_CustomEconomy then return end
+	for i = 1, World_GetPlayerCount() do
+		if st.taken[i] and AAI_Manager.KindOf(i) ~= AAI_Kind.BaseGame then
+			AAI_AI_Enable_Orig(World_GetPlayerAt(i), false)
+		end
+	end
+	if fresh and named and AAI_Manager.KindOf(named) ~= AAI_Kind.BaseGame then
+		st.bgDrain = st.bgDrain or {}
+		st.queueKept = st.queueKept or {}
+		st.bgDrain[named] = World_GetGameTime()
+		st.queueKept[named] = queueSizes(World_GetPlayerAt(named))
+		lockPurchases(World_GetPlayerAt(named), true)
+		AAI_Manager.ResumeBattlegroupPick()
+	end
+end
+
+---True when some AI, whichever, should be driving the player now.
+---@param playerIndex integer
+---@return boolean
+function AAI_Manager.IsAI(playerIndex)
+	return AAI_Manager.Drives(AAI_Manager.KindOf(playerIndex), playerIndex)
+end
+
+---The difficulty debug forces on a player, per team over the single one; nil out of debug.
+---@param playerIndex integer
+---@return integer?
+local function forcedDifficulty(playerIndex)
+	if not AAI_Debug then return nil end
+	local byTeam = AAI_Debug_ForceDifficultyByTeam
+	if byTeam then
+		local forced = byTeam[TeamIndex(World_GetPlayerAt(playerIndex))]
+		if forced and forced > 0 then return forced end
+	end
+	if AAI_Debug_ForceDifficulty > 0 then return AAI_Debug_ForceDifficulty end
+	return nil
+end
+
+---The difficulty, 1..4, that every AI version plays a player at and that the cheats are scaled by.
+---Under debug a forced value wins, per team over the single one.
+---@param playerIndex integer
+---@return integer
+function AAI_Manager.Difficulty(playerIndex)
+	local forced = forcedDifficulty(playerIndex)
+	if forced then return forced end
+	local st = AAI_ManagerState
+	local chosen = st and st.difficulty and st.difficulty[playerIndex]
+	if chosen then return chosen end
+	return AIDifficulty[playerIndex]
+end
+
+---True once a player's difficulty is settled: a forced or chosen one at once, the lobby's when its
+---event has arrived. The lobby's is a command the engine sends through the network, so in a network
+---game it can land a few ticks after the match starts.
+---@param playerIndex integer
+---@return boolean
+function AAI_Manager.DifficultyKnown(playerIndex)
+	if forcedDifficulty(playerIndex) then return true end
+	local st = AAI_ManagerState
+	if st and st.difficulty and st.difficulty[playerIndex] then return true end
+	return AIDifficultyArrived ~= nil and AIDifficultyArrived[playerIndex] == true
+end
+
+---True while some player is driven by the game's own AI.
+---@return boolean
+function AAI_Manager.HasBaseGamePlayers()
+	local st = AAI_ManagerState
+	if not st then return false end
+	for i=1,World_GetPlayerCount() do
+		if st.baseGame[i] then return true end
+	end
+	return false
+end
+
+---Puts a player's asked-for cheats on at the difficulty it has now.
+---@param playerIndex integer
+local function putCheats(playerIndex)
+	local st = AAI_ManagerState
+	st.cheatAsked[playerIndex] = nil
+	st.cheatDifficulty[playerIndex] = AAI_Manager.Difficulty(playerIndex)
+	AAI_C.ApplyCheats(World_GetPlayerAt(playerIndex))
+end
+
+---Puts a player's asked-for cheats on once nothing can change them any more: its difficulty is
+---known and the setup has committed, whose window can change both the difficulty and the bonuses.
+---@param playerIndex integer
+local function tryCheats(playerIndex)
+	local st = AAI_ManagerState
+	if not (st and st.cheatAsked[playerIndex]) then return end
+	if AAI_Setup.Pending() or not AAI_Manager.DifficultyKnown(playerIndex) then return end
+	putCheats(playerIndex)
+end
+
+---The difficulty cheats, for a player whichever AI drives it, once per player. They go on as soon as
+---its difficulty is known and the setup has committed, and never change after: cheats put on at the
+---default difficulty stayed there for the whole match.
+---@param player Player
+function AAI_Manager.ApplyCheats(player)
+	if not AAI_ApplyCheats then return end
+	local st = AAI_ManagerState
+	local playerIndex = World_GetPlayerIndex(player)
+	if st.cheatDifficulty[playerIndex] or st.cheatAsked[playerIndex] then return end
+	st.cheatAsked[playerIndex] = World_GetGameTime()
+	tryCheats(playerIndex)
+	if st.cheatAsked[playerIndex] then
+		print("[ai] Player "..playerIndex.."'s cheats wait for "
+			..(AAI_Setup.Pending() and "the setup" or "its difficulty"))
+	end
+end
+
+---The lobby's difficulty for a player has arrived (TEUtils_OnAIDifficultyChanged).
+---@param playerIndex integer
+function AAI_Manager.DifficultyArrived(playerIndex)
+	tryCheats(playerIndex)
+end
+
+---Puts on the cheats that were waiting and can go on now: at the setup's commit, and on the adoption
+---pass, where any that has waited CheatWait goes on at the difficulty it has.
+function AAI_Manager.UpdateCheats()
+	local st = AAI_ManagerState
+	if not st then return end
+	local now = World_GetGameTime()
+	for i=1,World_GetPlayerCount() do
+		local asked = st.cheatAsked[i]
+		if asked then
+			tryCheats(i)
+			if st.cheatAsked[i] and not AAI_Setup.Pending() and now - asked >= AAI_Manager.CheatWait then
+				print("[ai] WARNING: player "..i.."'s difficulty never arrived; its cheats go on at "..AAI_Manager.Difficulty(i))
+				putCheats(i)
+			end
+		end
+	end
+end
+
+---The difficulty a player's cheats went on at; nil while it carries none. What the engine applied,
+---so what TE's upkeep mirror and the director read, whatever the difficulty does later.
+---@param playerIndex integer
+---@return integer?
+function AAI_Manager.CheatDifficulty(playerIndex)
+	local st = AAI_ManagerState
+	return st and st.cheatDifficulty[playerIndex] or nil
+end
+
+---True once a player carries the AI cheats, from whichever AI.
+---@param playerIndex integer
+---@return boolean
+function AAI_Manager.HasCheats(playerIndex)
+	return AAI_Manager.CheatDifficulty(playerIndex) ~= nil
+end
+
+---The game's AI plays at the difficulty its cheats are scaled by, which differs from the lobby's
+---only when debug forces one; then the cheats.
+---@param playerIndex integer
+local function startBaseGame(playerIndex)
+	local player = World_GetPlayerAt(playerIndex)
+	local difficulty = AAI_Manager.Difficulty(playerIndex)
+	if difficulty ~= AIDifficulty[playerIndex] then
+		-- Declared, but the retail game does not define it.
+		if AI_SetDifficulty then
+			print("[ai] Player "..playerIndex.." game's AI difficulty: "..AIDifficulty[playerIndex].." => "..difficulty)
+			AI_SetDifficulty(player, difficulty - 1)
+		else
+			print("[ai] Player "..playerIndex.." game's AI stays at the lobby difficulty "..AIDifficulty[playerIndex]
+				..", cheats at "..difficulty)
+		end
+	end
+	AAI_Manager.ApplyCheats(player)
+end
+
+---Hands every player due to the game's own AI over to it. Run with this AAI's own adoption pass.
+---@param started boolean false before the match starts, where AAI_Manager.Start finishes the handover
+function AAI_Manager.UpdateBaseGame(started)
+	local st = AAI_ManagerState
+	for i=1,World_GetPlayerCount() do
+		if not st.baseGame[i] and AAI_Manager.Drives(AAI_Kind.BaseGame, i) then
+			st.baseGame[i] = true
+			print("[ai] Player "..i.." driven by the game's AI")
+			AAI_AI_Enable_Orig(World_GetPlayerAt(i), true)
+			if started then
+				startBaseGame(i)
+			end
+		end
+	end
+end
+
+---When the match starts. The lobby's difficulty has usually arrived by now, but not always.
+function AAI_Manager.Start()
+	local st = AAI_ManagerState
+	for i=1,World_GetPlayerCount() do
+		if st.baseGame[i] then
+			startBaseGame(i)
+		end
+	end
+end
+
+---True while the game's own AI is still picking the player's battlegroup (AAI_Manager.OpenBattlegroupPick), and for
+---BattlegroupDrainWait after, while it runs on: no AI version spends for the player until then, and nothing else
+---switches the game's AI for it.
+---@param playerIndex integer
+---@return boolean
+function AAI_Manager.PickingBattlegroup(playerIndex)
+	local st = AAI_ManagerState
+	if not st then return false end
+	return (st.bgPick ~= nil and st.bgPick[playerIndex] ~= nil)
+		or (st.bgDrain ~= nil and st.bgDrain[playerIndex] ~= nil)
+end
+
+---True for a Current player whose battlegroup its own plan picks (AAI_BGPlan): one the game's AI never picks for -- a
+---person's seat the AI plays, or an AI slot whose game's-AI pick lapsed (AAI_Manager.OpenBattlegroupPick).
+---@param playerIndex integer
+---@return boolean
+function AAI_Manager.PlanPicks(playerIndex)
+	local st = AAI_ManagerState
+	return st ~= nil and st.planPick ~= nil and st.planPick[playerIndex] == true
+end
+
+---The battlegroup the player holds, by Current's battlegroup table, which every race's battlegroups are in
+---whichever AI drives the player; nil for none.
+---@param player Player
+---@return UpgradePBG?
+function AAI_Manager.HeldBattlegroup(player)
+	local list = AAI_C_Settings.BattlegroupPurchases[BP_GetName(Player_GetRace(player))]
+	if not list then return nil end
+	for i = 1, #list do
+		if Player_HasUpgrade(player, list[i][2]) then return list[i][2] end
+	end
+	return nil
+end
+
+---The battlegroup the dev store's AAI_ForcedBGs names for the player's race; nil when it names none.
+---@param player Player
+---@return UpgradePBG?
+local function forcedBattlegroup(player)
+	if not AAI_ForcedBGs then return nil end
+	local list = AAI_C_Settings.BattlegroupPurchases[BP_GetName(Player_GetRace(player))]
+	if not list then return nil end
+	for i = 1, #list do
+		if TEUtils.Index(AAI_ForcedBGs, BP_GetName(list[i][2])) then return list[i][2] end
+	end
+	return nil
+end
+
+---@param playerIndex integer
+---@return boolean
+local function scriptAIDrives(playerIndex)
+	return AAI_Manager.Drives(AAI_Kind.Current, playerIndex) or AAI_Manager.Drives(AAI_Kind.Classic, playerIndex)
+end
+
+---Whether Current's plan picks the battlegroup of a person's seat Current drives as the match opens: one the AI plays
+---outright under debug (AAI_Debug, no General mode), a test with nobody at it. A person playing, one helped by an AI
+---General, and a fake one (AAI_FakeHumans) pick their own. An AI slot is never the plan's to pick: see
+---AAI_Manager.OpenBattlegroupPick.
+---@param playerIndex integer
+---@param player Player
+---@return boolean
+local function planPicker(playerIndex, player)
+	return AAI_Debug == true and Player_IsHuman(player) and not AAI_FakeHumans[playerIndex]
+		and AAI_Manager.GeneralMode(playerIndex) == AAI_GeneralMode_Disabled
+end
+
+---A battlegroup drawn over the race's by their weights (AAI_C_Settings.BattlegroupPurchases), granted at once; nil for
+---a race with none.
+---@param playerIndex integer
+---@param player Player
+---@param why string what the log line says the draw was for
+---@return UpgradePBG?
+local function drawBattlegroup(playerIndex, player, why)
+	local list = AAI_C_Settings.BattlegroupPurchases[BP_GetName(Player_GetRace(player))]
+	if not list or #list == 0 then return nil end
+	local total = 0
+	for i = 1, #list do total = total + math.max(0, math.floor((list[i][1] or 0) * 1000.0)) end
+	if total <= 0 then return nil end
+	local roll, acc = Rand(1, total), 0
+	for i = 1, #list do
+		acc = acc + math.max(0, math.floor((list[i][1] or 0) * 1000.0))
+		if acc >= roll then
+			Player_CompleteUpgrade(player, list[i][2])
+			print(string.format("[ai] Player %d battlegroup: %s, drawn: %s", playerIndex, BP_GetName(list[i][2]), why))
+			return list[i][2]
+		end
+	end
+	return nil
+end
+
+---Whether a person's seat is one the AI plays outright, which picks no battlegroup of its own: the game handed it to
+---its AI when the person dropped, or debug plays it with nobody at it. A person at the seat -- alone, or with an AI
+---General -- and a fake one (AAI_FakeHumans) pick their own.
+---@param playerIndex integer
+---@param player Player
+---@return boolean
+local function aiTakenSeat(playerIndex, player)
+	if not AAI_IsHuman(player) or AAI_FakeHumans[playerIndex] then return false end
+	return AAI_Manager.Taken(playerIndex) or AAI_Manager.GeneralMode(playerIndex) == AAI_GeneralMode_Disabled
+end
+
+---A battlegroup for every player an AI drives that holds none and that nothing else picks for: a person's seat the AI
+---plays outright (aiTakenSeat: a drop, at any point of the match, or debug), for which the game's AI never picks, and
+---an AI slot whose pick lapsed. Current's plan picks where it runs (AAI_BGPlan, at the player's next economy pass);
+---everyone else draws one. Nothing before the match's own pick has opened, or while the game's AI is picking.
+function AAI_Manager.PickUnpicked()
+	local st = AAI_ManagerState
+	if not st or not st.bgPick or not AAI_CustomEconomy or AAI_Setup.Pending() then return end
+	for i = 1, World_GetPlayerCount() do
+		if scriptAIDrives(i) and not AAI_Manager.PickingBattlegroup(i) then
+			local player = World_GetPlayerAt(i)
+			if (not AAI_IsHuman(player) or aiTakenSeat(i, player)) and not AAI_Manager.HeldBattlegroup(player) then
+				if AAI_C_Settings.BGPlan and AAI_Manager.Drives(AAI_Kind.Current, i) then
+					if not st.planPick[i] then
+						st.planPick[i] = true
+						print(string.format("[ai] Player %d battlegroup: none held; Current's plan picks it", i))
+					end
+				else
+					drawBattlegroup(i, player, AAI_IsHuman(player) and "a seat the AI plays" or "nothing else picked one")
+				end
+			end
+		end
+	end
+end
+
+---Every squad of the player locked from the game's AI, which only touches it on the machine simulating it, so nothing
+---the simulation reads changes. Called at every look whether or not it reads as on, so a lock lands in the tick it
+---comes on, before it acts. A lock on a player with no game's AI on this machine does nothing.
+---@param player Player
+local function lockFromGameAI(player)
+	local squads = Player_GetSquads(player)
+	for k = 1, SGroup_CountSpawned(squads) do
+		AI_LockSquad(player, SGroup_GetSpawnedSquadAt(squads, k))
+	end
+end
+
+---Cancels what the player's buildings have queued, but for the head of each queue `kept` names (a dropped person's
+---own production, per entity id); a lock does not keep the game's AI from queuing. Run only while the player is
+---picking or draining, when no script AI spends for it, so the rest is the game's AI's.
+---@param player Player
+---@param kept table<integer, integer>? per entity id, the items at the head of its queue that stay; shrinks as they finish
+---@return integer cancelled
+local function cancelQueued(player, kept)
+	local n, eg = 0, Player_GetEntities(player)
+	for j = 1, EGroup_CountSpawned(eg) do
+		local e = EGroup_GetSpawnedEntityAt(eg, j)
+		if Entity_HasProductionQueue(e) then
+			local size, keep = Entity_GetProductionQueueSize(e), 0
+			if kept then
+				local id = Entity_GetID(e)
+				keep = math.min(kept[id] or 0, size)
+				kept[id] = keep
+			end
+			for k = size - 1, keep, -1 do
+				Entity_CancelProductionQueueItem(e, k)
+				n = n + 1
+			end
+		end
+	end
+	return n
+end
+
+---The game's own AI picks every AI slot's battlegroup, Current's and Classic's alike, and the pick stays: the lobby can
+---set an AI's battlegroup, and the script cannot read what it set -- only the game's AI applies it, or picks its own
+---where the lobby leaves it open. Each AI slot has the game's AI switched on, its squads locked from it, until it holds
+---a battlegroup (AAI_ManagerBattlegroupPick); Current's plan then walks the tree held (AAI_BGPlan). The seat debug plays
+---on this machine (planPicker) is handed to a game's AI of its own (Game_AIControlLocalPlayer) and picked for the same
+---way, since only the game's AI reads its lobby pick. The plan picks only where the game's AI never does: another
+---person's seat the AI plays (planPicker, PickUnpicked) and a slot whose pick lapsed.
+---Nothing takes a battlegroup away or gives one, but AAI_ForcedBGs from the dev store, which only it applies, with the
+---game's AI off before it can pick. Called once every player's kind and AAI_CustomEconomy are known: at OnInit without
+---a hold, at the commit with one, before play in either; with the custom economy off the game's AI runs the economy and
+---keeps it on.
+function AAI_Manager.OpenBattlegroupPick()
+	local st = AAI_ManagerState
+	st.bgPick = {}
+	-- A drop's drain can already run, from a hold: kept, or what it locked would never be given back.
+	st.bgDrain = st.bgDrain or {}
+	st.queueKept = st.queueKept or {}
+	st.planPick = {}
+	if not AAI_CustomEconomy then return end
+	local now = World_GetGameTime()
+	local open = false
+	for i = 1, World_GetPlayerCount() do
+		if scriptAIDrives(i) then
+			local player = World_GetPlayerAt(i)
+			local forced = forcedBattlegroup(player)
+			if forced then
+				AAI_AI_Enable_Orig(player, false)
+				if not Player_HasUpgrade(player, forced) then
+					LocalCommand_PlayerUpgrade(player, forced, true, false)
+				end
+				print(string.format("[ai] Player %d battlegroup: %s, forced by the dev store", i, BP_GetName(forced)))
+			elseif not AAI_Manager.HeldBattlegroup(player) then
+				local handOver = planPicker(i, player) and AAI_SingleMachine()
+					and World_GetPlayerIndex(Game_GetLocalPlayer()) == i
+				if handOver then
+					-- A person's seat has no game's AI to switch on; this gives the local one its own, which takes the
+					-- lobby's battlegroup, and the seat reads as an AI slot from then on.
+					Game_AIControlLocalPlayer()
+					print(string.format("[ai] Player %d: the debug-played seat handed to the game's AI for its pick", i))
+				end
+				if not AAI_IsHuman(player) or handOver then
+					st.bgPick[i] = now
+					open = true
+					-- A hold switched it off before it first ran, and nothing has switched it back on.
+					AAI_AI_Enable_Orig(player, true)
+					lockFromGameAI(player)
+					lockPurchases(player, true)
+				elseif AAI_C_Settings.BGPlan and AAI_Manager.Drives(AAI_Kind.Current, i) and planPicker(i, player) then
+					st.planPick[i] = true
+					AAI_AI_Enable_Orig(player, false)
+				end
+			end
+		end
+	end
+	if open then AAI_Manager.ResumeBattlegroupPick() end
+	AAI_Manager.PickUnpicked()
+end
+
+---The pick's rule again after a load; nothing while no player is picking.
+function AAI_Manager.ResumeBattlegroupPick()
+	local st = AAI_ManagerState
+	if not st then return end
+	for i = 1, World_GetPlayerCount() do
+		if AAI_Manager.PickingBattlegroup(i) then
+			if not Rule_Exists(AAI_ManagerBattlegroupPick) then
+				Rule_AddInterval(AAI_ManagerBattlegroupPick, AAI_Manager.BattlegroupPickInterval)
+			end
+			return
+		end
+	end
+end
+
+---One look at every player still picking. One that holds a battlegroup, or has waited BattlegroupPickWait, has the
+---game's AI switched off and goes on as picking for BattlegroupDrainWait (bgDrain), since the game's AI runs on a
+---while after it is switched off; a dropped seat drains the same way (AAI_Manager.NoteTakeovers). Through both, every
+---squad and entity is locked from it, new ones included, and whatever it queued is cancelled.
+function AAI_ManagerBattlegroupPick()
+	local st = AAI_ManagerState
+	local open = false
+	if st then
+		local pick = st.bgPick or {}
+		local drain = st.bgDrain or {}
+		local kept = st.queueKept or {}
+		st.bgDrain, st.queueKept = drain, kept
+		local now = World_GetGameTime()
+		for i = 1, World_GetPlayerCount() do
+			local player = World_GetPlayerAt(i)
+			local t0 = pick[i]
+			if t0 then
+				local bg = AAI_Manager.HeldBattlegroup(player)
+				if bg or now - t0 >= AAI_Manager.BattlegroupPickWait then
+					pick[i] = nil
+					drain[i] = now
+					AAI_AI_Enable_Orig(player, false)
+					if bg then
+						print(string.format("[ai] Player %d battlegroup: %s, picked by the game's AI after %.1f s", i,
+							BP_GetName(bg), now - t0))
+					else
+						print(string.format("[ai] Warning: Player %d: the game's AI picked no battlegroup in %.0f s",
+							i, AAI_Manager.BattlegroupPickWait))
+						if AAI_C_Settings.BGPlan and AAI_Manager.Drives(AAI_Kind.Current, i) then
+							st.planPick = st.planPick or {}
+							st.planPick[i] = true
+							print(string.format("[ai] Player %d battlegroup: none held; Current's plan picks it", i))
+						else
+							drawBattlegroup(i, player, "the game's AI picked none")
+						end
+					end
+				end
+			end
+			local d0 = drain[i]
+			if d0 and now - d0 >= AAI_Manager.BattlegroupDrainWait then
+				drain[i] = nil
+				kept[i] = nil
+				lockPurchases(player, false)
+				if AI_IsEnabled(player) then
+					print(string.format("[ai] Warning: Player %d: the game's AI still runs %.1f s after it was switched off",
+						i, now - d0))
+				end
+			end
+			if pick[i] or drain[i] then
+				open = true
+				lockFromGameAI(player)
+				local n = cancelQueued(player, kept[i])
+				if n > 0 then
+					print(string.format("[ai] Player %d: %d production order(s) of the game's AI cancelled", i, n))
+				end
+			end
+		end
+	end
+	if not open then Rule_RemoveMe() end
+end
+
+---Switches the game's own AI off for every player it does not drive, which is all of them unless
+---a player is Base Game, or is still picking its battlegroup.
+function AAI_Manager.DisableEngineAI()
+	local st = AAI_ManagerState
+	local picking = false
+	for i=1,World_GetPlayerCount() do
+		if AAI_Manager.PickingBattlegroup(i) then picking = true end
+	end
+	if not (st and (picking or AAI_Manager.HasBaseGamePlayers())) then
+		AAI_AI_EnableAll_Orig(false)
+		return
+	end
+	for i=1,World_GetPlayerCount() do
+		if not st.baseGame[i] and not AAI_Manager.PickingBattlegroup(i) then
+			AAI_AI_Enable_Orig(World_GetPlayerAt(i), false)
+		end
+	end
+end
+
+---The map grid this AAI probes at PostInit -- the slowest part of a match's start -- kept for the
+---Classic AAI, which builds its map from the same grid, so the map is probed once.
+---@class AAI_MapGrid
+---@field step number
+---@field dimensions integer
+---@field data (number|false)[][]
+---@field distances number[][]
+---@field skeleton boolean[][]
+
+---@type AAI_MapGrid?
+local sharedMapGrid = nil
+
+---@param grid AAI_MapGrid
+function AAI_Manager.ShareMapGrid(grid)
+	if AAI_Manager.InGame(AAI_Kind.Classic) or AAI_Setup.Pending() then
+		sharedMapGrid = grid
+	end
+end
+
+---The shared grid, once: it is read-only to its taker and freed with the taking.
+---@return AAI_MapGrid?
+function AAI_Manager.TakeMapGrid()
+	local grid = sharedMapGrid
+	sharedMapGrid = nil
+	return grid
+end
+
+---True while a human in General Mode with control holds the squad selected, so no AI moves it.
+---@param squadID SquadID
+---@return boolean
+function AAI_Manager.UserSelectedSquad(squadID)
+	local sg = SGroup_CreateIfNotFound("AAI_GeneralModeSelected")
+	for i=1,SGroup_CountSpawned(sg) do
+		if Squad_GetID(SGroup_GetSpawnedSquadAt(sg, i)) == squadID then return true end
+	end
+	return false
+end
+
+---@param entityID EntityID
+---@return boolean
+function AAI_Manager.UserSelectedEntity(entityID)
+	local eg = EGroup_CreateIfNotFound("AAI_GeneralModeSelected")
+	for i=1,EGroup_CountSpawned(eg) do
+		if Entity_GetID(EGroup_GetSpawnedEntityAt(eg, i)) == entityID then return true end
+	end
+	return false
+end
+
+---@type table<SquadID, boolean>
+local aai_seenSquads = {}
+---@type table<EntityID, boolean|Player>
+local aai_seenEntities = {}
+
+---@param squadID SquadID
+---@return boolean
+function AAI_Manager.SquadSeen(squadID)
+	return aai_seenSquads[squadID] == true
+end
+
+---@param entityID EntityID
+---@return boolean|Player|nil
+function AAI_Manager.EntitySeen(entityID)
+	return aai_seenEntities[entityID]
+end
+
+---@param squad Squad
+local function squadFirstSeen(squad)
+	for i=1,#versions do
+		local fn = versions[i].OnSquadFirstSeen
+		if fn and active(i) then fn(squad) end
+	end
+end
+
+---@param entity Entity
+local function entityFirstSeen(entity)
+	for i=1,#versions do
+		local fn = versions[i].OnEntityFirstSeen
+		if fn and active(i) then fn(entity) end
+	end
+end
+
+---@param squad Squad
+local function AAI_CheckSquadFirstSeen(squad)
+	local squadID = Squad_GetID(squad)
+	if not aai_seenSquads[squadID] then
+		if Squad_IsAlive(squad) and Squad_AliveCount(squad) > 0 then
+			local isActive = true
+			local count = Squad_AliveCount(squad)
+			if IsSquadPlane(squad) then
+				aai_seenSquads[squadID] = true
+			else
+				for k=0,count-1 do
+					local entity = Squad_EntityAt(squad, k)
+					if not Entity_IsActive(entity) then
+						isActive = false
+						break
+					end
+				end
+				if isActive then
+					aai_seenSquads[squadID] = true
+					squadFirstSeen(squad)
+				end
+			end
+		end
+	end
+end
+
+---@param entity Entity
+local function AAI_UpdateEntitySpottedTime(entity)
+	local entityID = Entity_GetID(entity)
+	if World_OwnsEntity(entity) then
+		AAI_SpottedTime_Entity[entityID] = 0.0
+	else
+		local playerOwner = Entity_GetPlayerOwner(entity)
+		local enemyPlayer = AAI_FirstPlayers[EnemyTeamIndex(TeamIndex(playerOwner))]
+		if Player_CanSeeEntity(enemyPlayer, entity) then
+			AAI_SpottedTime_Entity[entityID] = World_GetGameTime()
+		end
+	end
+end
+
+---@param squad Squad
+local function AAI_UpdateSquadSpottedTime(squad)
+	local squadID = Squad_GetID(squad)
+	if World_OwnsSquad(squad) then
+		AAI_SpottedTime_Squad[squadID] = 0.0
+	else
+		local playerOwner = Squad_GetPlayerOwner(squad)
+		local enemyPlayer = AAI_FirstPlayers[EnemyTeamIndex(TeamIndex(playerOwner))]
+		if Player_CanSeeSquad(enemyPlayer, squad, false) then
+			AAI_SpottedTime_Squad[squadID] = World_GetGameTime()
+		end
+	end
+end
+
+local lastSeenScan = -1.0
+
+---Finds the units every version has yet to see. Each version runs it from its own scheduler, and
+---one scan a tick serves them all.
+---@return number cost Approximate performance cost
+function AAI_Manager.UpdateSeen()
+	local now = World_GetGameTime()
+	if now == lastSeenScan then return 0.005 end
+	lastSeenScan = now
+	local cost = 0.015
+	for squadID,_ in pairs(aai_seenSquads) do
+		if not Squad_IsValid(squadID)  then
+			aai_seenSquads[squadID] = nil
+		end
+	end
+	for entityID,owner in pairs(aai_seenEntities) do
+		if not Entity_IsValid(entityID) or World_OwnsEntity(Entity_FromID(entityID)) or Entity_GetPlayerOwner(Entity_FromID(entityID)) ~= owner then
+			aai_seenEntities[entityID] = nil
+		end
+	end
+	for i=1,World_GetPlayerCount() do
+		local player = World_GetPlayerAt(i)
+
+		local squads = Player_GetSquads(player)
+		local squadCount = SGroup_CountSpawned(squads)
+		cost = cost + squadCount * 0.00375
+		for j=1,squadCount do
+			local squad = SGroup_GetSpawnedSquadAt(squads, j)
+			AAI_CheckSquadFirstSeen(squad)
+			AAI_UpdateSquadSpottedTime(squad)
+		end
+
+		local entities = Player_GetEntities(player)
+		local entityCount = EGroup_CountSpawned(entities)
+		cost = cost + entityCount * 0.002
+		for j=1,entityCount do
+			local entity = EGroup_GetSpawnedEntityAt(entities, j)
+			if Entity_IsPartOfSquad(entity) then
+				local squad = Entity_GetSquad(entity)
+				AAI_CheckSquadFirstSeen(squad)
+				AAI_UpdateSquadSpottedTime(squad)
+			else
+				local entityID = Entity_GetID(entity)
+				if (not aai_seenEntities[entityID] or aai_seenEntities[entityID] ~= Entity_GetPlayerOwner(entity))
+						and Entity_IsAlive(entity)
+						and Entity_IsActive(entity)
+						and not Entity_IsOfType(entity, "infantry")
+						then
+					aai_seenEntities[entityID] = Entity_GetPlayerOwner(entity)
+					entityFirstSeen(entity)
+				end
+				AAI_UpdateEntitySpottedTime(entity)
+			end
+		end
+	end
+
+	return cost
+end

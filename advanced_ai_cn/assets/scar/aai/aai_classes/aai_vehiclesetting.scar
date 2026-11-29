@@ -1,0 +1,120 @@
+local toRad = math.pi/180.0
+
+---@class AAI_C_VehicleSetting : class
+---@field baseSafety number?
+---@field usingAbilitySafety number?
+---@field canTargetInfantry_noArmorSafetyReduction number?
+---@field minRetreatDanger number
+---@field ignoreFacing boolean
+---@field closeIn boolean
+---@field closeInMinDistance number
+---@field closeInStartingDistance number
+---@field closeInStartThreshold number
+---@field closeInMaxThreshold number
+---@field closeInScalingExp number
+---@field closeInMoveDistanceThreshold number
+---@field closeInSoftBold number how far the close-in read goes below the danger read where little anti-tank can reach
+---the hull (AAI_C.CloseInSoftness): 0 closes on the danger read alone
+---@field press boolean how deep it closes in comes from the press read (AAI_Pos.Press): the depth where what it deals
+---less what is believed to reach it there pays best, not the danger read's curve
+---@field pressAbility AbilityPBG? a toggled weapon swap the press reads (the StuG III G's Point Blank Blast)
+---@field pressAlt string? that swap's weapon, by its baked table key
+---@field pressLock number seconds the toggle stays as switched before it can be switched back
+---@field atAsset boolean an anti-tank asset to the spacing, a line's gun slot and a push, as a unit-control profile that
+---targets armour is (AAI_Pos.ATAsset)
+---@field tdRings boolean a tank destroyer (TD_Vehicles) keeps rings round the infantry it scans; false stands against
+---vehicles only
+---@field rushBehindDangerMultThreshold number
+---@field shouldntRush boolean
+---@field engageInRange boolean? engages what is in VehicleControl_EngageRange out of combat though it does not rush,
+---and with nothing in reach is left to tasking rather than held
+---@field diveUntil number game seconds during which a vehicle that should not rush may dive anyway, with no hard anti-tank read
+---@field snareKeepOut number? the share of VehicleControl_SnareKeepOut a light vehicle keeps outside the reach of snare squads that can break it; nil is 1
+---@field extraAttackMove boolean
+---@field canAttackMove boolean
+---@field enemyAntiTankValueMult number
+---@field enemyFloorATMult number? the multiplier on the AntiTank floor a mod puts under every unit (AAI_D_Settings.ATFloorPart); nil is enemyAntiTankValueMult
+---@field enemyAntiTankValueExp number
+---@field nearbySearchRadius number
+---@field distExp number
+---@field lowHealthThreshold number
+---@field lowHealthThresholdInCombat number
+---@field facingTimer number
+---@field facingLockTimer number
+---@field facingAngleThreshold number
+---@field recentPullbackThreatDecrease number
+---@field enemyDistanceToRetreat number
+---@field usingAbilityEnemyDistanceToRetreatReduction number
+---@field taskingChokeAvoidance number
+---@field taskingSafetyAvoidance number
+---@field taskingArmorAvoidance number
+---@field taskingThreatAvoidance number
+---@field taskingATThreatAvoidance number
+---@field actionChance integer
+---@field actions AAI_UnitAction[]
+AAI_C_VehicleSetting = {
+	__skipsave = true,
+
+	canTargetInfantry = true,
+	canTargetInfantry_noArmorSafetyReduction = nil,
+	baseSafety = nil,
+	usingAbilitySafety = nil,
+	minRetreatDanger = 2.0,
+	ignoreFacing = false,
+	closeIn = true,
+	closeInMinDistance = 6.0,
+	closeInStartingDistance = 31.0,
+	closeInStartThreshold = -0.25,
+	closeInMaxThreshold = -3.0,
+	closeInScalingExp = 1.75,
+	closeInMoveDistanceThreshold = 12.0,
+	closeInSoftBold = 0.0,
+	press = false,
+	pressAbility = nil,
+	pressAlt = nil,
+	pressLock = 0.0,
+	atAsset = false,
+	tdRings = true,
+	rushBehindDangerMultThreshold = -1.0,
+	shouldntRush = false,
+	engageInRange = false,
+	diveUntil = 0.0,
+	extraAttackMove = true,
+	canAttackMove = true,
+	enemyAntiTankValueMult = 1.0,
+	enemyAntiTankValueExp = 1.15,
+	nearbyInCombatRadius = 42.0,
+	nearbySearchRadius = 76.0,
+	distExp = 0.35,
+	lowHealthThreshold = 0.825,
+	-- Doubles as the zero point of the vehicle health danger term, which remaps health
+	-- against it. At 0.2 a vehicle under fire held to a fifth of its health before the
+	-- repair exit opened, and felt the health term correspondingly late.
+	lowHealthThresholdInCombat = 0.4,
+	facingTimer = 30.0,
+	facingLockTimer = 3.25,
+	facingAngleThreshold = 30 * toRad,
+	recentPullbackThreatDecrease = 0.75,
+	enemyDistanceToRetreat = -1.0,
+	usingAbilityEnemyDistanceToRetreatReduction = 0.0,
+
+	taskingChokeAvoidance = 0.075,
+	taskingSafetyAvoidance = 0.0025,
+	taskingArmorAvoidance = 0.0,
+	taskingThreatAvoidance = -0.005,
+	taskingATThreatAvoidance = 0.05,
+
+	actionChance = 100,
+	actions = {},
+}
+
+---@param o? AAI_C_VehicleSetting
+---@return AAI_C_VehicleSetting
+function AAI_C_VehicleSetting:new(o)
+	o = o or {}
+
+	o.__index = self
+	setmetatable(o, o)
+
+	return o
+end

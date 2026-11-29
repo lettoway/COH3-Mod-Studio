@@ -1,0 +1,379 @@
+local sqrt = math.sqrt
+
+---@diagnostic disable: deprecated
+---@alias QuadTree_ExecFn fun(entry: any, pos: Position): boolean | nil
+---@alias QuadTree_Filter fun(entry: any, pos: Position): boolean
+---@alias QuadTree_FilterWithDist fun(entry: any, distSq: number, pos: Position): boolean
+
+---@class QuadTree
+---@field x number                 centre
+---@field y number
+---@field width number
+---@field height number
+---@field halfWidth number
+---@field halfHeight number
+---@field boundaryX1 number
+---@field boundaryX2 number
+---@field boundaryY1 number
+---@field boundaryY2 number
+---@field capacity integer         points a node holds before it divides
+---@field totalCount integer
+---@field positions Position[]
+---@field entries any[]
+---@field xs number[]
+---@field ys number[]
+---@field index table<any, QuadTree> entry -> owning node; only the root's is used
+---@field divided boolean
+---@field NE QuadTree?
+---@field NW QuadTree?
+---@field SE QuadTree?
+---@field SW QuadTree?
+---@field clampInsert boolean
+QuadTree = {
+	__skipsave = true,
+}
+
+-- Points outside the root bounds are clamped in rather than dropped.
+QuadTree.clampInsert = true
+
+local zeroPos
+
+---@param x number
+---@param y number
+---@param width number
+---@param height number
+---@param capacity integer?
+---@return QuadTree
+function QuadTree:new(x, y, width, height, capacity)
+	zeroPos = zeroPos or World_Pos(0.0, 0.0, 0.0)
+	local halfWidth  = width  * 0.5
+	local halfHeight = height * 0.5
+	local instance = {
+		x = x,
+		y = y,
+		totalCount = 0,
+		width = width,
+		height = height,
+		halfWidth = halfWidth,
+		halfHeight = halfHeight,
+		boundaryX1 = x - halfWidth,
+		boundaryX2 = x + halfWidth,
+		boundaryY1 = y - halfHeight,
+		boundaryY2 = y + halfHeight,
+		capacity = capacity or 8,
+		positions = {},
+		entries = {},
+		xs = {},
+		ys = {},
+		index = {},   -- entry -> owning node; only the root's is used
+		divided = false,
+		NE = nil, NW = nil, SE = nil, SW = nil,
+	}
+
+	setmetatable(instance, {__index = self})
+	return instance
+end
+
+---@param x number
+---@param y number
+---@param entry any
+function QuadTree:Insert(x, y, entry)
+	if x < self.boundaryX1 or x >= self.boundaryX2 or y < self.boundaryY1 or y >= self.boundaryY2 then
+		if not self.clampInsert then return end
+		local e = 0.0001
+		if x <  self.boundaryX1 then x = self.boundaryX1 end
+		if x >= self.boundaryX2 then x = self.boundaryX2 - e end
+		if y <  self.boundaryY1 then y = self.boundaryY1 end
+		if y >= self.boundaryY2 then y = self.boundaryY2 - e end
+	end
+
+	-- re-inserting a live entry moves it rather than duplicating it
+	if self.index[entry] then self:Remove(entry) end
+
+	self.totalCount = self.totalCount + 1
+
+	local node = self
+	while #node.entries == node.capacity do
+		if not node.divided then
+			node.divided = true
+			local qw, qh = node.width * 0.25, node.height * 0.25
+			local hw, hh = node.halfWidth, node.halfHeight
+			node.NE = QuadTree:new(node.x - qw, node.y - qh, hw, hh, node.capacity)
+			node.NW = QuadTree:new(node.x + qw, node.y - qh, hw, hh, node.capacity)
+			node.SE = QuadTree:new(node.x - qw, node.y + qh, hw, hh, node.capacity)
+			node.SW = QuadTree:new(node.x + qw, node.y + qh, hw, hh, node.capacity)
+		end
+		if x < node.x then
+			node = ((y < node.y) and node.NE or node.SE) --[[@as QuadTree]]
+		else
+			node = ((y < node.y) and node.NW or node.SW) --[[@as QuadTree]]
+		end
+	end
+
+	local i = #node.entries + 1
+	node.xs[i] = x
+	node.ys[i] = y
+	node.positions[i] = World_Pos(x, 0.0, y)
+	node.entries[i] = entry
+	self.index[entry] = node
+end
+
+---@param entry any
+function QuadTree:Remove(entry)
+	local node = self.index[entry]
+	if not node then return end
+	self.index[entry] = nil
+	self.totalCount = self.totalCount - 1
+
+	local entries = node.entries
+	local n = #entries
+	for i = 1, n do
+		if entries[i] == entry then
+			local xs, ys, positions = node.xs, node.ys, node.positions
+			for j = i, n - 1 do
+				entries[j]   = entries[j+1]
+				positions[j] = positions[j+1]
+				xs[j]        = xs[j+1]
+				ys[j]        = ys[j+1]
+			end
+			entries[n]   = nil
+			positions[n] = nil
+			xs[n]        = nil
+			ys[n]        = nil
+			return
+		end
+	end
+end
+
+---@param entry any
+---@return boolean
+function QuadTree:Contains(entry)
+	return self.index[entry] ~= nil
+end
+
+---@param pos Position
+---@param radius number
+---@param filter? QuadTree_FilterWithDist
+function QuadTree:Count(pos, radius, filter)
+	local px, pz = pos.x, pos.z
+	local dx = self.x - px if dx < 0 then dx = -dx end
+	local dy = self.y - pz if dy < 0 then dy = -dy end
+	local hw, hh = self.halfWidth, self.halfHeight
+	if dx > hw + radius or dy > hh + radius then return 0 end
+	local radiusSq = radius * radius
+	if dx > hw and dy > hh then
+		local ox, oy = dx - hw, dy - hh
+		if ox*ox + oy*oy >= radiusSq then return 0 end
+	end
+
+	local result = 0
+	local xs, ys, entries, positions = self.xs, self.ys, self.entries, self.positions
+	for i = 1, #entries do
+		local ex, ez = xs[i] - px, ys[i] - pz
+		local distSq = ex*ex + ez*ez
+		if distSq < radiusSq then
+			local entry = entries[i]
+			if not filter or filter(entry, distSq, positions[i]) then
+				result = result + 1
+			end
+		end
+	end
+
+	if self.divided then
+		result = result + self.NE:Count(pos, radius, filter)
+			+ self.NW:Count(pos, radius, filter)
+			+ self.SE:Count(pos, radius, filter)
+			+ self.SW:Count(pos, radius, filter)
+	end
+	return result
+end
+
+---@param fn QuadTree_ExecFn
+---@param pos Position
+---@param radius number
+---@return boolean didEarlyExit
+function QuadTree:Query_ForEach(fn, pos, radius)
+	local px, pz = pos.x, pos.z
+	local dx = self.x - px if dx < 0 then dx = -dx end
+	local dy = self.y - pz if dy < 0 then dy = -dy end
+	local hw, hh = self.halfWidth, self.halfHeight
+	if dx > hw + radius or dy > hh + radius then return false end
+	local radiusSq = radius * radius
+	if dx > hw and dy > hh then
+		local ox, oy = dx - hw, dy - hh
+		if ox*ox + oy*oy >= radiusSq then return false end
+	end
+
+	local xs, ys, entries, positions = self.xs, self.ys, self.entries, self.positions
+	for i = 1, #entries do
+		local ex, ez = xs[i] - px, ys[i] - pz
+		if ex*ex + ez*ez < radiusSq then
+			if fn(entries[i], positions[i]) then return true end
+		end
+	end
+
+	if self.divided then
+		if self.NE:Query_ForEach(fn, pos, radius) then return true end
+		if self.NW:Query_ForEach(fn, pos, radius) then return true end
+		if self.SE:Query_ForEach(fn, pos, radius) then return true end
+		if self.SW:Query_ForEach(fn, pos, radius) then return true end
+	end
+	return false
+end
+
+-- Note: It is advised to use Query_ForEach in most circumstances to avoid allocations
+---@param result any[]
+---@param pos Position
+---@param radius number
+---@param filter? QuadTree_FilterWithDist
+function QuadTree:Query(result, pos, radius, filter)
+	local px, pz = pos.x, pos.z
+	local dx = self.x - px if dx < 0 then dx = -dx end
+	local dy = self.y - pz if dy < 0 then dy = -dy end
+	local hw, hh = self.halfWidth, self.halfHeight
+	if dx > hw + radius or dy > hh + radius then return end
+	local radiusSq = radius * radius
+	if dx > hw and dy > hh then
+		local ox, oy = dx - hw, dy - hh
+		if ox*ox + oy*oy >= radiusSq then return end
+	end
+
+	local xs, ys, entries, positions = self.xs, self.ys, self.entries, self.positions
+	local n = #result
+	for i = 1, #entries do
+		local ex, ez = xs[i] - px, ys[i] - pz
+		local distSq = ex*ex + ez*ez
+		if distSq < radiusSq then
+			local entry = entries[i]
+			if not filter or filter(entry, distSq, positions[i]) then
+				n = n + 1
+				result[n] = entry
+			end
+		end
+	end
+
+	if self.divided then
+		self.NE:Query(result, pos, radius, filter)
+		self.NW:Query(result, pos, radius, filter)
+		self.SE:Query(result, pos, radius, filter)
+		self.SW:Query(result, pos, radius, filter)
+	end
+end
+
+---@param pos Position
+---@param radius number
+---@param filter? QuadTree_FilterWithDist
+---@return any?, Position?
+function QuadTree:Any(pos, radius, filter)
+	local px, pz = pos.x, pos.z
+	local dx = self.x - px if dx < 0 then dx = -dx end
+	local dy = self.y - pz if dy < 0 then dy = -dy end
+	local hw, hh = self.halfWidth, self.halfHeight
+	if dx > hw + radius or dy > hh + radius then return end
+	local radiusSq = radius * radius
+	if dx > hw and dy > hh then
+		local ox, oy = dx - hw, dy - hh
+		if ox*ox + oy*oy >= radiusSq then return end
+	end
+
+	local xs, ys, entries, positions = self.xs, self.ys, self.entries, self.positions
+	for i = 1, #entries do
+		local ex, ez = xs[i] - px, ys[i] - pz
+		local distSq = ex*ex + ez*ez
+		if distSq < radiusSq then
+			local entry = entries[i]
+			if not filter or filter(entry, distSq, positions[i]) then
+				return entry, positions[i]
+			end
+		end
+	end
+
+	if self.divided then
+		local e, p
+		e, p = self.NE:Any(pos, radius, filter) if e then return e, p end
+		e, p = self.NW:Any(pos, radius, filter) if e then return e, p end
+		e, p = self.SE:Any(pos, radius, filter) if e then return e, p end
+		e, p = self.SW:Any(pos, radius, filter) if e then return e, p end
+	end
+end
+
+---@param pos Position
+---@param radius? number
+---@param filter? QuadTree_FilterWithDist
+---@return any?, number?, Position
+function QuadTree:Closest(pos, radius, filter)
+	local px, pz = pos.x, pos.z
+	local radiusSq
+	if radius then
+		local dx = self.x - px if dx < 0 then dx = -dx end
+		local dy = self.y - pz if dy < 0 then dy = -dy end
+		local hw, hh = self.halfWidth, self.halfHeight
+		if dx > hw + radius or dy > hh + radius then return nil, radius, zeroPos end
+		radiusSq = radius * radius
+		if dx > hw and dy > hh then
+			local ox, oy = dx - hw, dy - hh
+			if ox*ox + oy*oy >= radiusSq then return nil, radius, zeroPos end
+		end
+	end
+
+	local result, resultPos = nil, nil
+	local xs, ys, entries, positions = self.xs, self.ys, self.entries, self.positions
+	for i = 1, #entries do
+		local ex, ez = xs[i] - px, ys[i] - pz
+		local distSq = ex*ex + ez*ez
+		if not radiusSq or distSq < radiusSq then
+			local entry = entries[i]
+			if not filter or filter(entry, distSq, positions[i]) then
+				radiusSq  = distSq
+				result    = entry
+				resultPos = positions[i]
+			end
+		end
+	end
+	if radiusSq then radius = sqrt(radiusSq) end
+
+	if self.divided then
+		local r, d, p
+		r, d, p = self.NE:Closest(pos, radius, filter) if r then result, radius, resultPos = r, d, p end
+		r, d, p = self.NW:Closest(pos, radius, filter) if r then result, radius, resultPos = r, d, p end
+		r, d, p = self.SE:Closest(pos, radius, filter) if r then result, radius, resultPos = r, d, p end
+		r, d, p = self.SW:Closest(pos, radius, filter) if r then result, radius, resultPos = r, d, p end
+	end
+
+	return result, radius, resultPos or zeroPos
+end
+
+---@deprecated It is not advised to use this function as it collects all entities into a new table, causing a lot of allocations
+---@param result any[]
+---@param filter? QuadTree_Filter
+function QuadTree:GetAll(result, filter)
+	local entries, positions = self.entries, self.positions
+	for i = 1, #entries do
+		if not filter or filter(entries[i], positions[i]) then
+			result[#result+1] = entries[i]
+		end
+	end
+	if self.divided then
+		self.NE:GetAll(result, filter)
+		self.NW:GetAll(result, filter)
+		self.SE:GetAll(result, filter)
+		self.SW:GetAll(result, filter)
+	end
+end
+
+-- It should generally be safe to remove entries using this function as it iterates backwards
+---@param fn QuadTree_ExecFn return true to terminate iteration
+---@return boolean didEarlyExit
+function QuadTree:ForEach(fn)
+	local entries, positions = self.entries, self.positions
+	for i = #entries, 1, -1 do
+		if fn(entries[i], positions[i]) then return true end
+	end
+	if self.divided then
+		if self.NE:ForEach(fn) then return true end
+		if self.NW:ForEach(fn) then return true end
+		if self.SE:ForEach(fn) then return true end
+		if self.SW:ForEach(fn) then return true end
+	end
+	return false
+end

@@ -1,0 +1,20 @@
+
+import("common-scripts/te_commoninit.scar")
+
+Import_UseAbsoluteDir = false
+Import_AbsoluteDir = "E:/_COH3Modding/coh3-advanced-ai/assets/scar/"
+
+TEImport("common-scripts/te_otable.scar")
+TEImport("common-scripts/te_vector.scar")
+TEImport("common-scripts/te_rule.scar")
+TEImport("common-scripts/te_utils.scar")
+
+TEImport("common-scripts/te_abilitymonitor.scar")
+TEImport("common-scripts/te_queuedmovement.scar")
+TEImport('common-scripts/quadtree.scar')
+TEImport('common-scripts/spatialgrid.scar')
+
+TEImport("common-scripts/te_debug.scar")
+
+TEImport("aai/aai_main.scar")
+TEImport("aai/aai_control_settings.scar")

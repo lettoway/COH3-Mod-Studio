@@ -1,0 +1,2867 @@
+-- Combat-safety recorder. A HUD button opens a session; while one is open every unit update
+-- prints its whole safety assessment, so the constants behind it can be retuned from a log.
+-- AAI_CombatLog is the record table while a session is open and nil otherwise, so a closed
+-- session costs one global read per instrumented function.
+--
+-- Rows are `[cbt]<tab>kind<tab>key=value...`:
+--   head  session opened: number, game time, map, the field order inside a `con` tuple, and the
+--         map read (AAI_C.ReadMap): middle passages, choke pressure, the route graph's nodes and
+--         self-loops, built-up, the bridge count
+--   pass  one middle passage the narrowest line across the map crosses: where, how wide, share of
+--         the way, what it counted, and the bridge on it
+--   bridge one bridge: where, share of the way, whether that line crosses it, destroyed at the start,
+--         and down now
+--   bridgeev  with a mark: a bridge fell or was repaired since the last one, and each team's squads
+--         on it then
+--   cfg   per player: team, race, difficulty, personality
+--   par   per player: the safety constants that player's personality resolves to
+--   sqp   per unit, on its first update of the session: that unit's own safety settings
+--   upd   per unit update: the assessment and the decision
+--   con   up to four per update: the contacts the assessment was summed over
+--   dead  a squad that has just died, with the last assessment it made while alive
+--   push  one breakthrough push firing: the odds it went on, and whether it was committed
+--   cast  a snare ability used (AAI_D_Settings.SnareAbilities): who, the munitions left after it,
+--         and how far the nearest enemy vehicle was
+--   fatk  a force-attack or aimed-shot target: picked, or passed over for AAI_C.IsWorthFire alone;
+--         the picker, the target, what AAI_C.IsWorthFire said, and its members' invulnerability
+--         and targeting as the engine reads them; one actor, picker and target every 5 s at most
+--   mp    per military point per refresh, per team: the terms behind where squads are sent
+--   army  per team with each mark: how the army is spread, tasked and locked, and what the
+--         enemy sees of it -- the "sent one by one" reading
+--   form  one formation event: opened, filling, holding, odds, engaged, withdrew, dissolved...
+--   fill  per formation fill pass: candidates seen, joined, and why the rest were refused
+--   det   one detachment event: open, recruit, dispatch, dissolve, done, repulse, notarget, norally
+--   slot  one slot placement in a line: geometry, cover, line of sight, how it was sent
+--   buy   one purchase: what, its cost, its rating and the draw that picked it (weight w of
+--         total tot, the shortlist's cut-off and top rating), whether it was the saved-for choice
+--         and how long the save took, and the player's resources at that moment
+--   save  the economy starts holding resources for a purchase it cannot afford yet, with its draw
+--   drop  a save given up: the hold ran out before the purchase could be afforded
+--   draw  one purchase draw: which list (main, bg, ammo), the shortlist's cut-off, best rating and
+--         weight total, the candidates, what the snare demand read (have, mean, earm, ud, and udo
+--         for an unlock, from the player's own snare squads alone), the pick,
+--         and every candidate as bp:rating, with :worth:mult where it is worth anything to the snare
+--         demand and :at=d1/d2/d3/d4, the rating's gain under each anti-tank shadow variant
+--         (AAI_Snare.variants), where one moves it, with :atf=ratio where a priority function's
+--         ratio is folded into those; both teams' anti-tank under the economy's two
+--         measures and their floor parts (atold, atnew, eatold, eatnew, flr, eflr); every draw for
+--         the first 15 minutes, then one per player and list every 15 s
+--   avoid an avoidance ability seen: whether each AI reacted to it, and how late
+--   shot  the first shell of a watched barrage leaving the gun: when each AI's area goes live
+--         from there, and when its team weapons inside it react
+--   amove one squad's answer to an avoidance area, with the safety it held at the time
+--   mark  heartbeat, so a gap between `upd` rows reads as a stall and not as a closed session
+--   stop  session closed: counts and why
+
+-- Off for ordinary play: the button is never built, so no session can open and every
+-- instrumented function costs one global read. Turn it on to record again.
+local combatLog_enabled = true
+
+local sformat = string.format
+local tconcat = table.concat
+
+local attackersSG = nil
+-- Where the attackers attackersOf listed stand, those inside UnitControl_ShelledRange (past it AAI_C.ThreatPos reads them
+-- as shelling the squad): the threats menCover reads the men's cover against.
+local atkX, atkZ, atkW, atkN = {}, {}, {}, 0
+local mirX, mirZ = {}, {}
+---Who hit a squad in the last two seconds, "id@metres" each, the nearest four: what the fight model is
+---measured against (combat_report.py calibration), grenades and shells included.
+---@param squad Squad
+---@return string?
+local function attackersOf(squad)
+	atkN = 0
+	attackersSG = attackersSG or SGroup_CreateIfNotFound("aai_combatlog_attackers")
+	Squad_GetLastAttackers(squad, attackersSG, 2.0)
+	local n = SGroup_CountSpawned(attackersSG)
+	if n == 0 then return nil end
+	local pos = Squad_GetPosition(squad)
+	local far = AAI_Personality.UnitControl_ShelledRange
+	local parts = {}
+	for i = 1, math.min(n, 4) do
+		local a = SGroup_GetSpawnedSquadAt(attackersSG, i)
+		local ap = Squad_GetPosition(a)
+		local d = World_DistancePointToPoint(ap, pos)
+		parts[i] = sformat("%d@%.0f", Squad_GetID(a), d)
+		if d < far then
+			atkN = atkN + 1
+			atkX[atkN], atkZ[atkN], atkW[atkN] = ap.x, ap.z, 1.0
+		end
+	end
+	return tconcat(parts, ",")
+end
+local floor = math.floor
+local sqrt = math.sqrt
+local mathtype = math.type
+local eps = 0.0001
+
+-- A man on an object's wrong side: under this share of full cover against the attackers, at least the other against
+-- their bearings turned round.
+local WRONG_OPEN, WRONG_COVERED = 0.25, 0.5
+
+---The cover of the men of the squad attackersOf last read, against those attackers: each man's cell as the cover layer
+---reads it (AAI_CoverMap.LayerCell, object cover by the bearing at him) or the ground under him gives it (craters and
+---painted cover, from every side), the better of the two -- Squad_GetCoverLevel is one level for the squad and blind
+---to the side of the object it stands on. The men's mean share of full cover (0 the open, 1 CoverMove_TakenHeavy for
+---all); how many stand on an object's wrong side, on open ground and open to the attackers while the object would
+---cover them from the opposite bearings; and how many were read. Nil without the layer or an attacker in range.
+---@param squad Squad
+---@return number?
+---@return integer?
+---@return integer?
+local function menCover(squad)
+	if atkN == 0 or not AAI_CoverMap or not AAI_CoverMap_Var or not AAI_CoverMap_Var.box then return nil end
+	local P = AAI_Personality
+	local full = 1.0 - P.CoverMove_TakenHeavy
+	local sum, read, wrong = 0.0, 0, 0
+	for i = 0, Squad_AliveCount(squad) - 1 do
+		local p = Entity_GetPosition(Squad_EntityAt(squad, i))
+		local t = AAI_CoverMap.LayerCell(p.x, p.z, atkX, atkZ, atkW, atkN, atkN)
+		if t then
+			local v = TEUtils.GetCoverValue(Terrain_GetCoverType_AsString(p))
+			local g = v >= 2.5 - eps and P.CoverMove_TakenHeavy or v >= 1.5 - eps and P.CoverMove_TakenLight or 1.0
+			sum = sum + math.max(0.0, math.min(1.0, (1.0 - math.min(t, g)) / full))
+			read = read + 1
+			if g >= 1.0 and (1.0 - t) / full < WRONG_OPEN then
+				for k = 1, atkN do mirX[k], mirZ[k] = 2.0 * p.x - atkX[k], 2.0 * p.z - atkZ[k] end
+				local m = AAI_CoverMap.LayerCell(p.x, p.z, mirX, mirZ, atkW, atkN, atkN)
+				if m and (1.0 - m) / full >= WRONG_COVERED then wrong = wrong + 1 end
+			end
+		end
+	end
+	if read == 0 then return nil end
+	return sum / read, wrong, read
+end
+
+local PREFIX = "[cbt]"
+local MARK_INTERVAL = 5.0
+-- The military-point sweep runs every point for a team in one go, on a secondary update stage,
+-- so left alone it would out-print the unit rows several times over. A whole sweep is emitted
+-- at most this often per team: the heat map is what a snapshot is for, and comparing two
+-- complete sweeps is more use than a ragged stream of individual points.
+local MP_INTERVAL = 15.0
+
+--#region record
+
+-- The recorder's own view of human play. A human player's squads never pass through the squad
+-- update, so nothing else records them: they are traced when fighting, snapshotted with every
+-- mark, and remembered here so their deaths are reported like any other.
+local humanRec = { sg = nil }
+
+---A player a person is steering: human and not driven by the AI. Under -dev the AI takes the
+---human slot of a test lobby, so a test run is never mistaken for a played game.
+---@param i integer
+---@return boolean
+local function isHumanPlayer(i)
+	return AAI_IsHuman(World_GetPlayerAt(i)) and not (AAI_Players and AAI_Players[i])
+end
+
+---The AI version driving a player, when it is not this one: its squads never pass through the
+---squad update either, so they are recorded the way a person's are, marked with the version.
+---@param i integer
+---@return string?
+local function otherKind(i)
+	if AAI_Players and AAI_Players[i] then return nil end
+	local kind = AAI_Manager.KindOf(i)
+	if kind == AAI_Kind.Current or not AAI_Manager.Drives(kind, i) then return nil end
+	return AAI_Manager.KindKeys[kind]
+end
+
+---A set-up team weapon's facing and how far it is turned from a point, in degrees; nil when the
+---squad has no set-up weapon.
+---@param squad Squad
+---@param tx number?
+---@param tz number?
+---@return number? fx
+---@return number? fz
+---@return number? degrees off the point
+local function weaponFacing(squad, tx, tz)
+	if not Squad_HasSetupTeamWeapon(squad) then return nil end
+	local e = AAI_D_SyncWeaponEntity(squad)
+	if not e then return nil end
+	local h = Entity_GetHeading(e)
+	if not tx then return h.x, h.z, nil end
+	local p = Entity_GetPosition(e)
+	local dx, dz = tx - p.x, tz - p.z
+	local len = sqrt(dx * dx + dz * dz) * sqrt(h.x * h.x + h.z * h.z)
+	if len < eps then return h.x, h.z, nil end
+	local c = (dx * h.x + dz * h.z) / len
+	if c > 1.0 then c = 1.0 elseif c < -1.0 then c = -1.0 end
+	return h.x, h.z, math.deg(math.acos(c))
+end
+
+---A sniper's camouflage and hold fire, 1 or 0 each; hold fire nil for a squad without the ability.
+---@param squad Squad
+---@return integer camo
+---@return integer? hf
+local function sniperState(squad)
+	local hf = nil
+	if Squad_HasAbility(squad, ABILITY.COMMON.HOLD_FIRE) then
+		hf = Squad_IsDoingAbility(squad, ABILITY.COMMON.HOLD_FIRE) and 1 or 0
+	end
+	return Squad_IsCamouflaged(squad) and 1 or 0, hf
+end
+
+-- Print order. A field absent from a record is skipped, so a row carries only what applied.
+local FIELDS = {
+	-- identity and timing
+	"u", "t", "gap", "kind", "sq", "bp", "p", "team", "x", "z",
+	"lock", "veh", "hp", "alive", "max", "retr", "comb", "atk", "uatk", "bt", "pbc", "nr",
+	-- the seed the assessment starts from, before anything nearby is looked at
+	"seed_rd", "seed_se", "uc", "vc", "usingabil", "pbdec", "btmul", "cmt",
+	-- what was in range
+	"nes", "nee", "nfs", "nfe", "e30", "f30",
+	"ev", "ea", "eat", "eant", "er", "ecq", "eso",
+	"fv", "fa", "fant", "fr", "fcq",
+	-- friendly snare near (pin discount, munitions, distance), the anti-tank it adds as protection,
+	-- and the unit's own snare
+	"fsn", "fsn_off", "own_sn",
+	"ced", "ceid", "cebp", "cfd", "ehist", "eathist", "hqd", "hqmod", "hpl", "hpl2", "costdiff",
+	"eant_bel", "v_atk", "v_atfog", "v_atheld", "v_athard", "v_grpn", "v_sup", "v_dlim", "v_wall", "v_pin", "v_pind",
+	"v_desc", "v_dout", "v_dstay", "v_dwin", "v_dsave", "v_dstake", "v_dttk", "v_dcommit", "eant2", "fa2", "fant2",
+	"spd", "armt", "adiff", "adirsim", "ehqsim", "vpurg", "evhp", "lowrush", "lohp", "lohpbp",
+	-- the base both numbers share, term by term
+	"b_ehqsim", "b_vpurg", "b_adiff", "b_spd", "b_armor", "b_adirsim", "b_hqdist", "b_hist", "base",
+	-- everything added after it; _rd / _se where the two are given different amounts
+	"t_rush", "t_standoff", "t_teamwep", "t_approach", "tw_arc", "t_twhealth", "tw_fire", "tw_face", "tw_offa", "tw_offd", "tw_inarc", "gp_past", "gp_veto", "gp_force", "gp_close", "gp_hurt", "as_arcwalk", "as_offarc", "as_arcmul", "arc_caught", "garr_n", "garr_ok", "garr_q", "garr_fl", "dps_on", "dps_reach", "dps_stand", "gf_s", "gf_gap", "gf_b", "gf_x", "gf_z", "gf_los", "gf_bar", "gf_fr", "gf_held", "gf_near", "gf_rng", "gf_wait", "gf_wait", "tw_stand", "tw_standd", "tw_standf", "hl_stand", "tw_line", "tw_ain", "tw_aout", "tw_shift","tk_slos", "uc_hblk", "uc_slos", "uc_front", "scoot_d", "as_with", "as_hparr", "tw_gunner", "tw_tgt", "tw_frontal", "tw_supp", "tw_hold", "tw_charged", "tw_push", "tw_setup", "pb_hold", "dps_ttd", "t_dpslose", "uc_walk", "uc_reface", "uc_face", "v_hold", "v_infonly", "v_atband", "v_atstatic", "v_atduel", "v_atratio", "v_cohort", "v_keepout", "garr", "garr_v", "garr_h", "garr_f", "garr_d", "garr_fs", "garr_stay", "garr_out", "uc_blocked", "uc_at", "uc_deploy", "tk_sight", "tk_anc", "tk_pair", "tk_space", "tk_comp", "tk_armor", "t_abandon", "rushdom", "rushco", "as_rot",
+	-- anti-tank positioning (aai_atpos.scar): the weapon or hull heading, the nearest set-up friendly anti-tank
+	-- asset and whether the two see each other, a casemate's keep, a spread and the lane plan
+	"hx", "hz", "nn_id", "nn_d", "nn_los", "uc_sv", "uc_band", "uc_reach", "sp_src", "sp_c0", "sp_cr", "sp_sh",
+	"cov_v", "cov_net", "cov_t", "cov_x", "cov_cr", "cov_see", "cov_ag", "cov_lane", "cov_lx", "cov_lz", "cov_fwd", "cov_inc", "uc_vlos", "uc_scr", "cov_sx", "cov_sz", "uc_walkon", "uc_hold",
+	-- a vehicle's superiority standing (friendly snare counted as protection, `v_fsn`) and for a rush
+	"t_atsup", "t_atsupr", "v_fsn", "t_athist", "t_atbold", "t_vehlowhp", "t_notarget", "t_smoke", "t_noarmor",
+	-- enemy snare a vehicle reads, sighted and remembered (what memory adds to the scan), standing and
+	-- rush reach; its own hull's lightness, the anti-tank each read gained, and the all-in's snare term
+	"esn", "esnr", "esnm", "esnmr", "v_snl", "v_snat", "v_snatr", "v_snk", "v_snc", "v_cohsn",
+	"t_hvenemy", "t_health_hp", "t_health_over", "t_health_rd", "t_health_se", "t_contribute", "t_presence", "t_leadhold", "t_rpath", "nearc",
+	-- a weapon the squad stands still to fire: that it has one, how much better it takes this target's
+	-- cover than the rest of the squad, how much of the way to its reach the close-in was held back,
+	-- and whether the move it was given stands and fires on the way
+	"sf", "sf_edge", "sf_hold", "sf_stut",
+	"t_flank_rd", "t_flank_se", "t_underatk",
+	"t_inhold", "t_holdent_rd", "t_holdent_se", "t_suppress", "t_pin", "t_pinalone",
+	"t_closest", "t_twclose", "t_cover",
+	-- the theatre read: what the engagement as a whole said, and what it bought
+	"v_pushable", "th_adv", "th_worth", "th_worthsc", "th_canrush", "th_atok", "th_atseen", "th_surv", "th_dive", "th_diving", "th_abort", "th_stop", "th_tdarm", "t_theatre",
+	-- the baked odds of the fight, what reaches this squad, and the swift-kill credit they earned
+	-- (the closest foe's own time to die, and the fight's squads not retreating), and the hold credit
+	"dps_w", "dps_ttk", "dps_ttd", "dps_rme", "t_dpsswift", "dps_blind", "as_blind", "dps_ttkt", "dps_n", "t_dpshold",
+	-- the exchange (aai_exchange.scar): its stall's weight on the danger read, and the read itself -- the
+	-- odds weight, the pick and its E, the runner-up's E, the assault's edge (and its term), the stall, the
+	-- freed share and the ground, the line read (verdict, metres from the line, members agreeing), the runs,
+	-- what the update's reads were charged, a fight read that was not the squad's own, a read cut by
+	-- Exchange_WorkCeiling and the most one was cut down to fit it (1 spots, 2 squads, 3 step); a pullback
+	-- the line held
+	"t_stall", "ex_nu", "ex_pick", "ex_e", "ex_alt", "ex_as", "as_ex", "ex_stall", "ex_phi", "ex_g",
+	"ex_line", "ex_gap", "ex_agree", "ex_n", "ex_cost", "ex_stale", "ex_cut", "ex_fit", "pb_line", "pb_cov", "pb_pur", "pb_pw", "pb_pn", "pb_ph", "pb_pv", "pb_pf", "pb_led", "pb_lo", "pb_lf", "pb_hloss", "pb_hlvl", "pb_hout", "mb_hout", "hr_s", "hr_hp", "hr_h", "hr_n", "hr_d", "hr_army", "hr_soon", "hr_bar", "hr_seen", "hr_bel", "hr_sc", "hr_wait", "rf_dest", "rf_mode", "rf_c", "rf_hq", "rf_relief", "rf_by", "rf_trip", "rf_eng", "rf_ed", "tk_hav", "pb_go", "gn", "gn_do", "gn_in", "gn_out", "gn_fire",
+	-- strongpoints (aai_covermap.scar, *Strongpoints*): the danger read's stall and help terms and what fed
+	-- them -- the walker's gain, the metres it walks from and stops at, the nearest helper's arrival, the
+	-- squad's time to die, helpers walking -- a cover move's fighting value at its end and where it stood, and
+	-- a pullback's stall spot (metres, value)
+	"t_spstall", "t_sphelp", "sp_g", "sp_d0", "sp_dc", "sp_eta", "sp_life", "sp_hn", "sp_hb", "sp_ha", "sp_f", "sp_f0", "pb_sp", "pb_spf",
+	-- being target-fired: how many are shooting, how fast health is going, and what it bought
+	"tf_atk", "tf_gap", "tf_rate", "tf_focus", "tf_bleed", "t_targeted",
+	-- backing off from a vehicle (AAI_Backoff), both sides in a squad's worth (docs/context/aai.md)
+	"bo_n", "bo_arm", "bo_val", "bo_loss", "bo_rate", "bo_cost", "bo_buy", "bo_no", "bo_nf", "bo_top", "bo_tid", "bo_topv", "bo_stay", "bo_side",
+	"bo_walk", "bo_ans", "bo_sn", "bo_g", "bo_buyg", "bo_costg", "bo_cq", "bo_eng",
+	"forced",
+	-- the result
+	"rd", "se",
+	-- the decision, and the working of whichever consumer read the result
+	"dec", "thr", "margin", "commit",
+	-- how a trip home for health ended on this update: fight, healed or stuck (AAI_C.FHomeTrip),
+	-- and a look at home that saw something healing the squad
+	"uch", "uch_heal",
+	-- a rooting toggle (AAI_C.FRootingToggle): on at the read, wanted, and the switch sent -- on, off,
+	-- or move when AAI_C.BeforeMove switched it off for an order
+	"rt", "rt_w", "rt_cmd",
+	"as_base", "as_incombat", "as_cap", "as_capdet", "as_tgt", "as_tsw", "as_tcost", "as_tcost0", "as_det", "as_q", "as_crowd", "as_rshare", "as_sshare", "as_rush", "as_se", "as_pre",
+	"as_dist", "fs_s", "fs_r", "fs_t", "as_side", "as_farcov", "as_cover", "as_w0", "as_wc", "as_secs", "as_dps", "as_final", "blob", "jnt", "cv", "cv0", "cvmove", "cvt", "cvt0", "cv_arc", "cv_old", "cv_raw", "cv_rawd", "cv_rawsc", "cm_v", "cm_d", "hp_rate", "hp_proj", "t_rushread", "rush_app", "rush_odds", "arc_leave", "arc_exit_d", "arc_exit_c", "arc_exit_sh",
+	-- the movement the decision produced: what was ordered, where, and what the squad was
+	-- already doing, so churn can be read as orders and destination jumps per squad
+	"spr", "cvl", "hasdst", "edx", "edz", "wpn",
+	"cin", "pb", "pbs", "fd", "fwo", "brange", "tkeep", "tgx", "tgz", "dtt", "flk", "mv", "dst0_x", "dst0_z", "dst_x", "dst_z", "sup",
+	-- which side of its cover a cover search's destination and the squad itself stand on (negative:
+	-- the enemy's side), the baked map's cover under the squad, a cover-map walk held back
+	-- because the ground under the squad is a crater the map has not read yet, and the map's own
+	-- facing read of a cover-map walk's lead
+	"cv_face", "cv_face0", "cv_box", "cv_box0", "cm_here", "cm_crater", "cm_face",
+	-- out-of-combat tasking: why the task changed, the point chosen and how random the choice
+	-- was (rank of the pick inside the band, the band's size), the route to it, and what became
+	-- of the task being dropped (its age and how far the squad got)
+	"tk_why", "tk_new", "tk_e", "tk_bp", "tk_w", "tk_best", "tk_band", "tk_n", "tk_rank",
+	"tk_route", "tk_fire", "tk_wf0", "tk_wf", "tk_cache", "tk_d", "tk_cur", "tk_gain", "tk_cap", "tk_off", "tk_cv", "tk_rwp", "tk_rcov",
+	"tk_age", "tk_str", "tk_delib", "tk_bandw", "tk_traf",
+	"tk_capv", "tk_capm", "tk_lone", "tk_capo", "cv_thr", "cv_aoe", "cv_gain", "cv_e0", "cv_e1", "cv_cand", "as_commit", "cv_sh", "cv_dr0", "cv_dr1", "cv_drl", "cv_back", "cv_hold", "cv_men0", "cv_close", "tk_epair", "tk_ahead", "hmg_best", "hmg_cur", "hmg_sw", "hmg_abest", "hmg_tgt", "hmg_arc", "cv_lv0", "cv_lv", "ap_cqc", "ap_exp", "ap_exp0", "ap_n", "ap_w", "as_co", "as_walk", "as_unseen", "cq_over", "as_lift", "cv_bl0", "cv_fl0", "fst", "fst_d", "gs", "tk_crowd", "tk_cross", "as_noat", "as_atpounce",
+	-- the picked point's value before geometry (opening fuel bonus included) and its fuel part
+	"tk_stake", "tk_fuel",
+	-- a capturer's edge spot (AAI_C.CaptureEdge); on arrival, whether the engine sees its player in the
+	-- area and whether Squad_IsCapturing agrees, the fix-up for one that is not, and where it stands in
+	-- the flag's frame (forward, side)
+	"tk_edge", "tk_capcv", "tk_in", "tk_sic", "tk_capin", "tk_near", "cv_rng", "cv_cqc", "cv_walk", "tk_lf", "tk_ls",
+	-- a light vehicle with nothing in reach handed to tasking (vcp_light engageInRange)
+	"v_idlerel",
+	-- the help reading at the picked point, the decision's lowest weight, the point's fight
+	-- reading, a support class's fight pull and quiet fuel lean, a team weapon's centre lean,
+	-- whether a team weapon was tasked without the capturer slot, and the share of the leans kept on a
+	-- point another squad of ours was taking
+	"tk_help", "tk_min", "tk_fight", "tk_fpull", "tk_quiet", "tk_lean", "tk_nocap", "tk_lsh", "tk_lead", "tk_pc", "tk_pcr", "tk_pcd", "tk_pcp", "hl_lead",
+	-- the stand on the ground round the spot (AAI_C.CoarseStand): its score, its approach's exposed metres, the blocks
+	-- read, whether the near lead was kept, its metres from the spot; the straight walk's exposure, the kept way's and
+	-- which it was (AAI_C.TaskWay: a dogleg by its signed offset, a route by 0 its own and 1.. an alternative); the picked
+	-- point's ground read (AAI_C.PointStandZ)
+	"tk_cs", "tk_cse", "tk_csb", "tk_csk", "tk_csd", "tk_rx", "tk_rxa", "tk_ralt", "tk_stz",
+	-- the walk's way (AAI_C.TaskWay): 0 straight, 1 a dogleg, 2 a route; the contact read it avoids passing; the read at
+	-- the stand
+	"tk_way", "tk_wex", "tk_we",
+	-- a snare squad's spread nudge on the picked point, and what it read there: friendly snare
+	-- cover, believed enemy armour and an unguarded team weapon
+	"tk_sn", "tk_sncv", "tk_snarm", "tk_sngd",
+	-- a point the team holds: the picked point's defence need and the worth it added; a draw of
+	-- the current task (kept), and what the squad's own mass took off its current task's read
+	"tk_need", "tk_def", "tk_same", "tk_self", "tk_like",
+	-- staying on a held point (AAI_C.KeepDefence): the current point's need without the squad and the
+	-- stay weight it added; at a capture, that need and the hold it set (seconds), and a screen sent
+	-- ahead of the flag; an engineer request's keep price
+	"tk_kneed", "tk_kstay", "tk_hneed", "tk_hold", "tk_scr", "ec_pr",
+	-- a defender the capture dispatcher sent to a held point (Capture_DefendShare): its point's need without it
+	"tk_dneed",
+	-- the walk's direction (Tasking_WalkLean): the pick's term, its metres ahead and across the squad's
+	-- HQ-to-enemy axis, and the current task's term in the keep test
+	"tk_walk", "tk_wfwd", "tk_wlat", "tk_cwalk",
+	-- a capture on the way (Tasking_EnRoute*): the share of the best point's weight the pick took and that
+	-- point; the fight-follow multiplier on the pick (Tasking_FightFollow*)
+	"tk_er", "tk_erb", "tk_fol",
+	-- a point's retreat window read on the pick (Tasking_Window*); the player's main effort's multiplier on it, and the
+	-- share of the effort's pull kept by a squad drawn inward from its lane (Director_EffortLaneCut)
+	"tk_win", "tk_eff", "tk_elc",
+	-- the picked point's and the squad's lateral share, positive on the player's own side (AAI_C.LateralSide); the lane's
+	-- and the flank lean's multipliers on the pick
+	"tk_lat", "tk_slat", "tk_lane", "tk_flk",
+	-- a fight's capturer that charged and gave its circle up (Capture_Fight*)
+	"fcap_rel",
+	-- a lone enemy squad (Stall_*): the pick's answer cut and flanking lean; a squad across its way home, the
+	-- enemy squad and how far it stands from its spot
+	"tk_stall", "tk_sflk", "sc_id", "sc_d",
+	-- friendly line squads past the point a squad waits by (tk_why=front when that moved it on), and
+	-- how far off its hold facing a vehicle stood when it was turned (degrees)
+	"tk_past", "vface",
+	-- the detachment layer's answer for this squad, when it was offered: the detachment that
+	-- took it, or why none did, and the price its walk counted at (AAI_Tasking.RecruitPrice)
+	"dt_id", "dt_why", "dt_role", "dt_route", "dt_str", "dt_pr",
+	-- how much more than its length its walk counted against the recruit limit (Tasking_RecruitRouteScale)
+	"dt_rs",
+	-- a team weapon's screen (AAI_C.GunScreen): the share its friends could screen, the friends, the enemy infantry
+	"tw_scr", "tw_scrf", "tw_scre",
+	-- going to help (aai_help.scar), when a friendly fight was in reach: fights in reach, why the
+	-- squad could not go, what it was doing and gave up, the bar, the best fight's gain and value;
+	-- that fight's friend, whose it is (h a person's, a/g/v an AI squad's infantry, team weapon,
+	-- vehicle), how even, its health, alone, helpers already, the walk and the fight's expected
+	-- length, the share of it still on at arrival, the arc metres on the way; whether it went; a
+	-- helper's state, how its help ended, a re-aim, and a contact flip skipped while walking in
+	"hl_n", "hl_no", "hl_st", "hl_pl", "hl_thr", "hl_g", "hl_v", "hl_fr", "hl_k", "hl_x", "hl_hp",
+	"hl_al", "hl_mu", "hl_w", "hl_fs", "hl_arr", "hl_arc", "hl_go", "hl_state", "hl_end", "hl_re",
+	-- that fight's spot: metres nearer the line between the HQs than the squad (AAI_C.LateralOffset), and the squad's
+	-- lateral share
+	"hl_in", "hl_lat",
+	"wi_skip",
+	-- the minesweeper (AAI_C.Minesweeper): on at the read, and the switch sent
+	"sweep", "sweep_cmd",
+	-- a held point's call for defenders (Help_DefendCall, hl_k = d): calls in reach, the point's need, its
+	-- defence worth, and the squads its believed attack counts
+	"hl_nc", "hl_dn", "hl_dw", "hl_dwant",
+	"hl_fm", "hl_fn", "hl_fpl", "hl_fsh", "hl_fage", "hl_frd", "hl_fdt", "hl_fbt", "hl_fgw", "tk_front", "pb_comp", "hl_bage", "hl_bat", -- a formation's member: formation, members, whole plan, share in place, age, readiness; the fight's detour and the others' ask; what the line's push readiness multiplied the plan by; the picked point's reading of a person's front; metres to the company a pullback bent toward; a gun's battle age, and a gun taking over its battle's fight
+	"cd_base", "cd_mult", "cd_hq", "cd_friend", "cd_armor", "cd_dist", "cd_rush", "cd_approach", "pb_gun",
+	"cd_setupwell", "cd_final",
+	"uc_ev", "uc_setup", "uc_armor", "uc_armorpass", "uc_setupwell",
+	-- why a team weapon did or did not settle where it stands
+	"uc_targact", "uc_resetup", "uc_angthr", "uc_thr", "uc_atk", "uc_win", "uc_wout", "uc_adopt", "uc_maxdist", "uc_ced", "uc_stale", "uc_crowded", "uc_crowd",
+	"v_dmult", "v_cistart", "v_cimax", "v_rushthr", "v_cipct", "v_cidist", "v_hretr",
+	"v_hardat", "v_rev", "v_revhq", "v_rthr", "v_rushre", "v_rfix", "v_rdx", "v_rdz", "v_rre", "held", "v_meet", "v_chase", "v_engage", "ec_asg", "ec_tgt", "flk_arc", "arc_exp", "hmg_flank", "hmg_exit", "hmg_co", "hmg_wide", "hmg_hold", "hmg_sc", "hmg_slot", "hmg_att", "hmg_rnd", "hmg_drw", "gp", "tw_stay", "tw_go", "tw_escape", "tw_nade", "tw_close", "tw_rr",
+	-- a tank destroyer's stance (AAI_C.TDRead / TDMove): how well an enemy vehicle is in sight, the one it stands
+	-- against, its distance, the exchange at the destroyer's reach and where they stand, the share of the way it
+	-- advances, its standoff, what it did, and whether the enemy sees it; a dive's open window (AAI_C.DiveWindow),
+	-- the answer it read, the vehicle it was taken against, a rush driven at that vehicle and how far short of it it stops
+	"td_loc", "td_tgt", "td_d", "td_odds", "td_here", "td_poke", "td_so", "td_st", "td_vis", "d_open", "d_resp", "dv_tgt", "v_daim", "v_dstop",
+	-- what the vehicle a destroyer stands against is worth to it (AAI_C.TDPrize), what it does to the destroyer in reference-gun
+	-- equivalents, its health, the vehicles in sight it chose from, and the worth taken off its retreat demand
+	"td_prz", "td_thr", "td_thp", "td_nc", "t_tdprize",
+	-- the AntiTank floor a vehicle weighed at its own multiplier; how little can hurt it, the close-in read that took it, and the anti-tank where it would go
+	"v_atflr", "v_soft", "v_cread", "v_cdat",
+	-- a pressing vehicle's depth (AAI_Pos.Press): the depth, its value, gain and loss, which it was (0 where it stood), its
+	-- timed swap's seconds left, the infantry, guns and vehicles read, the swap's worth over its bar, and a cast wanted
+	"ps_d", "ps_v", "ps_g", "ps_l", "ps_k", "ps_sw", "ps_nt", "ps_ng", "ps_nv", "ps_pw", "ps_pb", "ps_cast",
+	-- what closing on the best enemy squad in sight stands to win and lose (AAI_C.Opportunity)
+	"o_n", "o_tgt", "o_d", "o_dc", "o_rate", "o_frate", "o_lam", "o_dealt", "o_thp", "o_gain", "o_fire", "o_taken",
+	"o_risk", "o_hulls", "o_cost", "o_net", "o_bel", "o_belh",
+	"v_rthr", "v_reng", "v_rpt", "v_rptc", "v_rptn", "v_rpts", "v_dwell", "v_spot", "v_spotc", "v_blind",
+	"v_spotad", "v_arcd", "v_arcr", "v_offarc",
+	-- structures counted down in the contact read by what the squad and they can do to each other
+	-- (AAI_C.StructureShare), and the lowest share among them
+	"byp", "bypm", "byp_walk",
+	-- remembered machine guns against the hull: the chosen spot's cost of their arcs, and how far a move toward the enemy
+	-- was let go before their arcs stopped it (AAI_Tasking.HMGArcAllowed)
+	"v_spotmg", "v_mgedge",
+	-- the room a vehicle's chosen spot has from what blocks a vehicle (AAI_CoverMap.VehicleRoom), metres
+	"v_spotcl",
+	"v_raid", "v_rbar", "v_rabort", "v_rgun", "v_rmode", "v_rang", "v_rdist", "v_rside",
+	-- the snare table's read for a vehicle (AAI_Snare.Threat / Decide): believed snares in reach, what they
+	-- and their small arms take over the exposure, the health it can lose; metres outside the nearest ring it
+	-- keeps, negative inside
+	"v_snn", "v_snloss", "v_snroom", "v_snedge", "v_snfire",
+	-- an anti-tank gun's hunt (AAI_C.ATHunt): what it did, the bar, and the best spot's vehicle,
+	-- distance to it, walk, score, exposure, candidates and sightline tests
+	"uc_hunt", "uc_hbar", "uc_hv", "uc_hd", "uc_hw", "uc_hs", "uc_hx", "uc_hn", "uc_hlos",
+	-- the closest enemy the team sees (beside `ced`, every enemy in reach), and a gun's set-up that
+	-- deployed on its own spot or in place of a walk that went nowhere
+	"ceds", "uc_onspot", "uc_inplace", "los_n", "los_1", "los_2", "los_x", "los_g1", "los_g2", "los_g2d", "los_g2b", "los_gd", "uc_scap", "fm_spull", "tk_spull", "bo_bp", "bo_d", "bo_r", "bo_tg", "bo_gun", "bo_vid", "bo_mem", "bo_q", "bo_rel", "bo_src", "tk_call", "bo_hold", "bo_ring", "bo_wcv", "fl_bp", "fl_d", "fl_r", "fl_st", "fl_age", "fl_ring", "fl_wcv", "fl_hold", "bo_cover", "bo_cvloss", "bo_cvd", "bo_cvq", "hp_mrate", "hp_hzn", "t_rexp", "tk_bon", "hl_bo", "hl_fire", "as_bo", "ah", "ah_cov", "ah_crowd", "ah_tg", "ah_ex", "ah_sp", "ah_army", "ah_bh", "flk_sp", "di_d", "di_walk", "di_gd", "di_rv", "di_s", "di_arc", "di_gvis", "di_vid", "di_gun", "di_gr", "di_pk", "cov", "cov_d", "cov_g", "cov_c",
+	-- retreating enemies (aai_retreat.scar): the nearest one seen and its distance; a chase read -- its net,
+	-- the retreater's loss it adds, the fire on the others and what they put on the squad (worth), hard
+	-- dangers, the believed enemy beyond, a capture or building given up, a vehicle's anti-tank risk, the walk, the distance, the others priced, the
+	-- hitpoints standing and chasing deal and the friends' share, the run's angle off the squad, a chase
+	-- ended at Chase_MaxWalk, a chase stopped because the read no longer paid for it; a lean read -- the target's chance of retreating over the hold, its health and
+	-- loss, the others priced, the turn taken, the best-priced turn whether taken or not with its gain, cost
+	-- and net over the straight close-in, every turn's net over it (turn:net), and the waypoints of a walk
+	-- round the target
+	"rt_id", "rt_d", "ch_v", "ch_r", "ch_o", "ch_x", "ch_dg", "ch_u", "ch_left", "ch_at", "ch_w", "ch_d", "ch_n",
+	"ch_s", "ch_c", "ch_f", "ch_ang", "ch_max", "ch_end", "rl_p", "rl_hp", "rl_loss", "rl_n", "rl_t", "rl_tt", "rl_g", "rl_c",
+	"rl_net", "rl_all", "rl_arc",
+	-- transports (aai_control.scar, AAI_C.TransportUnloadCheck): a rider's carrier and why it stays (1 fires
+	-- from it, 2 carried) or the carrier it walks to; a carrier's riders, those firing from it, those with a
+	-- drop bonus ready, the drop score, the boldness term, its stillness and a move it held back (1 advance,
+	-- 2 close-in), standing for a boarding rider, riders kept through a poke, the self-manning's outcome and
+	-- an unload's reason, the demand it holds its ground under for its riders and its soft share (anti-tank about,
+	-- AAI_C.TransportSoftShare); a drop rider's bonus term and the walk of a remount; the seconds a ride offer saved
+	-- a squad setting off, the walk to a fire-port seat a pullback took instead, and the metres left of a
+	-- carrier's drive taking its riders where they were going
+	"tp_in", "tp_stay", "tp_walk", "tp_n", "tp_fire", "tp_drop", "tp_dsc", "tp_bold", "tp_still", "tp_hold",
+	"tp_wait", "tp_poke", "tp_man", "tp_why", "tp_ag", "tp_remount", "tp_ride", "tp_shelter", "tp_carry", "tp_hmar",
+	"tp_soft",
+	-- a sniper (aai_sniper.scar): its own decision (stay, walk, kite, angle, cover, counter, exit, free); the keep
+	-- pressure, being caught, the way home cut and the enemy sniper threat where it stands, the nearest believed
+	-- enemy sniper's distance and whether it is seen now (1), only read from a hit (2) or remembered (0); the exit
+	-- read and its health term; camouflaged, its cover level, the best shot from its stand, how long it has been
+	-- firing from there (share of Sniper_RevealTime), friends screening it, the share of the pressure the best
+	-- stand nearby sheds; the stand's score, the best cell's score and place, cells looked at and sightline tests;
+	-- hold fire on, its read, a switch sent, its state found unreadable (left alone); the enemy sniper it was set
+	-- on; an ability cast from the stand
+	"sn_dec", "sn_g", "sn_c", "sn_p", "sn_h", "sn_hd", "sn_hs", "sn_ex", "sn_hurt", "sn_camo", "sn_cov", "sn_shot",
+	"sn_rev", "sn_scr", "sn_esc", "sn_stay", "sn_best", "sn_bx", "sn_bz", "sn_n", "sn_los", "sn_hf", "sn_hfw",
+	"sn_hfc", "sn_hfb", "sn_tgt", "sn_act",
+	-- the host mod's own readouts, through AAI_CombatLog_ExtraValues when it defines one
+	"ff", "ab",
+	"ok", "cost",
+}
+
+-- Every half second, every infantry squad in a fight: combat runs faster than the update
+-- cadence, and a fight is read from these rather than from the decisions alone.
+local TRACE_INTERVAL = 0.5
+local traceSG = nil
+
+-- One contact of the AssessDanger sums, in this order. Enemy squads fill every slot; the other
+-- three sides leave empty the ones their loop never computes.
+local CON_LAYOUT = "id,bp,d,see,mult,amult,atmult,rng,spd,hp,st,wb,wa,wat,wr,ws,wcq,wso"
+
+local rec = { __skipsave = true }
+
+-- Contacts are held apart from the record: they are lists, and the record is cleared by
+-- walking FIELDS.
+local con = { e = {n = 0}, E = {n = 0}, f = {n = 0}, F = {n = 0} }
+local CON_SIDES = { "e", "E", "f", "F" }
+
+-- Squads and entities are numbered separately and their ids can collide, so they are tracked
+-- apart; only the squad tables feed the death rows.
+local lastSeen = {}      -- squad id -> game time of its previous logged update
+local lastSeenEnt = {}   -- entity id, same
+-- Thinning: a plain row (no decision, no task change) prints only AAI_CombatLog_RowEvery
+-- seconds after the unit's last printed row; 0 or nil prints every row. Set from the console
+-- before the session starts, like AAI_CombatLog_TraceEvery for the half-second fight trace.
+local lastEmit = {}      -- squad id -> game time of its last printed row
+local lastEmitEnt = {}   -- entity id, same
+local curId, curIsSquad = 0, true
+local seenSquads = {}    -- squad id -> true once its `sqp` row has been printed
+local seenEnts = {}      -- entity id, same
+-- The last assessment each squad made while alive, so its death row can say what it believed
+-- and not merely when it happened.
+local lastRec = {}
+local reported = {}      -- squad id -> true once its death has been printed
+local deaths = 0
+local updates = 0
+local rows = 0
+-- Per team: when the next sweep may print, and the game time of the one being printed now.
+local mpNext = {0.0, 0.0}
+local mpSweep = {-1.0, -1.0}
+local unitCount = 0
+local startTime = 0.0
+local lastMark = 0.0
+-- squad id -> where and when its current task was given, so the row that drops the task can
+-- say how long it stood and how far the squad got. Recorder-side: nothing in the AI carries it.
+local taskStart = {}
+-- The standing formation states print at most this often per line and state; transitions
+-- always print.
+local FORM_INTERVAL = 5.0
+local formNext = {}
+local formFill = {}
+-- Draw rows: every draw until DRAW_ALL_UNTIL, then one per player and list every DRAW_EVERY.
+local DRAW_ALL_UNTIL = 900.0
+local DRAW_EVERY = 15.0
+local drawNext = {}   -- list -> player index -> game time from which the next row may print
+local drawParts = {}
+local drawATParts = {}
+-- fatk rows: a picker names the same target on update after update, so one actor, picker,
+-- event and target prints at most this often.
+local FATK_INTERVAL = 5.0
+local fatkLast = {}
+-- True out of combat, false in combat, nil outside AAI_C.FForceAttack.
+local fatkList = nil
+local fatkCount = { n = 0, inv = 0, a = 0, m = 0, x = 0, av = 0 }
+-- A squad with no friendly squad inside this is counted as alone on the `army` row.
+local ARMY_ALONE_DIST = 30.0
+
+-- Created in OnInit, never at file scope: a load restores the saved session, and clobbering it
+-- here would let an interrupted recording go unannounced.
+
+-- Cleared on load on purpose -- `rec` is this file's own table, and a restored one is stale.
+---@type table|nil the live record while a session is open
+AAI_CombatLog = nil
+
+---True between Begin and End. An action callback can re-enter AAI_C.UpdateSquad from inside an
+---update, and that inner update must not overwrite the record its caller is still filling.
+AAI_CombatLog_Open = false
+
+---Thinning, set from the console before `AAI_CombatLog_SessionStart`: a squad's row at most
+---every `RowEvery` seconds (0 is every update), a trace pass every `TraceEvery` seconds.
+AAI_CombatLog_RowEvery = 0.0
+AAI_CombatLog_TraceEvery = TRACE_INTERVAL
+
+---@param v any
+---@return string
+local function num(v)
+	local t = type(v)
+	if t == "string" then return v end
+	if t == "boolean" then return v and "1" or "0" end
+	if mathtype(v) == "integer" then return sformat("%d", v) end
+	-- An id that reached us as a float still has to print as one number, not as 1e+06.
+	if v == floor(v) and (v >= 1e6 or v <= -1e6) then return sformat("%.0f", v) end
+	return sformat("%.6g", v)
+end
+
+---@param k string
+---@param v any
+---@return string?
+local function kv(k, v)
+	if v == nil then return nil end
+	return k .. "=" .. num(v)
+end
+
+local lineParts = {}
+
+---@param kind string
+---@vararg string? already formatted `key=value` pairs; nils are dropped
+local function line(kind, ...)
+	lineParts[1] = PREFIX
+	lineParts[2] = kind
+	local n = 2
+	for i = 1, select('#', ...) do
+		local v = select(i, ...)
+		if v then
+			n = n + 1
+			lineParts[n] = v
+		end
+	end
+	for i = #lineParts, n + 1, -1 do lineParts[i] = nil end
+	rows = rows + 1
+	print(tconcat(lineParts, "\t"))
+end
+
+--#endregion record
+
+--#region econ
+
+-- The economy snapshot, in every game and with or without a recording: what a purchase's rating
+-- reads -- both teams' weight totals, every player's resources, units, buildings and upgrades -- so
+-- ratings can be worked out offline from ordinary games, humans included. Rows are
+-- `[econ]<tab>kind<tab>key=value...`: `head` once per load, then per snapshot a `team` row each and
+-- a `player` row each. Printed only; nothing here reaches the simulation.
+local ECON_PREFIX = "[econ]"
+local econHeadDone = false
+local econKeys = {}
+
+---`name:n` for each name a count table holds above zero, in name order (the same on every machine).
+---@param counts table<string, integer>?
+---@return string?
+local function econCounts(counts)
+	if not counts then return nil end
+	local n = 0
+	for name, c in pairs(counts) do
+		if c > 0 then
+			n = n + 1
+			econKeys[n] = name
+		end
+	end
+	for i = #econKeys, n + 1, -1 do econKeys[i] = nil end
+	if n == 0 then return nil end
+	table.sort(econKeys)
+	for i = 1, n do econKeys[i] = econKeys[i] .. ":" .. num(counts[econKeys[i]]) end
+	return tconcat(econKeys, ",")
+end
+
+---A player's completed upgrades by name, in name order.
+---@param player Player
+---@return string?
+local function econUpgrades(player)
+	local ok, done = pcall(Player_GetCompletedUpgrades, player)
+	if not ok or type(done) ~= "table" then return nil end
+	local n = 0
+	for path in pairs(done) do
+		n = n + 1
+		econKeys[n] = tostring(path):match("([^\\/]+)$") or tostring(path)
+	end
+	for i = #econKeys, n + 1, -1 do econKeys[i] = nil end
+	if n == 0 then return nil end
+	table.sort(econKeys)
+	return tconcat(econKeys, ",")
+end
+
+---@param kind string
+---@vararg string?
+local function econLine(kind, ...)
+	lineParts[1] = ECON_PREFIX
+	lineParts[2] = kind
+	local n = 2
+	for i = 1, select('#', ...) do
+		local v = select(i, ...)
+		if v then
+			n = n + 1
+			lineParts[n] = v
+		end
+	end
+	for i = #lineParts, n + 1, -1 do lineParts[i] = nil end
+	print(tconcat(lineParts, "\t"))
+end
+
+-- A candidate's towing multiplier, after class/ETA adjustments, before personality tag modifiers. Draw/buy rows retain
+-- the final priority and cutoff. Rate-limit by player and blueprint, independently of recording.
+local towPurchaseNext = {}
+function AAI_CombatLog_TowPurchase(player, purchase, rating, pressure, floor, count, mult)
+	local interval = AAI_D_Settings.EconLog_Interval
+	if not interval or interval <= 0.0 then return end
+	local t, index = World_GetGameTime(), World_GetPlayerIndex(player)
+	local name = BP_GetName(purchase.pbg)
+	local key = index .. ":" .. name
+	if t < (towPurchaseNext[key] or 0.0) then return end
+	towPurchaseNext[key] = t + interval
+	econLine("tow", kv("t", t), kv("p", index), kv("team", TEUtils.TeamIndex(player)),
+		kv("bp", name), kv("kind", purchase.towKind), kv("depth", purchase.towDepth or 0),
+		kv("count", count), kv("pressure", pressure), kv("floor", floor), kv("raw", rating),
+		kv("mult", mult), kv("adjusted", rating * mult), kv("mp", Player_GetResource(player, RT_Manpower)),
+		kv("fu", Player_GetResource(player, RT_Fuel)))
+end
+
+---One economy snapshot (AAI_D_Update_DataSwitch calls it every AAI_D_Settings.EconLog_Interval).
+function AAI_CombatLog_Econ()
+	local t = World_GetGameTime()
+	local count = World_GetPlayerCount()
+	local W = AAI_D_WeightType
+	if not econHeadDone then
+		econHeadDone = true
+		for k = 1, W.Count do econKeys[k] = AAI_D_WeightTypeToString(k) end
+		for k = #econKeys, W.Count + 1, -1 do econKeys[k] = nil end
+		econLine("head", kv("t", t), kv("map", sformat("%.0fx%.0f", World_GetWidth(), World_GetLength())),
+			kv("players", count), kv("types", tconcat(econKeys, ",")))
+	end
+	local totals = AAI_D_Var.TeamTotalWeights
+	for team = 1, 2 do
+		local w = totals and totals[team]
+		if w then
+			for k = 1, W.Count do econKeys[k] = num(w[k] or 0.0) end
+			for k = #econKeys, W.Count + 1, -1 do econKeys[k] = nil end
+			econLine("team", kv("t", t), kv("team", team), kv("w", tconcat(econKeys, ",")),
+				kv("flr", AAI_Snare and AAI_Snare.TeamFloor(team)))
+		end
+	end
+	local ledger = AAI_D_Var.Ledger or {}
+	for i = 1, count do
+		local player = World_GetPlayerAt(i)
+		local led = ledger[World_GetPlayerIndex(player)]
+		econLine("player", kv("t", t), kv("p", i), kv("team", TEUtils.TeamIndex(player)),
+			kv("lost", led and led.lost or 0.0), kv("kill", led and led.killed or 0.0),
+			kv("lmp", led and led.lmp or 0.0), kv("lfu", led and led.lfu or 0.0), kv("lmu", led and led.lmu or 0.0),
+			kv("kmp", led and led.kmp or 0.0), kv("kfu", led and led.kfu or 0.0), kv("kmu", led and led.kmu or 0.0),
+			kv("stress", AAI_C and AAI_C.GetStress and AAI_C.GetStress(i) or nil),
+			kv("race", Player_GetRaceName(player)), kv("ai", AAI_Players and AAI_Players[i] or false),
+			kv("human", AAI_IsHuman(player)),
+			kv("aik", AAI_Players and AAI_Players[i] and "Current" or otherKind(i) or (isHumanPlayer(i) and "Human" or nil)),
+			kv("mp", Player_GetResource(player, RT_Manpower)), kv("mu", Player_GetResource(player, RT_Munition)),
+			kv("fu", Player_GetResource(player, RT_Fuel)),
+			kv("rmp", Player_GetResourceRate(player, RT_Manpower)), kv("rmu", Player_GetResourceRate(player, RT_Munition)),
+			kv("rfu", Player_GetResourceRate(player, RT_Fuel)),
+			kv("pop", Player_GetCurrentPopulation(player, CT_Personnel)), kv("cap", Player_GetMaxPopulation(player, CT_Personnel)),
+			kv("sq", econCounts(AAI_D_Var.SBPCountCur and AAI_D_Var.SBPCountCur[i])),
+			kv("en", econCounts(AAI_D_Var.EBPCountCur and AAI_D_Var.EBPCountCur[i])),
+			kv("up", econUpgrades(player)))
+	end
+end
+
+--#endregion econ
+
+--#region session
+
+-- Constants the assessment reads. Dumped per player because AAI_Personality resolves through
+-- that player's personality, so one name is not one number across both sides.
+local PARAMS = {
+	"RetreatTactic_BaseSafety", "RetreatTactic_VehicleBaseSafety",
+	"RetreatTactic_InfantryHitpointBase", "RetreatTactic_InfantryHitpointOverBaseMod",
+	"RetreatTactic_TeamWeaponMod", "RetreatTactic_VehicleHealthDeltaMod",
+	"RetreatTactic_ATVehicleNoTargetMod", "RetreatTactic_VehicleLowHPEnemyVehicleMod",
+	"RetreatTactic_LowHPEnemyHighValueEnemyMod", "RetreatTactic_VehicleLowHPEnemyHighValueVehicleMod",
+	"RetreatTactic_LowHPEnemyCostDiffMod", "RetreatTactic_LowHPEnemyCostDiffMax",
+	"RetreatTactic_CannotSeeMult", "RetreatTactic_LowHealthEnemyRushableMod",
+	"RetreatTactic_InHoldMod", "RetreatTactic_HealthMod", "RetreatTactic_HealthModVehicle",
+	"RetreatTactic_HealthModExp", "RetreatTactic_ClosestEnemyMod", "RetreatTactic_CoverDiffMod",
+	"RetreatTactic_HistoryMod", "RetreatTactic_ATHistoryMod",
+	"VehicleControl_ATBeliefMode", "VehicleControl_ATBeliefSpan", "VehicleControl_ATBeliefSoftSpan", "VehicleControl_ATFogShare",
+	"VehicleControl_ATBeliefFrontShare", "VehicleControl_ATBoldMod",
+	"RetreatTactic_ArmyDifferentialMod", "RetreatTactic_ArmyDifferentialExp",
+	"RetreatTactic_RushableMod", "RetreatTactic_StandoffMod", "RetreatTactic_StandoffNear", "RetreatTactic_StandoffFull",
+	"RetreatTactic_ArmorThreatMult", "RetreatTactic_SpeedThreatMult", "RetreatTactic_LowVPMod",
+	"RetreatTactic_NotInRangeMod", "RetreatTactic_NotInRangeFalloffToZero",
+	"RetreatTactic_SpeedRangeMult",
+	"PullBack_MarginMinDistance", "Backoff_CloseQuarters",
+	"Theatre_DiveMinHealth", "Theatre_DiveSpreadRadius", "Theatre_TDDiveArmorFull",
+	"VehicleGroup_Radius", "VehicleGroup_DiveExp", "VehicleGroup_SupportRef", "VehicleGroup_SupportExp",
+	"Dive_CommitMode", "Dive_CommitDemandCap", "Dive_EscapeReach", "Dive_EscapeSpeedShare", "Dive_EscapeTurn", "Dive_StayBias", "Dive_Horizon", "Dive_PullCooldown", "Dive_StakeFloor",
+	"Theatre_DiveCohortMax", "Theatre_DivePendingMax", "Theatre_DiveAllInCohort",
+	"UnitControl_KeepSetupDistance", "UnitControl_SetupSpreadRadius",
+	"UnitControl_SetupSpreadStep", "UnitControl_SetupSpreadTries",
+	"UnitControl_CloseQuartersDanger", "UnitControl_SetupStaleTime",
+	"UnitControl_CrowdAllowance", "UnitControl_CrowdAllowanceInCombat",
+	"UnitControl_SetupStaleArmorBelief", "UnitControl_SetupLaneLength", "UnitControl_SetupLaneSteps",
+	"TargetFire_Window", "TargetFire_FreeAttackers", "TargetFire_PerAttacker",
+	"TargetFire_RateMod", "TargetFire_RateMax", "TargetFire_Mod", "TargetFire_SafetyEvalShare",
+	"Breakthrough_TeamWeaponRangeMargin", "Breakthrough_TeamWeaponMinStandoff",
+	"Breakthrough_TeamWeaponSightCheck", "Breakthrough_TeamWeaponSightRadius",
+	"Breakthrough_LineSpacing", "Breakthrough_LineMaxAngle",
+	"MilitaryPoint_AwayFromCenter", "MilitaryPoint_AwayFromCenterAggro",
+	"MilitaryPoint_AvoidPOIRadius", "MilitaryPoint_AvoidPOIMod",
+	"MilitaryPoint_AvoidPOIMax", "MilitaryPoint_AvoidPOIAggroFloor",
+	"MilitaryPoint_LineAllowance", "MilitaryPoint_LineMod", "MilitaryPoint_LineMax",
+	"MilitaryPoint_LineAggroFloor", "MilitaryPoint_LineMinUnits",
+	"MilitaryPoint_LineArmorFade",
+	"MilitaryPoint_PathAttractorScale", "MilitaryPoint_PathAttractorWindow",
+	"MilitaryPoint_PathPenaltyScale", "MilitaryPoint_PathSearchCost",
+	"MilitaryPoint_PathCachedCost", "MilitaryPoint_PathNodeCost", "MilitaryPoint_WeighCost",
+	"Theatre_Mod", "Theatre_ModDive", "Theatre_SafetyEvalShare",
+	"Theatre_CommitFloor", "Theatre_CommitFull",
+	"Theatre_CommitFloorDive", "Theatre_CommitFullDive",
+	"Theatre_WorthMin", "Theatre_WorthFull",
+	"Theatre_DiveAdvantage", "Theatre_DiveDuration",
+	"Pullback_RecentPullbackThreatDecrease", "Pullback_RecentPullbackCounterDecreasePeriod",
+	"Pullback_RecentPullbackCounterIncreasePeriod",
+	"Pullback_HQProximityRadius", "Pullback_HQProximityDangerReduction",
+	"PullBack_Timer", "PullBack_Distance", "PullBack_InCombatDistanceThreshold",
+	"Assault_DefaultThreshold", "Assault_AssaultTroopThreshold", "Assault_SafetyScale", "Assault_InCombatSafetyMod",
+	"Assault_CoverMod", "Assault_DistToCoverMod", "Assault_DefaultCloseInDistance",
+	"Assault_DefaultUnblobCloseInDistanceIncrease",
+	"Assault_DefaultUnblobCloseInDistanceDecreasePerSquad",
+	"Assault_NoActionTime", "Assault_DefaultTimer",
+	"Assault_JointRadius", "Assault_JointMinNearby", "Assault_JointDuration", "Assault_JointBravery",
+	"Assault_RushShareFloor", "Assault_RushShareMod", "Assault_SupportShareMod",
+	"Assault_DestRadius", "Assault_RushShareNeutral", "Assault_CQWantFull", "Assault_CloseInCrowdMod",
+	"Assault_TargetCandidates", "Assault_TargetLethalMetres", "Assault_TargetCQMetres", "Assault_TargetKeepFactor",
+	"Assault_TargetKeepSlack", "Assault_DetourMinDist", "Assault_DetourKeep",
+	"Breakthrough_SafetyMod", "Breakthrough_VehicleSafetyMod",
+	"Breakthrough_CommitPopcap", "Breakthrough_CommitMinSquads",
+	"Breakthrough_CommitRelation", "Breakthrough_CommitBravery",
+	"Breakthrough_BaseThreshold", "Breakthrough_MinThreshold",
+	"Breakthrough_PatienceDelay", "Breakthrough_PatienceReductionPerSecond",
+	"Breakthrough_PatienceLowRushBonus", "Breakthrough_PatienceRushShareFull",
+	"SightDurationLinger", "SightDurationExtraLinger", "SightFogMult",
+	"Economy_ATDemandMax", "Economy_ATDemandMin", "Economy_ATPerEnemyArmor",
+	"NearbyRadius", "NearbyInCombatRadius", "NearbyRadiusDistExp", "NearbyInCombatMaxIdleTime",
+	"ClosestEnemyDistanceReductionWithDestinationToEnemyDirectionSimilarity",
+	"InCombatDuration", "UnitControl_HQModifierDistanceThreshold",
+	"CoverSearch_Radius", "CoverSearch_RadiusMin",
+	"CoverMove_MinGain", "CoverMove_FireTime", "CoverMove_MovingFire", "CoverMove_SideCost", "CoverMove_RangeSoft", "CoverMove_PathTurns",
+	"CoverMove_WalkDanger", "CoverBox_LayerLightMen", "CoverMove_RangeFire", "CoverBox_Layer", "CoverMove_ShotLines",
+	"Tasking_RouteStepClear", "Tasking_RouteStepContact", "Tasking_RouteContactNear", "Tasking_RouteContactFar",
+	"RetreatTactic_PullbackInsteadMargin", "Formation_MinVehicleArmorWeight",
+	"CombatUnitControl_UnblobRadius", "CombatUnitControl_UnblobCount",
+	"CombatUnitControl_CoverTimer",
+	"AcceptableMoveRadius", "MovePosDistSq",
+	"DPS_RangeEdge", "DPS_FightReadReset",
+	"Exchange_Cover", "Exchange_MoveMin", "Exchange_AssaultWeight", "Exchange_StallHoldWeight",
+	"Exchange_StallLeaveWeight", "Exchange_StallReplaces", "Exchange_Cap", "Exchange_Horizon", "Exchange_Tail",
+	"Exchange_FreedBase", "Exchange_FreedTurn", "Exchange_FreedGround", "Exchange_FreedCredit",
+	"Exchange_OddsMin", "Exchange_OddsMax", "Exchange_UnseenShare", "Exchange_BreakHealth", "Exchange_Spots",
+	"Exchange_WorkCeiling", "Exchange_ReadsPerCall",
+	"Line_Read", "Line_BackMin", "Line_FrontMin", "Line_LoneMargin", "Line_Agree", "Line_Hold",
+}
+
+---@param index AAI_PersonalityIndex?
+---@return string
+local function personalityName(index)
+	if not index then return "none" end
+	for name, v in pairs(AAI_PersonalityIndex) do
+		if v == index then return name end
+	end
+	return tostring(index)
+end
+
+local paramParts = {}
+
+local function printPlayers()
+	local prev = AAI_C_Settings_CurPlayer
+	for i = 1, World_GetPlayerCount() do
+		local player = World_GetPlayerAt(i)
+		line("cfg",
+			kv("p", i),
+			kv("team", TEUtils.TeamIndex(player)),
+			kv("race", Player_GetRaceName(player)),
+			kv("ai", AAI_Players and AAI_Players[i] or false),
+			kv("human", AAI_IsHuman(player)),
+			kv("diff", AAI_C and AAI_C.GetDifficulty and AAI_C.GetDifficulty(i)),
+			kv("lobby", AIDifficulty and AIDifficulty[i]),
+			kv("pers", personalityName(AAI_PlayerPersonality and AAI_PlayerPersonality[i])))
+
+		AAI_C_Settings_CurPlayer = i
+		local n = 0
+		for j = 1, #PARAMS do
+			local name = PARAMS[j]
+			local v = AAI_Personality[name]
+			if type(v) == "number" then
+				n = n + 1
+				paramParts[n] = name .. "=" .. num(v)
+			elseif type(v) == "boolean" then
+				n = n + 1
+				paramParts[n] = name .. "=" .. (v and "1" or "0")
+			end
+		end
+		for j = #paramParts, n + 1, -1 do paramParts[j] = nil end
+		rows = rows + 1
+		print(sformat("%s\tpar\tp=%d\t%s", PREFIX, i, tconcat(paramParts, "\t")))
+	end
+	AAI_C_Settings_CurPlayer = prev
+end
+
+---@return string? the scenario's name, if the win condition can ask for it
+local function mapName()
+	if type(getmapname) ~= "function" then return nil end
+	local ok, name = pcall(getmapname)
+	if not ok or type(name) ~= "string" or name == "" then return nil end
+	return (name:gsub("[\t\r\n]", " "))
+end
+
+-- Per bridge of the map read, whether it was down at the last mark; nil for one not yet read.
+local bridgeDown = {}
+
+---Whether a bridge of the map read is down: the engine exposes a destroyed bridge only as
+---invulnerable. Nil for a read from before the ids were kept, or a bridge no longer valid.
+---@param b table
+---@return boolean?, Entity?
+local function bridgeState(b)
+	if not b.id or not Entity_IsValid(b.id) then return nil, nil end
+	local e = Entity_FromID(b.id)
+	return Entity_IsInvulnerable(e), e
+end
+
+---The map read's middle passages and bridges (AAI_C.ReadMap), one row each.
+---@param map table?
+local function printMap(map)
+	for k in pairs(bridgeDown) do bridgeDown[k] = nil end
+	if not map then return end
+	local cuts, bridges = map.cuts or {}, map.bridges or {}
+	for i = 1, #cuts do
+		local c = cuts[i]
+		line("pass", kv("i", i), kv("x", c.x), kv("z", c.z), kv("w", c.w), kv("s", c.s), kv("c", c.c),
+			kv("n", c.n), kv("br", c.br))
+	end
+	for i = 1, #bridges do
+		local b = bridges[i]
+		local down = bridgeState(b)
+		bridgeDown[i] = down
+		line("bridge", kv("i", i), kv("x", b.x), kv("z", b.z), kv("s", b.s), kv("cut", b.cut),
+			kv("dead", b.dead), kv("down", down))
+	end
+end
+
+---A row for each bridge that fell or was repaired since the last mark, with each team's squads
+---within its radius then.
+---@param t number
+local function bridgeRows(t)
+	local map = AAI_C_Var and AAI_C_Var.map
+	local bridges = map and map.bridges
+	if not bridges then return end
+	for i = 1, #bridges do
+		local b = bridges[i]
+		local down, e = bridgeState(b)
+		local was = bridgeDown[i]
+		bridgeDown[i] = down
+		if e and was ~= nil and down ~= was then
+			local on = { 0, 0 }
+			local sg = SGroup_CreateIfNotFound("aai_combatlog_bridge")
+			for team = 1, 2 do
+				local first = AAI_FirstPlayers and AAI_FirstPlayers[team]
+				if first then
+					World_GetSquadsNearPoint(first, sg, Entity_GetPosition(e), Entity_GetRadius(e), OT_Ally)
+					on[team] = SGroup_CountSpawned(sg)
+				end
+			end
+			line("bridgeev", kv("t", t), kv("i", i), kv("x", b.x), kv("z", b.z),
+				kv("ev", down and "fell" or "repaired"), kv("on1", on[1]), kv("on2", on[2]))
+		end
+	end
+end
+
+function AAI_CombatLog_SessionStart()
+	if not combatLog_enabled or not AAI_CombatLog_Session or AAI_CombatLog_Session.open then return end
+	AAI_CombatLog_Open = false
+	AAI_CombatLog_Session.open = true
+	AAI_CombatLog_Session.number = AAI_CombatLog_Session.number + 1
+	updates, rows, unitCount = 0, 0, 0
+	-- A new session prints a full sweep at once rather than waiting out the old interval.
+	mpNext[1], mpNext[2] = 0.0, 0.0
+	mpSweep[1], mpSweep[2] = -1.0, -1.0
+	startTime = World_GetGameTime()
+	lastMark = startTime
+	deaths = 0
+	for k in pairs(lastSeen) do lastSeen[k] = nil end
+	for k in pairs(lastSeenEnt) do lastSeenEnt[k] = nil end
+	for k in pairs(seenSquads) do seenSquads[k] = nil end
+	for k in pairs(seenEnts) do seenEnts[k] = nil end
+	for k in pairs(lastRec) do lastRec[k] = nil end
+	for k in pairs(reported) do reported[k] = nil end
+	for k in pairs(taskStart) do taskStart[k] = nil end
+	for k in pairs(formNext) do formNext[k] = nil end
+	for k in pairs(formFill) do formFill[k] = nil end
+	for k in pairs(drawNext) do drawNext[k] = nil end
+	for k in pairs(fatkLast) do fatkLast[k] = nil end
+
+	print(sformat("%s\t=== COMBAT LOG START #%d  t=%.2f ===",
+		PREFIX, AAI_CombatLog_Session.number, startTime))
+	local map = AAI_C_Var and AAI_C_Var.map
+	line("head",
+		kv("session", AAI_CombatLog_Session.number),
+		kv("t", startTime),
+		kv("map", sformat("%.0fx%.0f", World_GetWidth(), World_GetLength())),
+		kv("mapname", mapName()),
+		kv("passages", map and map.passages), kv("flow", map and map.flow), kv("choke", map and map.choke),
+		kv("capped", map and map.capped), kv("searches", map and map.searches),
+		kv("nodes", map and map.nodes), kv("loops", map and map.loops),
+		kv("urban", map and map.urban), kv("garrisons", map and map.garrisons),
+		kv("front", map and map.front), kv("buildings", map and map.buildings),
+		kv("bridges", AAI_D_Var and AAI_D_Var.QT_Bridges and AAI_D_Var.QT_Bridges.totalCount),
+		kv("con", CON_LAYOUT))
+	printPlayers()
+	printMap(map)
+
+	-- Both, on purpose: the event is immediate and names the killer, and the sweep catches a
+	-- squad that leaves the world without one, so a death is never simply missing.
+	Rule_AddGlobalEvent(AAI_CombatLog_OnSquadKilled, GE_SquadKilled)
+	Rule_Add(AAI_CombatLog_DeathSweep)
+	Rule_AddInterval(AAI_CombatLog_Trace, AAI_CombatLog_TraceEvery)
+
+	AAI_CombatLog = rec
+	-- State set before the recorder was armed would otherwise never show: each team's posture
+	-- and opening phase, each player's lane.
+	if AAI_Tasking and AAI_Tasking.Posture then
+		for team = 1, 2 do
+			local posture = AAI_Tasking.Posture(team)
+			AAI_CombatLog_Detachment(team, "posture", nil, nil, "from", posture, "to", posture,
+				"share", AAI_Tasking.Share(team), "early", AAI_Tasking.Early(team) and 1 or 0)
+		end
+	end
+	if AAI_C and AAI_C.LaneSigns then
+		for p, sign in pairs(AAI_C.LaneSigns) do
+			AAI_CombatLog_Detachment(TEUtils.TeamIndex(World_GetPlayerAt(p)), "lane", nil, nil, "p", p, "sign", sign)
+		end
+	end
+end
+
+---@param reason string
+function AAI_CombatLog_SessionStop(reason)
+	if not AAI_CombatLog_Session or not AAI_CombatLog_Session.open then return end
+	AAI_CombatLog = nil
+	AAI_CombatLog_Session.open = false
+	if Rule_Exists(AAI_CombatLog_DeathSweep) then Rule_Remove(AAI_CombatLog_DeathSweep) end
+	if Rule_Exists(AAI_CombatLog_Trace) then Rule_Remove(AAI_CombatLog_Trace) end
+	Rule_RemoveGlobalEvent(AAI_CombatLog_OnSquadKilled)
+	local t = World_GetGameTime()
+	-- Routes between military points are cut once and reused for the match, so `pf_miss` is
+	-- roughly how many A* searches the whole game paid for and `pf_hit` how many it skipped;
+	-- `pf_fill` routes were found while the match loaded, outside both (AAI_C.FillMilPtPathCache).
+	local pfHit, pfMiss, pfSrc, pfLen, pfLenMax, pfFill = AAI_C.GetMilPtPathCacheStats()
+	line("stop",
+		kv("session", AAI_CombatLog_Session.number),
+		kv("t", t),
+		kv("dur", t - startTime),
+		kv("updates", updates),
+		kv("units", unitCount),
+		kv("deaths", deaths),
+		kv("rows", rows),
+		kv("pf_hit", pfHit), kv("pf_miss", pfMiss), kv("pf_src", pfSrc),
+		kv("pf_len", pfLen), kv("pf_lenmax", pfLenMax), kv("pf_fill", pfFill),
+		-- The cover map's bake: when it started, how long the terrain took, how many cells and
+		-- entities, and how many entity passes completed.
+		kv("cm_start", AAI_CoverMap_Var and AAI_CoverMap_Var.started),
+		kv("cm_ready", AAI_CoverMap_Var and AAI_CoverMap_Var.ready and AAI_CoverMap_Var.ready - (AAI_CoverMap_Var.started or 0.0)),
+		kv("cm_cells", AAI_CoverMap_Var and AAI_CoverMap_Var.grid and AAI_CoverMap_Var.grid.nx * AAI_CoverMap_Var.grid.nz),
+		kv("cm_ents", AAI_CoverMap_Var and AAI_CoverMap_Var.entityCount),
+		kv("cm_passes", AAI_CoverMap_Var and AAI_CoverMap_Var.passes),
+		kv("reason", reason))
+	print(sformat("%s\t=== COMBAT LOG STOP #%d  t=%.2f  %.1fs  %d updates  %d units  %d deaths  reason=%s ===",
+		PREFIX, AAI_CombatLog_Session.number, t, t - startTime, updates, unitCount, deaths, reason))
+end
+
+--#endregion session
+
+--#region hooks called from aai_control.scar
+
+---Open a record before the update body runs, so every field it writes lands on a record that
+---already knows when and to whom it belongs.
+---@param id SquadID | EntityID
+---@param isSquad boolean
+function AAI_CombatLog_Begin(id, isSquad)
+	for i = 1, #FIELDS do rec[FIELDS[i]] = nil end
+	con.e.n, con.E.n, con.f.n, con.F.n = 0, 0, 0, 0
+	local t = World_GetGameTime()
+	updates = updates + 1
+	AAI_CombatLog_Open = true
+	rec.u = updates
+	rec.t = t
+	local seen = isSquad and lastSeen or lastSeenEnt
+	local prev = seen[id]
+	if prev then rec.gap = t - prev end
+	seen[id] = t
+	curId, curIsSquad = id, isSquad
+end
+
+---One nearby unit as AssessDanger weighed it: everything the sums consumed, so a distExp or
+---falloff change can be replayed against a log.
+---@param side string "e" enemy squad, "E" enemy entity, "f" friendly squad, "F" friendly entity
+function AAI_CombatLog_Contact(side, id, bp, d, see, mult, amult, atmult, rng, spd, hp, st, wb, wa, wat, wr, ws, wcq, wso)
+	local list = con[side]
+	local n = list.n + 1
+	list.n = n
+	list[n] = sformat("%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s",
+		num(id), bp or "", d and num(d) or "", see and num(see) or "",
+		mult and num(mult) or "", amult and num(amult) or "", atmult and num(atmult) or "",
+		rng and num(rng) or "", spd and num(spd) or "", hp and num(hp) or "", st or "",
+		wb and num(wb) or "", wa and num(wa) or "", wat and num(wat) or "", wr and num(wr) or "",
+		ws and num(ws) or "", wcq and num(wcq) or "", wso and num(wso) or "")
+end
+
+---The unit's own settings, once per unit per session: they explain what the personality
+---constants cannot.
+---@param unitInfo AAI_UnitInfo
+function AAI_CombatLog_Unit(unitInfo)
+	local id = unitInfo.id
+	local seen = unitInfo.type == ST_SQUAD and seenSquads or seenEnts
+	if seen[id] then return end
+	seen[id] = true
+	unitCount = unitCount + 1
+
+	-- Only a squad carries the three settings, and several of them are per-squad functions:
+	-- the log wants the number they produce here, which is the number the decision reads.
+	local squadInfo = unitInfo.type == ST_SQUAD and unitInfo --[[@as AAI_SquadInfo]] or nil
+	local uc, vc, cuc, ucBase, pbT, pbTc, asT
+	if squadInfo then
+		uc, vc, cuc = squadInfo.ucSetting, squadInfo.vcSetting, squadInfo.cucSetting
+		ucBase = uc and uc.baseSafety
+		if type(ucBase) == "function" then ucBase = ucBase(squadInfo) end
+		pbT = cuc and cuc.pullbackThreshold
+		if type(pbT) == "function" then pbT = pbT(squadInfo) end
+		pbTc = cuc and cuc.pullbackThresholdInCombat
+		if type(pbTc) == "function" then pbTc = pbTc(squadInfo) end
+		asT = cuc and cuc.assaultSafety and cuc.assaultSafety(squadInfo) * AAI_Personality.Assault_SafetyScale
+	end
+
+	line("sqp",
+		kv("t", World_GetGameTime()),
+		kv("sq", id),
+		kv("bp", unitInfo.bpName),
+		kv("nr", unitInfo.nearbyRadius),
+		-- AAI's own Armor weight, which the formation now gates vehicles on. Squads only:
+		-- entity ids live in their own space and would index someone else's weights.
+		kv("d_armor", unitInfo.type == ST_SQUAD and AAI_D_Var.SquadWeightsCur[id]
+			and AAI_D_Var.SquadWeightsCur[id][AAI_D_WeightType.Armor] or nil),
+		kv("nric", unitInfo.nearbyInCombatRadius),
+		kv("cuc_pb", pbT), kv("cuc_pbic", pbTc),
+		kv("cuc_pbdist", cuc and cuc.pullbackInCombatDistanceThreshold),
+		kv("cuc_assault", asT), kv("cuc_closein", cuc and cuc.closeInDistance),
+		kv("uc_base", ucBase), kv("uc_abil", uc and uc.usingAbilitySafety),
+		kv("uc_mainmult", uc and uc.mainDangerAssessmentMult),
+		kv("uc_friendsafe", uc and uc.friendlyForceSafety),
+		kv("uc_at", uc and uc.antiTankSafety),
+		kv("uc_setup", uc and uc.setup), kv("uc_setupwell", uc and uc.setupWellSafety),
+		kv("uc_dstart", uc and uc.distance_Threat_Start),
+		kv("uc_dnear", uc and uc.distance_Threat_Nearby),
+		kv("uc_ddanger", uc and uc.distance_Threat_DangerIncrease),
+		kv("uc_dretreat", uc and uc.distance_Retreat),
+		kv("uc_fullpb", uc and uc.fullPullbackThreshold),
+		kv("uc_fullpbic", uc and uc.fullPullbackThreshold_inCombat),
+		kv("uc_fullpbd", uc and uc.fullPullbackThreshold_distThreshold),
+		kv("uc_pbdec", uc and uc.recentPullbackThreatDecrease),
+		kv("uc_tarmor", uc and uc.targetsArmor),
+		kv("uc_tarmor_thr", uc and uc.targetsArmor_Threshold),
+		kv("uc_tarmor_mult", uc and uc.targetsArmor_ArmorMultiplier),
+		kv("uc_tarmor_fsafe", uc and uc.targetsArmor_FriendlyForceSafetyWithoutArmor),
+		kv("uc_tarmor_inc", uc and uc.targetsArmor_SafetyIncrease),
+		kv("uc_distexp", uc and uc.distExp),
+		kv("vc_custom", vc ~= nil and vc ~= AAI_C_VehicleSetting),
+		kv("vc_base", vc and vc.baseSafety), kv("vc_abil", vc and vc.usingAbilitySafety),
+		kv("vc_noarmor", vc and vc.canTargetInfantry_noArmorSafetyReduction),
+		kv("vc_targinf", vc and vc.canTargetInfantry),
+		kv("vc_minretr", vc and vc.minRetreatDanger),
+		kv("vc_pbdec", vc and vc.recentPullbackThreatDecrease),
+		kv("vc_atmult", vc and vc.enemyAntiTankValueMult),
+		kv("vc_atexp", vc and vc.enemyAntiTankValueExp),
+		kv("vc_lowhp", vc and vc.lowHealthThreshold),
+		kv("vc_lowhpic", vc and vc.lowHealthThresholdInCombat),
+		kv("vc_cistart", vc and vc.closeInStartThreshold),
+		kv("vc_cimax", vc and vc.closeInMaxThreshold),
+		kv("vc_ciexp", vc and vc.closeInScalingExp),
+		kv("vc_cidist", vc and vc.closeInStartingDistance),
+		kv("vc_cimin", vc and vc.closeInMinDistance),
+		kv("vc_cimove", vc and vc.closeInMoveDistanceThreshold),
+		kv("vc_rushthr", vc and vc.rushBehindDangerMultThreshold),
+		kv("vc_edist", vc and vc.enemyDistanceToRetreat),
+		kv("vc_distexp", vc and vc.distExp))
+end
+
+local recParts = {}
+local conParts = {}
+
+---Close the record and print it: one `upd` row, then one `con` row per populated side.
+---@param cost number
+---@param updated boolean
+function AAI_CombatLog_End(cost, updated)
+	AAI_CombatLog_Open = false
+	rec.cost = cost
+	rec.ok = updated
+	if rec.dec == nil then rec.dec = "none" end
+	if rec.kind == 'sq' and AAI_CombatLog_ExtraValues then
+		rec.ff, rec.ab = AAI_CombatLog_ExtraValues(rec.sq)
+	end
+	-- Tasking: the row that drops a task says how long it stood and how far the squad got from
+	-- where it was given. `none` with a start on file is a task that combat or a retreat took
+	-- away between two out-of-combat looks, which is the other way a task ends.
+	if rec.kind == 'sq' then
+		local why = rec.tk_why
+		local s = taskStart[rec.sq]
+		if s and why and why ~= "keep" then
+			rec.tk_age = rec.t - s.t
+			local dx, dz = rec.x - s.x, rec.z - s.z
+			rec.tk_str = sqrt(dx * dx + dz * dz)
+			if why == "none" then taskStart[rec.sq] = nil end
+		end
+		if rec.tk_new then
+			taskStart[rec.sq] = { t = rec.t, x = rec.x, z = rec.z, e = rec.tk_e }
+		end
+	end
+
+	local every = AAI_CombatLog_RowEvery
+	if every > 0.0 then
+		local emit = curIsSquad and lastEmit or lastEmitEnt
+		local plain = rec.dec == "none" and not rec.tk_new and (rec.tk_why == nil or rec.tk_why == "keep")
+		local last = emit[curId]
+		if plain and last and rec.t - last < every then return end
+		emit[curId] = rec.t
+	end
+
+	recParts[1] = PREFIX
+	recParts[2] = "upd"
+	local n = 2
+	for i = 1, #FIELDS do
+		local k = FIELDS[i]
+		local v = rec[k]
+		if v ~= nil then
+			n = n + 1
+			recParts[n] = k .. "=" .. num(v)
+		end
+	end
+	for i = #recParts, n + 1, -1 do recParts[i] = nil end
+	rows = rows + 1
+	print(tconcat(recParts, "\t"))
+
+	-- Kept so a death row can say what the squad believed on its last look at the world.
+	local sq = rec.kind == 'sq' and rec.sq
+	if sq then
+		local snap = lastRec[sq]
+		if not snap then
+			snap = {}
+			lastRec[sq] = snap
+		end
+		snap.u, snap.t = rec.u, rec.t
+		snap.se, snap.rd = rec.se, rec.rd
+		snap.hp, snap.alive = rec.hp, rec.alive
+		snap.dec, snap.lock, snap.comb = rec.dec, rec.lock, rec.comb
+		snap.ced, snap.cebp = rec.ced, rec.cebp
+		snap.x, snap.z, snap.bp = rec.x, rec.z, rec.bp
+		snap.ev, snap.fv = rec.ev, rec.fv
+	end
+
+	local u, t, sq = num(rec.u), num(rec.t), rec.sq and num(rec.sq) or ""
+	for s = 1, #CON_SIDES do
+		local side = CON_SIDES[s]
+		local list = con[side]
+		if list.n > 0 then
+			for i = 1, list.n do conParts[i] = list[i] end
+			for i = #conParts, list.n + 1, -1 do conParts[i] = nil end
+			rows = rows + 1
+			print(sformat("%s\tcon\tu=%s\tt=%s\tsq=%s\tside=%s\tn=%d\tc=%s",
+				PREFIX, u, t, sq, side, list.n, tconcat(conParts, "|")))
+		end
+	end
+end
+
+---One flank swing: who was sent round which target, to which bearing, and what it found there.
+---@param squadID SquadID
+---@param targetID SquadID
+---@param bandDeg number
+---@param bx number
+---@param bz number
+---@param dest Position
+---@param walk number
+---@param coverValue number
+function AAI_CombatLog_Swing(squadID, targetID, bandDeg, bx, bz, dest, walk, coverValue, kind)
+	line("swing",
+		kv("t", World_GetGameTime()), kv("sq", squadID), kv("tgt", targetID), kv("kind", kind),
+		kv("band", bandDeg), kv("bx", bx), kv("bz", bz),
+		kv("dx", dest.x), kv("dz", dest.z), kv("walk", walk), kv("cv", coverValue))
+end
+
+---One fast stop (AAI_C_FastStep): which squad, why (1 point-blank, 2 already in cover, 3 the fight distance), the
+---nearest enemy, how far it had walked and was still to go, the cover it stopped in, the cover its walk was going to
+---and, where walking on was priced (AAI_C.FastWalkOn), its exchange over stopping's.
+---@param squadID SquadID
+---@param why integer
+---@param enemyDist number?
+---@param walked number
+---@param left number
+---@param level number
+---@param destCover number
+---@param ratio number?
+function AAI_CombatLog_FastStop(squadID, why, enemyDist, walked, left, level, destCover, ratio)
+	line("fstop",
+		kv("t", World_GetGameTime()), kv("sq", squadID), kv("why", why), kv("ed", enemyDist),
+		kv("walked", walked), kv("left", left), kv("lv", level), kv("dlv", destCover), kv("wo", ratio))
+end
+
+---A walk the fast stop would have ended for a near enemy that walks on to its cover instead (AAI_C.FastWalkOn), once a
+---walk: why it would have stopped (1 point-blank, 3 the fight distance), the nearest enemy, the metres left, the cover
+---there, walking on's exchange over stopping's, and the squads other than the nearest hitting it.
+---@param squadID SquadID
+---@param why integer
+---@param enemyDist number
+---@param left number
+---@param destCover number
+---@param ratio number?
+---@param others integer
+function AAI_CombatLog_FastWalkOn(squadID, why, enemyDist, left, destCover, ratio, others)
+	line("fwalk",
+		kv("t", World_GetGameTime()), kv("sq", squadID), kv("why", why), kv("ed", enemyDist), kv("left", left),
+		kv("dlv", destCover), kv("wo", ratio), kv("n", others))
+end
+
+---The half-second trace of every infantry squad, team weapon and vehicle in a fight. Team
+---weapons are flagged `tw` with their set-up state; indirect fire is left out, it is never in
+---the fight it shoots at.
+function AAI_CombatLog_Trace()
+	if not AAI_CombatLog then return end
+	local t = World_GetGameTime()
+	local window = AAI_Personality.InCombatDuration
+	if not traceSG then traceSG = SGroup_CreateIfNotFound("aai_combatlog_trace") end
+	AAI_C.ForEachSquadInfo(function(squadInfo)
+		local squad = squadInfo.squad
+		if not Squad_IsValid(squadInfo.squadID) then return end
+		local uc = squadInfo.ucSetting
+		if uc and uc.indirect then return end
+		local veh = TEUtils.IsSquadVehicle(squad)
+		local atk = Squad_IsAttacking(squad, window)
+		local uatk = Squad_IsUnderAttack(squad, window)
+		if not atk and not uatk then return end
+		local pos = Squad_GetPosition(squad)
+		local tgt, tgd
+		SGroup_Clear(traceSG)
+		Squad_GetAttackTargets(squad, traceSG)
+		if SGroup_CountSpawned(traceSG) > 0 then
+			local target = SGroup_GetSpawnedSquadAt(traceSG, 1)
+			tgt = Squad_GetID(target)
+			tgd = World_DistancePointToPoint(pos, Squad_GetPosition(target))
+		end
+		local hasdst = Squad_HasDestination(squad)
+		local edx, edz
+		if hasdst then
+			local d = Squad_GetDestination(squad)
+			edx, edz = d.x, d.z
+		end
+		local ff, ab
+		if AAI_CombatLog_ExtraValues then ff, ab = AAI_CombatLog_ExtraValues(squadInfo.squadID) end
+		-- A weapon it has to stand still to fire: which, whether the engine says its carrier is firing
+		-- (read through the reload too, which is what says whether that reading can be trusted), and
+		-- the walk's own state -- standing to fire or not, stops made, volleys seen.
+		local sf = squadInfo.stopFire and squadInfo.stopFire[1]
+		local sfa
+		if sf and Entity_IsValid(sf.carrier) then sfa = Entity_IsAttacking(Entity_FromID(sf.carrier), 0.5) end
+		local st = QueuedMovement_GetStutter(squadInfo.squadID)
+		local fx, fz, fa
+		if uc and tgt then
+			local tp = Squad_GetPosition(SGroup_GetSpawnedSquadAt(traceSG, 1))
+			fx, fz, fa = weaponFacing(squad, tp.x, tp.z)
+		end
+		-- A sniper's camouflage and hold fire, the two things its stand is chosen for.
+		local camo, hf = nil, nil
+		if uc and uc.sniper then camo, hf = sniperState(squad) end
+		local atkr = attackersOf(squad)
+		local alive = Squad_AliveCount(squad)
+		local cvm, cvw, cvn = menCover(squad)
+		line("trc",
+			kv("t", t), kv("sq", squadInfo.squadID),
+			kv("team", TEUtils.TeamIndex(Squad_GetPlayerOwner(squad))),
+			kv("veh", veh and 1 or nil),
+			kv("tw", uc and 1 or nil),
+			kv("setup", uc and Squad_HasSetupTeamWeapon(squad) or nil),
+			kv("x", pos.x), kv("z", pos.z),
+			kv("hx", veh and Squad_GetHeading(squad).x or nil), kv("hz", veh and Squad_GetHeading(squad).z or nil),
+			kv("hp", Squad_GetHealthPercentage(squad, true)), kv("alive", alive),
+			kv("cvl", Squad_GetCoverLevel(squad)),
+			kv("cvm", cvm), kv("cvw", cvw), kv("cvn", cvn ~= alive and cvn or nil),
+			kv("pin", Squad_IsPinned(squad)), kv("supp", Squad_IsSuppressed(squad)), kv("inb", Squad_IsInHoldEntity(squad) and 1 or nil),
+			kv("tp_in", Squad_IsInHoldSquad(squad) and Squad_GetID(Squad_GetHoldSquad(squad)) or nil),
+			kv("tp_n", veh and (squadInfo.tpN or 0) > 0 and squadInfo.tpN or nil),
+			kv("atkr", atkr),
+			kv("mov", Squad_IsMoving(squad)), kv("hasdst", hasdst), kv("edx", edx), kv("edz", edz),
+			kv("atk", atk), kv("uatk", uatk), kv("tgt", tgt), kv("tgd", tgd),
+			kv("lock", AAI_LockStatusToString(squadInfo.lockStatus)),
+			kv("ff", ff), kv("ab", ab), kv("fx", fx), kv("fz", fz), kv("fa", fa),
+			kv("camo", camo), kv("hf", hf),
+			kv("sfw", sf and sf.name or nil), kv("sfa", sfa),
+			kv("stut", st and st.phase or nil), kv("sfs", st and st.stands or nil), kv("sfh", st and st.shots or nil),
+			kv("sfp", st and st.phase == 1 and st.pre or nil))
+	end)
+	-- The people playing: the same row for each of their squads that is fighting, marked human.
+	humanRec.sg = humanRec.sg or SGroup_CreateIfNotFound("aai_combatlog_human")
+	for i = 1, World_GetPlayerCount() do
+		local other = otherKind(i)
+		if other or isHumanPlayer(i) then
+			local player = World_GetPlayerAt(i)
+			local team = TEUtils.TeamIndex(player)
+			SGroup_Clear(humanRec.sg)
+			local all = Player_GetSquads(player)
+			SGroup_AddGroup(humanRec.sg, all)
+			for j = 1, SGroup_CountSpawned(humanRec.sg) do
+				local squad = SGroup_GetSpawnedSquadAt(humanRec.sg, j)
+				local atk = Squad_IsAttacking(squad, window)
+				local uatk = Squad_IsUnderAttack(squad, window)
+				if atk or uatk then
+					local id = Squad_GetID(squad)
+					local pos = Squad_GetPosition(squad)
+					local tgt, tgd, fx, fz, fa
+					SGroup_Clear(traceSG)
+					Squad_GetAttackTargets(squad, traceSG)
+					if SGroup_CountSpawned(traceSG) > 0 then
+						local target = SGroup_GetSpawnedSquadAt(traceSG, 1)
+						local tp = Squad_GetPosition(target)
+						tgt, tgd = Squad_GetID(target), World_DistancePointToPoint(pos, tp)
+						fx, fz, fa = weaponFacing(squad, tp.x, tp.z)
+					end
+					local tw = Squad_HasTeamWeapon(squad)
+					local veh = TEUtils.IsSquadVehicle(squad)
+					local h = veh and Squad_GetHeading(squad) or nil
+					local camo, hf = nil, nil
+					if not veh and not tw and Squad_IsOfType(squad, "sniper") then camo, hf = sniperState(squad) end
+					local atkr = attackersOf(squad)
+					local alive = Squad_AliveCount(squad)
+					local cvm, cvw, cvn = menCover(squad)
+					line("trc",
+						kv("t", t), kv("sq", id), kv("team", team), kv("p", i), kv("human", not other and 1 or nil), kv("aik", other),
+						kv("bp", BP_GetName(Squad_GetBlueprint(squad))),
+						kv("veh", veh and 1 or nil),
+						kv("tw", tw and 1 or nil), kv("setup", tw and Squad_HasSetupTeamWeapon(squad) or nil),
+						kv("x", pos.x), kv("z", pos.z),
+						kv("hx", h and h.x or nil), kv("hz", h and h.z or nil),
+						kv("hp", Squad_GetHealthPercentage(squad, true)), kv("alive", alive),
+						kv("cvl", Squad_GetCoverLevel(squad)),
+						kv("cvm", cvm), kv("cvw", cvw), kv("cvn", cvn ~= alive and cvn or nil),
+						kv("pin", Squad_IsPinned(squad)), kv("supp", Squad_IsSuppressed(squad)), kv("inb", Squad_IsInHoldEntity(squad) and 1 or nil),
+						kv("atkr", atkr),
+						kv("mov", Squad_IsMoving(squad)), kv("atk", atk), kv("uatk", uatk),
+						kv("retr", Squad_IsRetreating(squad) or nil),
+						kv("tgt", tgt), kv("tgd", tgd), kv("lock", "Human"),
+						kv("camo", camo), kv("hf", hf),
+						kv("fx", fx), kv("fz", fz), kv("fa", fa))
+				end
+			end
+		end
+	end
+end
+
+---Every player's purse and income, and every human squad, with the marks: where the people playing
+---had what, fighting or not, and what each AI held and was saving for. The death event only reports
+---squads the session has seen, so this is also what makes a human squad's death show up.
+---@param t number
+local function playerRows(t)
+	humanRec.sg = humanRec.sg or SGroup_CreateIfNotFound("aai_combatlog_human")
+	for i = 1, World_GetPlayerCount() do
+		local other = otherKind(i)
+		local human = not other and isHumanPlayer(i)
+		local ai = not human and AAI_Players ~= nil and AAI_Players[i] == true
+		if human or ai or other then
+			local player = World_GetPlayerAt(i)
+			local team = TEUtils.TeamIndex(player)
+			local res = Player_GetResources(player)
+			local save = ai and AAI_C_Economy_CurChoices and AAI_C_Economy_CurChoices[i] or nil
+			local since = save and AAI_C_Economy_CurChoiceTime and AAI_C_Economy_CurChoiceTime[i]
+			-- What the open save holds back just now (AAI_C.SaveHold).
+			local hold = save and AAI_C_SaveHoldLast and AAI_C.SaveHoldOf(AAI_C_SaveHoldLast, i, save) or nil
+			line("hpl", kv("t", t), kv("p", i), kv("team", team),
+				kv("hmp", hold and hold[1] or nil), kv("hfu", hold and hold[3] or nil),
+				kv("mp", res.manpower), kv("mu", res.munition), kv("f", res.fuel),
+				kv("pop", Player_GetCurrentPopulation(player, CT_Personnel)),
+				kv("mpr", Player_GetResourceRate(player, RT_Manpower)),
+				kv("mur", Player_GetResourceRate(player, RT_Munition)),
+				kv("fr", Player_GetResourceRate(player, RT_Fuel)),
+				kv("ai", ai or nil), kv("aik", other),
+				kv("save", save and BP_GetName(save.pbg) or nil),
+				kv("swait", since and t - since or nil))
+			SGroup_Clear(humanRec.sg)
+			-- An AI's squads are recorded by the squad update already.
+			if human or other then SGroup_AddGroup(humanRec.sg, Player_GetSquads(player)) end
+			for j = 1, SGroup_CountSpawned(humanRec.sg) do
+				local squad = SGroup_GetSpawnedSquadAt(humanRec.sg, j)
+				local id = Squad_GetID(squad)
+				local pos = Squad_GetPosition(squad)
+				local bp = BP_GetName(Squad_GetBlueprint(squad))
+				local hp, alive = Squad_GetHealthPercentage(squad, true), Squad_AliveCount(squad)
+				local fx, fz = weaponFacing(squad)
+				local camo, hf = nil, nil
+				if Squad_IsOfType(squad, "sniper") then camo, hf = sniperState(squad) end
+				line("hum", kv("t", t), kv("sq", id), kv("p", i), kv("team", team), kv("bp", bp), kv("aik", other),
+					kv("x", pos.x), kv("z", pos.z), kv("hp", hp), kv("alive", alive),
+					kv("cvl", Squad_GetCoverLevel(squad)), kv("supp", Squad_IsSuppressed(squad)),
+					kv("pin", Squad_IsPinned(squad)), kv("mov", Squad_IsMoving(squad)), kv("inb", Squad_IsInHoldEntity(squad) and 1 or nil),
+					kv("retr", Squad_IsRetreating(squad)), kv("fx", fx), kv("fz", fz), kv("camo", camo), kv("hf", hf),
+					kv("vis", TEUtils.IsSquadVehicle(squad) and (AAI_C.SeenByEnemy(squad) and 1 or 0) or nil))
+				if not lastSeen[id] then unitCount = unitCount + 1 end
+				lastSeen[id] = t
+				lastRec[id] = { t = t, bp = bp, hp = hp, alive = alive, x = pos.x, z = pos.z, lock = "Human" }
+			end
+		end
+	end
+end
+
+---@param squad Squad?
+---@param id SquadID
+---@param via string "killed" from the event, "gone" from the sweep
+---@param killer string?
+local function reportDeath(squad, id, via, killer)
+	if reported[id] then return end
+	reported[id] = true
+	deaths = deaths + 1
+	local t = World_GetGameTime()
+	local snap = lastRec[id]
+	line("dead",
+		kv("t", t),
+		kv("sq", id),
+		kv("bp", snap and snap.bp or nil),
+		kv("via", via),
+		kv("killer", killer),
+		-- How stale the belief below is. A squad that died long after its last look is a
+		-- different finding from one that died holding a safe reading.
+		kv("age", snap and (t - snap.t)),
+		kv("lastu", snap and snap.u), kv("lastt", snap and snap.t),
+		kv("se", snap and snap.se), kv("rd", snap and snap.rd),
+		kv("hp", snap and snap.hp), kv("alive", snap and snap.alive),
+		kv("dec", snap and snap.dec), kv("lock", snap and snap.lock),
+		kv("comb", snap and snap.comb),
+		kv("ced", snap and snap.ced), kv("cebp", snap and snap.cebp),
+		kv("ev", snap and snap.ev), kv("fv", snap and snap.fv),
+		kv("x", snap and snap.x), kv("z", snap and snap.z))
+end
+
+---Immediate: fires inside the tick the squad dies in, and names what killed it.
+function AAI_CombatLog_OnSquadKilled(context)
+	if not AAI_CombatLog_Session.open then return end
+	local victim = context.victim
+	if not victim then return end
+	local id = Squad_GetID(victim)
+	if not lastSeen[id] then return end
+	local killer = context.killer
+	local killerName
+	if killer then
+		local st = scartype(killer)
+		if st == ST_ENTITY then
+			killerName = BP_GetName(Entity_GetBlueprint(killer--[[@as Entity]]))
+		elseif st == ST_SQUAD then
+			killerName = BP_GetName(Squad_GetBlueprint(killer--[[@as Squad]]))
+		end
+	end
+	reportDeath(victim, id, "killed", killerName)
+end
+
+---Backstop for a squad that leaves the world without a kill event. Runs every sim tick while
+---recording, and only over squads this session has already assessed.
+function AAI_CombatLog_DeathSweep()
+	if not AAI_CombatLog_Session.open then return end
+	for id in pairs(lastSeen) do
+		if not reported[id] and not Squad_IsValid(id) then
+			reportDeath(nil, id, "gone", nil)
+		end
+	end
+end
+
+---One breakthrough push as it fires: the odds the formation weighed, which is what the commit
+---gate is set from.
+function AAI_CombatLog_Push(teamIndex, squads, relation, threshold, popcap, verdict, force,
+		committed, duration, moveDist, enemyPos, standing, rushShare, formationId, groupId, ...)
+	local extra = {}
+	for i = 1, select('#', ...) - 1, 2 do
+		local k, v = select(i, ...)
+		if k and v ~= nil then extra[#extra + 1] = k .. "=" .. num(v) end
+	end
+	line("push",
+		kv("t", World_GetGameTime()),
+		kv("team", teamIndex),
+		kv("fid", formationId), kv("gid", groupId),
+		kv("squads", squads),
+		kv("rel", relation), kv("thr", threshold),
+		kv("popcap", popcap),
+		kv("eff", verdict and verdict.effective),
+		kv("allin", verdict and verdict.allIn),
+		kv("force", force and force.base),
+		kv("cmt", committed),
+		kv("dur", duration), kv("dist", moveDist),
+		-- How long the line stood before it went, which is what the patience decay buys.
+		kv("stood", standing),
+		kv("rushsh", rushShare),
+		kv("x", enemyPos and enemyPos.x), kv("z", enemyPos and enemyPos.z),
+		#extra > 0 and tconcat(extra, "\t") or nil)
+end
+
+-- Standing states of a line. Everything else is a transition and prints every time.
+local FORM_PERIODIC = {
+	filling = true, holding = true, odds = true, armor = true, hold = true, ready = true,
+	small = true, pushing = true, stress = true, nogroups = true, noteam = true, rally = true,
+	walking = true, helpno = true, atcov = true,
+}
+
+---One detachment event (TASKING.md 2b-2d): open, recruit, dispatch, dissolve, done, and the
+---approach memory's `repulse`, plus the two refusals `notarget` / `norally`. `...` is extra
+---`key, value` pairs, as for `form`.
+---@param teamIndex integer
+---@param ev string
+---@param det table? the detachment
+---@param formation AAI_C_Formation?
+function AAI_CombatLog_Detachment(teamIndex, ev, det, formation, ...)
+	local n = select('#', ...)
+	local extra = {}
+	for i = 1, n - 1, 2 do
+		local k, v = select(i, ...)
+		if k and v ~= nil then extra[#extra + 1] = k .. "=" .. num(v) end
+	end
+	line("det",
+		kv("t", World_GetGameTime()), kv("team", teamIndex), kv("ev", ev),
+		kv("id", det and det.id), kv("kind", det and det.kind), kv("state", det and det.state),
+		kv("fid", formation and formation.id), kv("gid", det and det.targetId),
+		kv("tx", det and det.tx), kv("tz", det and det.tz),
+		kv("rx", det and det.rx), kv("rz", det and det.rz),
+		#extra > 0 and tconcat(extra, "\t") or nil)
+end
+
+---One trade-read row (aai_trade.scar): `trd`, what focusing an enemy vehicle would trade, and `trdo`, what followed.
+---`...` is `key, value` pairs.
+---@param kind string
+function AAI_CombatLog_Trade(kind, ...)
+	local n = select('#', ...)
+	local extra = {}
+	for i = 1, n - 1, 2 do
+		local k, v = select(i, ...)
+		if k and v ~= nil then extra[#extra + 1] = k .. "=" .. num(v) end
+	end
+	line(kind, kv("t", World_GetGameTime()), #extra > 0 and tconcat(extra, "\t") or nil)
+end
+
+---One forward retreat row (aai_refit.scar): `sites`, a player's refit places now, and `switch`, a carrier switching
+---its point. `...` is extra `key, value` pairs.
+---@param playerIndex integer
+---@param ev string
+function AAI_CombatLog_Refit(playerIndex, ev, ...)
+	local n = select('#', ...)
+	local extra = {}
+	for i = 1, n - 1, 2 do
+		local k, v = select(i, ...)
+		if k and v ~= nil then extra[#extra + 1] = k .. "=" .. num(v) end
+	end
+	line("refit", kv("t", World_GetGameTime()), kv("p", playerIndex), kv("ev", ev),
+		#extra > 0 and tconcat(extra, "	") or nil)
+end
+
+---One director row (aai_director.scar): `read`, the team's lead and its top pulls, once a period, and `obj`,
+---one per point with importance. `...` is extra `key, value` pairs.
+---@param teamIndex integer
+---@param ev string
+function AAI_CombatLog_Director(teamIndex, ev, ...)
+	local n = select('#', ...)
+	local extra = {}
+	for i = 1, n - 1, 2 do
+		local k, v = select(i, ...)
+		if k and v ~= nil then extra[#extra + 1] = k .. "=" .. num(v) end
+	end
+	line("dir", kv("t", World_GetGameTime()), kv("team", teamIndex), kv("ev", ev),
+		#extra > 0 and tconcat(extra, "\t") or nil)
+end
+
+---One capture dispatcher decision (AAI_C.CaptureDispatch): `send` a squad to an empty slot, `replace` a
+---holder still walking, `handover` from one taking the point, and the handover's end -- `handed` on the
+---newcomer's arrival, `taken`, `back` to the holder, `lost` or `timeout`; and `pass`, one per dispatcher pass,
+---with its candidates and the points it weighed. `...` is extra `key, value` pairs.
+---@param teamIndex integer
+---@param ev string
+---@param squadID integer
+---@param pointID integer?
+function AAI_CombatLog_Capture(teamIndex, ev, squadID, pointID, ...)
+	local n = select('#', ...)
+	local extra = {}
+	for i = 1, n - 1, 2 do
+		local k, v = select(i, ...)
+		if k and v ~= nil then extra[#extra + 1] = k .. "=" .. num(v) end
+	end
+	line("cap", kv("t", World_GetGameTime()), kv("team", teamIndex), kv("ev", ev), kv("sq", squadID),
+		kv("e", pointID), #extra > 0 and tconcat(extra, "\t") or nil)
+end
+
+-- A squad of the team this close to a point's flag that did not take its slot is named on a `near` row, at most once
+-- a point and team every CAPNEAR_EVERY seconds unless the squad or its reason changes.
+local CAPNEAR_R = 40.0
+local CAPNEAR_EVERY = 15.0
+local capNear = { {}, {} }
+
+---After the dispatcher reads a point: the squad of the team nearest its flag within CAPNEAR_R that did not take the
+---slot, and why. A candidate's miss: far (past the walk it may make), worse (another's claim was better), margin (not
+---Capture_SwitchMargin better than the holder's), left (not there before the holder's capture ends), arrive (not
+---Capture_ReplaceArriveMargin sooner than the walking holder), cannot (the engine says it cannot take it), used (sent
+---to another point this pass), lent (its line has a member out), nocand (not offered an empty slot); or why it was
+---not free at all (AAI_C.CaptureFree's reason; `lock:<status>` names the lock). `from` the holder, `to` the squad sent
+---this pass.
+---@param teamIndex integer
+---@param mp AAI_C_MilitaryPoint
+---@param cands AAI_SquadInfo[]
+---@param busy AAI_SquadInfo[]
+---@param missWhy table<AAI_SquadInfo, string?>
+---@param missClaim table<AAI_SquadInfo, number?>
+---@param missWalk table<AAI_SquadInfo, number?>
+---@param holder AAI_SquadInfo?
+---@param best AAI_SquadInfo?
+---@param holdClaim number?
+function AAI_CombatLog_CaptureNear(teamIndex, mp, cands, busy, missWhy, missClaim, missWalk, holder, best, holdClaim)
+	local flag = Entity_GetPosition(mp.entity)
+	local near, nearSq = nil, CAPNEAR_R * CAPNEAR_R
+	for k = 1, 2 do
+		local list = k == 1 and cands or busy
+		for i = 1, #list do
+			local si = list[i]
+			if si ~= holder and si ~= best and si.squad and Squad_IsValid(si.squadID) then
+				local p = Squad_GetPosition(si.squad)
+				local d = (p.x - flag.x) ^ 2 + (p.z - flag.z) ^ 2
+				if d < nearSq then near, nearSq = si, d end
+			end
+		end
+	end
+	if not near then return end
+	local why = missWhy[near] or "worse"
+	if why == "lock" then why = "lock:" .. AAI_LockStatusToString(near.lockStatus) end
+	local id = Entity_GetID(mp.entity)
+	local seen = capNear[teamIndex]
+	local last = seen[id]
+	local now = World_GetGameTime()
+	if last and last.sq == near.squadID and last.why == why and now < last.t + CAPNEAR_EVERY then return end
+	seen[id] = { sq = near.squadID, why = why, t = now }
+	AAI_CombatLog_Capture(teamIndex, "near", near.squadID, id, "d", sqrt(nearSq), "why", why, "bp", near.bpName,
+		"claim", missClaim[near], "walk", missWalk[near], "from", holder and holder.squadID or nil, "hclaim", holdClaim,
+		"to", best and best.squadID or nil)
+end
+
+---A lone enemy squad in the team's fights (AAI_Help.Stalls): a `stall` row, `ev=read` every Stall_LogEvery seconds
+---while it stands alone and `ev=cut` when a squad is sent across its way home. `id` the enemy squad, `held` the
+---seconds it has held its ground, `mass`, `oth` the other enemy by it, `own` the team's answer, `n` the fights on
+---it, `lone` / `stl` / `fed` the read's verdicts, `cut` the squad across its way home and its spot (`cx`, `cz`),
+---`why` what kept one from going. `...` is extra `key, value` pairs.
+---@param teamIndex integer
+---@param ev string
+---@param s AAI_Help_Stall
+---@param now number
+function AAI_CombatLog_Stall(teamIndex, ev, s, now, ...)
+	local n = select('#', ...)
+	local extra = {}
+	for i = 1, n - 1, 2 do
+		local k, v = select(i, ...)
+		if k and v ~= nil then extra[#extra + 1] = k .. "=" .. num(v) end
+	end
+	line("stall", kv("t", now), kv("team", teamIndex), kv("ev", ev), kv("id", s.id), kv("x", s.x), kv("z", s.z),
+		kv("held", now - s.since), kv("mass", s.mass), kv("oth", s.others), kv("own", s.own), kv("n", s.n),
+		kv("lone", s.lone and 1 or 0), kv("stl", s.stalled and 1 or 0), kv("fed", s.fed and 1 or 0),
+		kv("cut", s.cut), kv("cx", s.cx), kv("cz", s.cz), kv("why", s.why),
+		#extra > 0 and tconcat(extra, "\t") or nil)
+end
+
+---A decision of another AI version (the legacy AAI's AAI_C.LogDec): an `odec` row with the squad's blueprint,
+---player, place, health and cover, to read beside its `trc` rows. `...` is extra `key, value` pairs.
+---@param squadID integer
+---@param dec string
+function AAI_CombatLog_Other(squadID, dec, ...)
+	if not (AAI_CombatLog_Session and AAI_CombatLog_Session.open) then return end
+	local n = select('#', ...)
+	local extra = {}
+	for i = 1, n - 1, 2 do
+		local k, v = select(i, ...)
+		if k and v ~= nil then extra[#extra + 1] = k .. "=" .. num(v) end
+	end
+	local squad = Squad_IsValid(squadID) and Squad_FromID(squadID) or nil
+	local pos = squad and Squad_GetPosition(squad) or nil
+	line("odec", kv("t", World_GetGameTime()), kv("sq", squadID), kv("dec", dec),
+		kv("bp", squad and BP_GetName(Squad_GetBlueprint(squad)) or nil),
+		kv("p", squad and World_GetPlayerIndex(Squad_GetPlayerOwner(squad)) or nil),
+		kv("x", pos and pos.x or nil), kv("z", pos and pos.z or nil),
+		kv("hp", squad and Squad_GetHealthPercentage(squad, true) or nil),
+		kv("cvl", squad and Squad_GetCoverLevel(squad) or nil),
+		#extra > 0 and tconcat(extra, "\t") or nil)
+end
+
+---One closed entry of the team's fight list (aai_help.scar): who fought, how long, what each side
+---lost over the whole fight, how it was leaving at the end, the most it asked, the helpers sent,
+---arrived and given up into cover, and the vehicles among its last foes with the heaviest armour.
+---@param teamIndex integer
+---@param e AAI_Help_Fight
+---@param now number
+function AAI_CombatLog_HelpFight(teamIndex, e, now)
+	local nveh, farm = 0, nil
+	for i = 1, #e.foes do
+		local fo = e.foes[i]
+		if fo.kind == "vehicle" then
+			nveh = nveh + 1
+			if fo.armor and (not farm or fo.armor > farm) then farm = fo.armor end
+		end
+	end
+	line("fgt",
+		kv("t", now), kv("team", teamIndex), kv("sq", e.id), kv("p", e.p), kv("hum", e.hum and 1 or nil),
+		kv("kind", e.kind), kv("x", e.x), kv("z", e.z), kv("since", e.since), kv("dur", e.last - e.since),
+		kv("hp0", e.hp0), kv("hp", e.hp), kv("own", e.ownT), kv("foe", e.foeT), kv("nfoe", #e.foes),
+		kv("leave", e.leave), kv("ret", e.ret and 1 or nil), kv("wd", e.wd > 0 and e.wd or nil),
+		kv("need", e.needMax), kv("sent", (e.sent or 0) > 0 and e.sent or nil),
+		kv("arr", (e.arr or 0) > 0 and e.arr or nil), kv("canc", (e.canc or 0) > 0 and e.canc or nil),
+		kv("nveh", nveh > 0 and nveh or nil), kv("farm", farm))
+end
+
+local helpListParts = {}
+
+---The team's fight list after a tasking pass, one `hlf` row: per entry `id:x:z:need:exch:leave:secs:who`,
+---what it asks (AAI_Help.Need), how the exchange stands (AAI_Help.Exchange, positive winning), how it
+---is leaving, how long it is expected to go on (AAI_Help.FightSeconds) and whose it is
+---(AAI_Help.KindCode). What idling beside a fight that asks for help is measured against.
+---@param teamIndex integer
+---@param list AAI_Help_Fight[]
+---@param now number
+function AAI_CombatLog_HelpList(teamIndex, list, now)
+	local parts = helpListParts
+	for i = 1, #list do
+		local e = list[i]
+		parts[i] = sformat("%d:%.0f:%.0f:%.3f:%.2f:%.2f:%.1f:%s", e.id, e.x, e.z, e.need, AAI_Help.Exchange(e), e.leave,
+			AAI_Help.FightSeconds(e), AAI_Help.KindCode(e))
+	end
+	for i = #parts, #list + 1, -1 do parts[i] = nil end
+	line("hlf", kv("t", now), kv("team", teamIndex), kv("n", #list), kv("e", tconcat(parts, ",")))
+end
+
+---A cover-map milestone: the terrain pass finished, or the first entity pass.
+---@param ev string
+---@param secs number since the bake started
+---@param n integer cells or entities
+function AAI_CombatLog_CoverMap(ev, secs, n)
+	line("cmap", kv("t", World_GetGameTime()), kv("ev", ev), kv("secs", secs), kv("n", n))
+end
+
+---The cover map once, as the recording's picture of the ground: a header (`cgrid`) and a row per
+---lattice column (`crow`), a character per cell -- S a shot blocker, F a sight blocker, H heavy
+---cover, L light, w water, . open, ? not read.
+function AAI_CombatLog_CoverMapGrid()
+	local V = AAI_CoverMap_Var
+	local g = V.grid
+	if not g then return end
+	line("cgrid", kv("t", World_GetGameTime()), kv("ox", g.ox), kv("oz", g.oz), kv("nx", g.nx), kv("nz", g.nz),
+		kv("cell", g.cell))
+	local chars = {}
+	for ix = 0, g.nx - 1 do
+		for iz = 0, g.nz - 1 do
+			local k = ix * g.nz + iz
+			local c = "."
+			if V.shot[k] then
+				c = "S"
+			elseif V.fog[k] then
+				c = "F"
+			else
+				local t = V.terrain[k] or -1.0
+				local e = V.entity[k] or 0.0
+				local v = t > e and t or e
+				if t < 0.0 and e <= 0.0 then
+					c = "?"
+				elseif v >= 2.5 then
+					c = "H"
+				elseif v >= 1.5 then
+					c = "L"
+				elseif t > 0.1 and t < 0.2 then
+					c = "w"
+				end
+			end
+			chars[iz + 1] = c
+		end
+		line("crow", kv("ix", ix), kv("c", tconcat(chars, "", 1, g.nz)))
+	end
+end
+
+---One slot placement: where the geometry put the squad, where cover moved it, whether it can
+---see the target, how it was sent (a plain slot move or the queued route), and which side of its
+---cover it ended on -- the fine search's read of the spot (`face`) and the wide pass's of its
+---lead (`cmf`), both negative on the enemy's side; and what fighting from it is worth against the
+---line's group (`sp`, AAI_CoverMap.FightFactor) with the terms behind it (`spl` lane, `sps` shut, `spa`
+---approach, `spe` the attacker's cover), none before the first strongpoint pass.
+function AAI_CombatLog_Slot(formation, squadID, rank, side, rawSlot, slot, cv, los, tries, dist, mv, waypoints, losMode, angle, step, face, leadFace,
+		sp, spl, sps, spa, spe)
+	line("slot",
+		kv("t", World_GetGameTime()), kv("team", formation.team), kv("fid", formation.id),
+		kv("det", formation.detachment), kv("sq", squadID),
+		kv("rank", rank), kv("side", side),
+		kv("x", rawSlot.x), kv("z", rawSlot.z), kv("cx", slot.x), kv("cz", slot.z),
+		kv("cv", cv), kv("los", los), kv("tries", tries), kv("dist", dist),
+		kv("mv", mv), kv("wps", waypoints), kv("mode", losMode),
+		kv("spacing", formation.spacing), kv("rally", formation.rally ~= nil),
+		kv("ax", formation.anchorX), kv("az", formation.anchorZ), kv("sd", formation.standoff),
+		kv("ang", angle and angle * 57.2958), kv("step", step),
+		kv("face", face), kv("cmf", leadFace),
+		kv("sp", spl and sp), kv("spl", spl), kv("sps", sps), kv("spa", spa), kv("spe", spe),
+		kv("ko", AAI_C.GetSquadInfo(squadID) and AAI_C.GetSquadInfo(squadID).slotKeepOut or nil))
+end
+
+---One team weapon's line slot (aai_c_formationPlaceWeapon): the line's anchor for it, the screen's
+---room (AAI_Pos.Screen, towed guns), the anchor that moved it to and the spread's shift of it (anti-tank
+---assets, `at`), the cover search's pick (`bx`, `bz`; `bl` when it could not see and the anchor stood in),
+---and where the sight pull and the second spread sent it (`x`, `z`, `sh1`), from where the squad stood
+---(`sx`, `sz`). `f0`, `fb` and `f`: the team-weapon strongpoint factor at the anchor, the pick and the slot
+---against the facing, read whether or not the search weighed it. A line's machine gun adds its concentration read
+---(`lc`, AAI_C.LineGunAnchor), how far the line's front stood ahead of its anchor (`lf`) and the anchor's move (`lsh`).
+---@param squadID SquadID
+---@param team integer
+---@param anchor0 Position
+---@param room number?
+---@param anchor Position
+---@param shift0 number
+---@param movePos Position
+---@param shift1 number
+---@param facing Position
+---@param squadPos Position
+---@param searched Position?
+---@param blind boolean
+---@param at boolean
+---@param lineGun table? {c, front, shift}
+function AAI_CombatLog_WeaponSlot(squadID, team, anchor0, room, anchor, shift0, movePos, shift1, facing,
+		squadPos, searched, blind, at, lineGun)
+	local w = AAI_Personality.Strongpoint_TeamWeapon
+	local ready = AAI_CoverMap and AAI_CoverMap.FightReady()
+	local fight = function(p) return ready and p and (AAI_CoverMap.FightAt(p.x, p.z, facing.x, facing.z, w)) or nil end
+	line("wslot",
+		kv("t", World_GetGameTime()), kv("team", team), kv("sq", squadID), kv("at", at),
+		kv("ax0", anchor0.x), kv("az0", anchor0.z), kv("scr", room), kv("ax", anchor.x), kv("az", anchor.z),
+		kv("sh0", shift0), kv("bx", searched and searched.x), kv("bz", searched and searched.z), kv("bl", blind or nil),
+		kv("x", movePos.x), kv("z", movePos.z), kv("sh1", shift1),
+		kv("sx", squadPos.x), kv("sz", squadPos.z),
+		kv("fx", facing.x), kv("fz", facing.z),
+		kv("f0", fight(anchor)), kv("fb", fight(searched)), kv("f", fight(movePos)),
+		kv("lc", lineGun and lineGun.c), kv("lf", lineGun and lineGun.front), kv("lsh", lineGun and lineGun.shift))
+end
+
+---One formation event, from the breakthrough pass. `...` is extra `key, value` pairs, so each
+---event names what it carries (`"held", n, "inpos", m`) instead of an anonymous a/b/c.
+---@param teamIndex integer
+---@param ev string
+---@param formation AAI_C_Formation?
+---@param group AAI_POI_Group?
+---@param relation number?
+---@param threshold number?
+---@param squads integer?
+function AAI_CombatLog_Formation(teamIndex, ev, formation, group, relation, threshold, squads, ...)
+	local t = World_GetGameTime()
+	if FORM_PERIODIC[ev] then
+		local key = teamIndex .. ":" .. (formation and formation.id or 0) .. ":" .. ev
+		local nxt = formNext[key]
+		if nxt and t < nxt then return end
+		formNext[key] = t + FORM_INTERVAL
+	end
+	local n = select('#', ...)
+	local extra = {}
+	for i = 1, n - 1, 2 do
+		local k, v = select(i, ...)
+		if k and v ~= nil then extra[#extra + 1] = k .. "=" .. num(v) end
+	end
+	local dirDeg
+	if formation and formation.dirX then
+		dirDeg = math.atan(formation.dirZ, formation.dirX) * 180.0 / math.pi
+	end
+	line("form",
+		kv("t", t), kv("team", teamIndex), kv("ev", ev),
+		kv("fid", formation and formation.id), kv("kind", formation and formation.kind),
+		kv("gid", group and group.id or (formation and formation.groupId)),
+		kv("gkind", group and group.kind),
+		kv("gx", group and group.x), kv("gz", group and group.z),
+		kv("sx", formation and formation.x), kv("sz", formation and formation.z),
+		kv("dir", dirDeg), kv("standoff", formation and formation.standoff),
+		kv("bel", group and group.believed), kv("conf", group and group.confidence),
+		kv("gn", group and group.members), kv("grad", group and group.radius),
+		kv("squads", squads), kv("rel", relation), kv("thr", threshold),
+		kv("opened", formation and formation.opened and (t - formation.opened)),
+		#extra > 0 and tconcat(extra, "\t") or nil)
+end
+
+---One squad joining a line, or refused (one row a line and squad every FORM_INTERVAL): the route asking
+---(AAI_C.FormationJoin), why not (`switch`), and its walk to the stage (AAI_C.LineJoinWalk).
+---@param formation AAI_C_Formation
+---@param squadInfo AAI_SquadInfo
+---@param route string?
+---@param ok boolean
+---@param why string? why not, or `switch` for a squad taken from another line
+function AAI_CombatLog_Join(formation, squadInfo, route, ok, why)
+	local t = World_GetGameTime()
+	if not ok then
+		local key = "join:" .. (formation.id or 0) .. ":" .. squadInfo.squadID
+		local nxt = formNext[key]
+		if nxt and t < nxt then return end
+		formNext[key] = t + FORM_INTERVAL
+	end
+	local walk
+	if formation.x and formation.dirX then
+		local p = Squad_GetPosition(squadInfo.squad)
+		walk = AAI_C.LineJoinWalk(formation.x, formation.z, formation.dirX, formation.dirZ, p.x, p.z)
+	end
+	line("join", kv("t", t), kv("team", formation.team), kv("fid", formation.id), kv("sq", squadInfo.squadID),
+		kv("route", route or "other"), kv("ok", ok and 1 or 0), kv("why", why), kv("det", formation.detachment),
+		kv("walk", walk))
+end
+
+---The fill pass, one row per pass: candidates in reach, how many joined, and the clause that
+---refused each of the rest. Refusals arrive one call at a time and are summed until the
+---`seen` call closes the pass.
+---@param teamIndex integer
+---@param formationId integer
+---@param reason string
+---@param candidates integer?
+---@param joined integer?
+---@param laneJoined integer? of them taken from a fight in the line's lane (`lane`)
+---@param bodyJoined integer? taken with those, fighting beside them (`body`)
+---@param fightCut number? metres the line's stand moved up onto that fight (`fcut`)
+---@param rearJoined integer? taken from behind the line down its lane while dug in (`rear`)
+function AAI_CombatLog_FormationFill(teamIndex, formationId, reason, candidates, joined, laneJoined, bodyJoined, fightCut,
+		rearJoined)
+	local key = teamIndex .. ":" .. formationId
+	local acc = formFill[key]
+	if not acc then
+		acc = {}
+		formFill[key] = acc
+	end
+	if reason ~= "seen" then
+		acc[reason] = (acc[reason] or 0) + 1
+		return
+	end
+	-- Only a pass that saw somebody is worth a row; an empty radius says nothing new.
+	if (candidates or 0) == 0 and next(acc) == nil then return end
+	local parts = {}
+	for k, v in pairs(acc) do parts[#parts + 1] = k .. ":" .. v end
+	table.sort(parts)
+	for k in pairs(acc) do acc[k] = nil end
+	line("fill",
+		kv("t", World_GetGameTime()), kv("team", teamIndex), kv("fid", formationId),
+		kv("cand", candidates), kv("joined", joined), kv("lane", laneJoined), kv("body", bodyJoined), kv("fcut", fightCut),
+		kv("rear", rearJoined ~= 0 and rearJoined or nil),
+		kv("why", #parts > 0 and tconcat(parts, "|") or nil))
+end
+
+---One military point, as one team scores it. The heat map squads are sent by is built from
+---these, so a run that concentrates in the wrong place is read here rather than guessed at.
+---Emitted from AAI_C.UpdateMilitaryPoint, which already has every term as a local.
+function AAI_CombatLog_MilitaryPoint(teamIndex, entityID, bpName, pos, isVP, canCapture,
+	aggro, hqFriendly, hqEnemy, hqAll, center, t_center, unengaged, t_avoidpoi,
+	lineDist, aheadOfLine, t_line,
+	baseValue, attackValue, captureValue, atgunPriority, indirectPriority,
+	threatPercent, safetyPercent, armorThreatPercent, armorSafetyPercent,
+	stake, fuel, fuelOpen, fight, contest, intent, lost, guard, captureFinal, lateral, threatPull,
+	connection, guardCut, owner, defE, defO, defOr, defCap, defNeed, defValue, neck, cut, choke, reconn, cutv, cbase, sup, fuelContest, reach, approach,
+	enemyNear, ownNear, capo, capw, capin)
+	local time = World_GetGameTime()
+	-- One decision per sweep, not per point: the whole sweep runs at a single game time, so
+	-- matching on it lets the rest of the points through once the first has opened the window.
+	if time ~= mpSweep[teamIndex] then
+		if time < mpNext[teamIndex] then return end
+		mpSweep[teamIndex] = time
+		mpNext[teamIndex] = time + MP_INTERVAL
+	end
+	line("mp",
+		kv("t", time),
+		kv("team", teamIndex),
+		kv("e", entityID), kv("bp", bpName),
+		kv("x", pos and pos.x), kv("z", pos and pos.z),
+		kv("vp", isVP), kv("cap", canCapture),
+		kv("aggro", aggro),
+		-- All four normalised the same way the scoring uses them, so a coefficient read off a
+		-- row is the coefficient in the file.
+		kv("hqf", hqFriendly), kv("hqe", hqEnemy), kv("hqall", hqAll), kv("ctr", center),
+		-- The two terms this file's away-from-centre and avoid-POI settings produce.
+		kv("t_ctr", t_center), kv("uneng", unengaged), kv("t_poi", t_avoidpoi),
+		-- `line` is where the team's own infantry stands, in metres from the nearest friendly
+		-- HQ; `ahead` is how far past it this point is, the quantity the report measures.
+		kv("line", lineDist), kv("ahead", aheadOfLine), kv("t_line", t_line),
+		kv("base", baseValue), kv("atk", attackValue), kv("capv", captureValue),
+		kv("atgun", atgunPriority), kv("indir", indirectPriority),
+		kv("thr", threatPercent), kv("safe", safetyPercent),
+		kv("athr", armorThreatPercent), kv("asafe", armorSafetyPercent),
+		-- The point's value before geometry, its fuel part and opening bonus; the fight reading
+		-- and its three inputs; the guard; the capture value as scored; how far out to a flank.
+		kv("stake", stake), kv("fuel", fuel), kv("fopen", fuelOpen),
+		kv("fight", fight), kv("contest", contest), kv("intent", intent), kv("lost", lost),
+		kv("guard", guard), kv("capf", captureFinal), kv("lateral", lateral), kv("tpull", threatPull),
+		-- The bordering bonus as added to the capture side, and what the guard took off a VP's
+		-- attack side.
+		kv("conn", connection), kv("gcut", guardCut),
+		-- Who holds it (1 this team, 2 the enemy, 0 nobody), and on a point this team holds the
+		-- defence read: the believed moving enemy near it, our own near it or tasked to it and
+		-- the tasked squads' part, the flag's drop, the need, and the worth it added.
+		kv("own", owner), kv("dE", defE), kv("dO", defO), kv("dOr", defOr), kv("dcap", defCap),
+		kv("need", defNeed), kv("tdef", defValue),
+		-- The supply read: how much held ground hangs on it, whether it is cut off already; and how
+		-- narrow the chokepoint in front of it is; on a point we do not hold, what joining a cut-off
+		-- pocket back added to its capture side.
+		kv("neck", neck), kv("cut", cut), kv("choke", choke), kv("reconn", reconn),
+		-- The cut-off terms on its capture side, its baseline cut-off value to this team, and on a
+		-- held point the engine's own supply answer, to check the graph's `cut` against.
+		kv("cutv", cutv), kv("cbase", cbase), kv("sup", sup),
+		-- The opening's focus on this fuel as fought over (AAI_C.FuelFocus), when it has any.
+		kv("ffoc", fuelContest and fuelContest > 0.0 and fuelContest or nil),
+		-- On a point we do not hold: cut off once taken (`deep`), or what the cut-off points beyond it
+		-- added to its capture side.
+		kv("deep", reach == 0 and 1 or nil), kv("appr", approach and approach > 0.0 and approach or nil),
+		-- Both sides' presence by the point as the capture dispatcher reads it (AAI_C.CaptureUnsafe).
+		kv("thp", enemyNear), kv("thpo", ownNear),
+		-- The team's capture slot on it: its holder, the holder's walk in seconds and whether it is capturing.
+		kv("capo", capo), kv("capw", capw), kv("capin", capin))
+end
+
+---What AAI_DPS.LiveRow read off a squad's hardpoints, against its table row: the weapons it priced and the
+---damage and accuracy at 10 m and 30 m either way, and whether the read was used. Written when it is
+---recomputed (a member lost, or StopFire_LoadoutRecheck passed).
+---@param squad Squad
+---@param row table the table row
+---@param live table? the live row, nil when nothing held was priced
+---@param held string[] the weapon blueprints priced, one per hardpoint
+---@param used boolean
+function AAI_CombatLog_LiveRow(squad, row, live, held, used)
+	local player = Squad_GetPlayerOwner(squad)
+	line("lrow",
+		kv("t", World_GetGameTime()),
+		kv("sq", Squad_GetID(squad)), kv("bp", BP_GetName(Squad_GetBlueprint(squad))),
+		kv("p", World_GetPlayerIndex(player)), kv("team", TEUtils.TeamIndex(player)),
+		kv("alive", Squad_AliveCount(squad)), kv("used", used and 1 or 0), kv("n", #held),
+		kv("fb", live and live.fb),
+		kv("held", table.concat(held, ",")),
+		kv("rd10", row.dmg and row.dmg[3]), kv("ld10", live and live.dmg[3]),
+		kv("ra10", row.acc and row.acc[3]), kv("la10", live and live.acc[3]),
+		kv("rd30", row.dmg and row.dmg[7]), kv("ld30", live and live.dmg[7]))
+end
+
+---One AI player's answer to an avoidance ability: whether it reacted, and how late. The other
+---half of a death row -- killed in a barrage it never dodged is not misreading a firefight.
+function AAI_CombatLog_Avoid(abilityName, setting, playerIndex, difficulty, chanceToMiss, reacted,
+		delay, delayMin, delayMax, threatMult, pos, squad, mode, dist)
+	line("avoid",
+		kv("t", World_GetGameTime()),
+		kv("abil", abilityName),
+		kv("p", playerIndex),
+		kv("diff", difficulty),
+		kv("miss", chanceToMiss),
+		kv("react", reacted),
+		kv("delay", delay), kv("dmin", delayMin), kv("dmax", delayMax),
+		kv("thr", threatMult),
+		kv("r", setting.radius), kv("outr", setting.outerRadius), kv("dur", setting.duration),
+		kv("mode", mode),
+		kv("sq", squad and Squad_GetID(squad)),
+		kv("x", pos and pos.x), kv("z", pos and pos.z),
+		kv("dist", dist))
+end
+
+local function pbgKind(pbg)
+	local t = BP_GetType(pbg)
+	if t == PBGTYPE_Squad then return "squad" end
+	if t == PBGTYPE_Upgrade then return "upg" end
+	if t == PBGTYPE_Entity then return "ent" end
+	return "abil"
+end
+
+---One purchase made. Munition-only purchases (barrages, most abilities) are left out: the
+---rows are for reading where the manpower and the fuel went.
+---@param playerIndex integer
+---@param purchase AAI_C_PurchaseSetting
+---@param cost table<ResourceName, number>
+---@param saved boolean whether this was the saved-for choice
+---@param wait number seconds the save took; 0 for an instant buy
+---@param draw AAI_C_PurchaseDraw? the draw that picked it -- for a saved buy, the one that opened
+---the save; nil leaves the draw fields off
+function AAI_CombatLog_Buy(playerIndex, purchase, cost, saved, wait, draw)
+	if cost.manpower <= eps and cost.fuel <= eps then return end
+	local r = Player_GetResources(World_GetPlayerAt(playerIndex))
+	line("buy",
+		kv("t", World_GetGameTime()), kv("p", playerIndex),
+		kv("bp", BP_GetName(purchase.pbg)), kv("kind", pbgKind(purchase.pbg)),
+		kv("mp", cost.manpower), kv("mu", cost.munition), kv("f", cost.fuel),
+		kv("prio", draw and draw.prio), kv("w", draw and draw.w), kv("tot", draw and draw.tot),
+		kv("cut", draw and draw.cut), kv("top", draw and draw.top),
+		kv("saved", saved), kv("wait", wait), kv("lend", draw and draw.lend),
+		kv("rmp", r.manpower), kv("rmu", r.munition), kv("rf", r.fuel))
+end
+
+---The economy starts holding resources for a purchase it cannot afford yet.
+---@param playerIndex integer
+---@param purchase AAI_C_PurchaseSetting
+---@param cost table<ResourceName, number>
+---@param resources table<ResourceName, number> what the player had, after other saves
+---@param draw AAI_C_PurchaseDraw? the draw that picked it
+function AAI_CombatLog_Save(playerIndex, purchase, cost, resources, draw)
+	if cost.manpower <= eps and cost.fuel <= eps then return end
+	line("save",
+		kv("t", World_GetGameTime()), kv("p", playerIndex),
+		kv("bp", BP_GetName(purchase.pbg)), kv("kind", pbgKind(purchase.pbg)),
+		kv("mp", cost.manpower), kv("mu", cost.munition), kv("f", cost.fuel),
+		kv("prio", draw and draw.prio), kv("w", draw and draw.w), kv("tot", draw and draw.tot),
+		kv("cut", draw and draw.cut), kv("top", draw and draw.top),
+		kv("hold", purchase.saveDuration),
+		kv("rmp", resources.manpower), kv("rmu", resources.munition), kv("rf", resources.fuel))
+end
+
+---A save given up: the hold ran out first.
+---@param playerIndex integer
+---@param purchase AAI_C_PurchaseSetting
+---@param cost table<ResourceName, number>
+---@param wait number seconds it was held
+---@param why? string a save that ran out when nil; "target" a cast whose target the ability refused, "nocast" one the engine did not take
+function AAI_CombatLog_Drop(playerIndex, purchase, cost, wait, why)
+	if cost.manpower <= eps and cost.fuel <= eps then return end
+	line("drop",
+		kv("t", World_GetGameTime()), kv("p", playerIndex),
+		kv("bp", BP_GetName(purchase.pbg)), kv("kind", pbgKind(purchase.pbg)),
+		kv("mp", cost.manpower), kv("f", cost.fuel), kv("wait", wait), kv("why", why))
+end
+
+---A builder purchase's queue (AAI_C_PendingSquadBuildPurchases): `queue` when drawn, `take` when a builder squad
+---picks it up, `expire` when Economy_SquadBuildPurchaseTimeout ran out with nobody taking it. Its whole cost is
+---held from the queue to the take or the expiry (AAI_C.PendingBuildCost).
+---@param playerIndex integer
+---@param ev string
+---@param purchase AAI_C_PurchaseSetting
+---@param wait number seconds since it was queued
+---@param squadID integer? the builder, on a take
+---@param misses integer? builders whose target search came back empty, on an expiry
+function AAI_CombatLog_BuildQueue(playerIndex, ev, purchase, wait, squadID, misses)
+	local cost = purchase:GetCost(World_GetPlayerAt(playerIndex))
+	line("bq",
+		kv("t", World_GetGameTime()), kv("p", playerIndex), kv("ev", ev),
+		kv("bp", BP_GetName(purchase.pbg)), kv("mp", cost.manpower), kv("mu", cost.munition), kv("f", cost.fuel),
+		kv("wait", wait), kv("sq", squadID), kv("miss", misses))
+end
+
+---One purchase draw, with every candidate's rating: the offline table of what the snare demand
+---would move. A candidate's `:worth:mult` is its AAI_Snare.PurchaseWorth and what its rating
+---multiplied the snare term by, so the term's effect is Demand x worth x mult -- Max x ud, or for an
+---unlock UnlockDemandMax x udo.
+---@param player Player
+---@param list string? main, bg or ammo
+---@param t AAI_C_PurchaseSetting[] the candidates, rated
+---@param cut number the shortlist's cut-off rating
+---@param top number the best rating
+---@param tot integer the shortlist's weights summed
+---@param drawn AAI_C_PurchaseSetting? what the draw landed on, whether bought, saved for or neither
+---@param kept boolean? it landed on what only an open save's hold could pay, and the pass kept the bank
+function AAI_CombatLog_Draw(player, list, t, cut, top, tot, drawn, kept)
+	local n = #t
+	if n == 0 then return end
+	local now = World_GetGameTime()
+	local p = World_GetPlayerIndex(player)
+	list = list or "?"
+	if now >= DRAW_ALL_UNTIL then
+		local byPlayer = drawNext[list]
+		if not byPlayer then
+			byPlayer = {}
+			drawNext[list] = byPlayer
+		end
+		if now < (byPlayer[p] or 0.0) then return end
+		byPlayer[p] = now + DRAW_EVERY
+	end
+	for i = 1, n do
+		local c = t[i]
+		local worth = c.lastSnareWorth or 0.0
+		local part
+		if worth > 0.0 and c.lastSnareFunc then
+			part = sformat("%s:%.3f:%g:%.3f:%.3f", BP_GetName(c.pbg), c.lastPriority, worth, c.lastSnareMult or 1.0,
+				c.lastSnareFunc)
+		elseif worth > 0.0 then
+			part = sformat("%s:%.3f:%g:%.3f", BP_GetName(c.pbg), c.lastPriority, worth, c.lastSnareMult or 1.0)
+		else
+			part = sformat("%s:%.3f", BP_GetName(c.pbg), c.lastPriority)
+		end
+		local need = rawget(c, "lastNeed")
+		if need and need > 0.0 then part = sformat("%s:need=%.3f", part, need) end
+		-- Its own, never a per-squad copy's parent's.
+		local at = rawget(c, "lastAT")
+		if at then
+			for k = 1, #at do drawATParts[k] = sformat("%.3f", at[k]) end
+			for k = #drawATParts, #at + 1, -1 do drawATParts[k] = nil end
+			part = part .. ":at=" .. tconcat(drawATParts, "/")
+			local f = rawget(c, "lastATFunc")
+			if f then part = sformat("%s:atf=%.3f", part, f) end
+		end
+		drawParts[i] = part
+	end
+	for i = #drawParts, n + 1, -1 do drawParts[i] = nil end
+	local ud, have, mean, earm = AAI_Snare.UnitDemand(player)
+	local team = TEUtils.TeamIndex(player)
+	local enemy = TEUtils.EnemyTeamIndex(team)
+	line("draw",
+		kv("t", now), kv("p", p), kv("ls", list),
+		kv("cut", cut), kv("top", top), kv("tot", tot), kv("n", n),
+		kv("have", have), kv("mean", mean), kv("earm", earm), kv("ud", ud),
+		-- The want an unlock reads, from the player's own snare squads alone.
+		kv("udo", (AAI_Snare.UnitDemand(player, true))),
+		-- Both teams' anti-tank as the economy reads it under each measure, and their floor parts.
+		kv("atold", AAI_Snare.EconomyAT(team, "old")), kv("atnew", AAI_Snare.EconomyAT(team, "new")),
+		kv("eatold", AAI_Snare.EconomyAT(enemy, "old", true)), kv("eatnew", AAI_Snare.EconomyAT(enemy, "new", true)),
+		kv("flr", AAI_Snare.TeamFloor(team)), kv("eflr", AAI_Snare.TeamFloor(enemy)),
+		kv("pick", drawn and BP_GetName(drawn.pbg)), kv("keep", kept and 1 or nil),
+		kv("c", tconcat(drawParts, ",")))
+end
+
+---The first shell of a barrage the AI is watching has left the gun: the clock the reaction
+---delay runs on. With the `avoid` row before it and the trace after, a recording gives the
+---wind-up, the flight and where in the shell's flight the answer came.
+---@param casterID SquadID
+---@param playerIndex integer whose area this is
+---@param pos Position the aim point
+---@param delay number seconds from now until the area goes live for this player
+---@param twDelay number? seconds until its team weapons inside react, nil when none will
+function AAI_CombatLog_Shot(casterID, playerIndex, pos, delay, twDelay)
+	line("shot",
+		kv("t", World_GetGameTime()), kv("sq", casterID), kv("p", playerIndex),
+		kv("ax", pos.x), kv("az", pos.z),
+		kv("delay", delay), kv("twdelay", twDelay))
+end
+
+---A barrage cast by any player, as it joins its team's recent barrages (AAI_D.RegisterBarragePos): `spent` is how much
+---of its spot the team's own barrages had already dealt with (AAI_D.BarrageSpent), which Current's pick weighs.
+---@param teamIndex integer
+---@param playerIndex integer
+---@param abilityName string
+---@param pos Position
+---@param radius number
+---@param spent number
+function AAI_CombatLog_Barrage(teamIndex, playerIndex, abilityName, pos, radius, spent)
+	line("brg",
+		kv("t", World_GetGameTime()), kv("p", playerIndex), kv("team", teamIndex), kv("abil", abilityName),
+		kv("x", pos.x), kv("z", pos.z), kv("r", radius), kv("spent", spent))
+end
+
+---One fire-mission read that gave an order, or left the gun to its own fire (`opt=auto`, at most every 10 s a piece):
+---the order (`opt` its kind, `abil` the ability), its target's class (`cls`) and squad or spot, its worth (`w`) and what
+---made it -- the target's value (`v`), smoke's need, the team's spent read, the munitions and a munition's price, and
+---for a target on the move the share of its worth kept (`mv`) and the led spot the cast went to (`lx`, `lz`) --
+---what the gun does on its own (`auto`), the next best order (`alt`, `altw`), and how many targets (`nc`) and orders
+---over the bar (`no`) the read had.
+---@param squad Squad
+---@param r table
+function AAI_CombatLog_Fire(squad, r)
+	line("fire",
+		kv("t", World_GetGameTime()), kv("sq", Squad_GetID(squad)), kv("p", World_GetPlayerIndex(Squad_GetPlayerOwner(squad))),
+		kv("opt", r.opt), kv("abil", r.abil), kv("cls", r.cls), kv("tsq", r.tsq), kv("tx", r.x), kv("tz", r.z), kv("d", r.d),
+		kv("w", r.w), kv("v", r.v), kv("need", r.need), kv("spent", r.spent), kv("mu", r.mu), kv("price", r.price),
+		kv("mv", r.mv), kv("lx", r.lx), kv("lz", r.lz),
+		kv("auto", r.auto), kv("alt", r.alt), kv("altw", r.altw), kv("nc", r.nc), kv("no", r.no))
+end
+
+---One last-ditch volley read (aai_volley.scar), once per escape: the shooter (`sq`) and how it was held (`how`: free,
+---action, pounce), the target (`tsq`, `tbp`) and where the team last saw it (`sx`, `sz`), the spot fired at (`x`, `z`)
+---and its distance (`d`), the seconds the target had been out of sight when the rounds land (`lost`), a gun's turn
+---(`turn`), the share still there (`still`), the weapons that fire (`nw`), the damage (`dmg`), kill chance (`dead`),
+---target's price and the worth (`w`, net of what the wait or chase costs the unit) against the unit's own fire
+---instead (`alt`), the choice (`opt`: wait, chase) with each option's worth and cost (`ww`/`cw`, `wc`/`cc`), the chase's
+---metres and isolation (`need`, `iso`), the reload (`cyc` a round to the next, `rl` left, `aim`, `last` since the unit's
+---last round), the pause drawn (`react`), the hold, whether it went (`go`,
+---`given`) and why not (`why`: norow, noground, packed, blocked, reach, harmless,
+---friends, worth).
+---@param r table
+function AAI_CombatLog_Volley(r)
+	local sq = r.sq
+	local p = Squad_IsValid(sq) and World_GetPlayerIndex(Squad_GetPlayerOwner(Squad_FromID(sq))) or nil
+	line("vol",
+		kv("t", World_GetGameTime()), kv("sq", sq), kv("p", p), kv("how", r.how), kv("tsq", r.tsq), kv("tbp", r.tbp),
+		kv("sx", r.sx), kv("sz", r.sz), kv("x", r.x), kv("z", r.z), kv("d", r.d), kv("lost", r.lost), kv("turn", r.turn),
+		kv("still", r.still), kv("nw", r.nw), kv("dmg", r.dmg), kv("dead", r.dead), kv("price", r.price), kv("w", r.w),
+		kv("alt", r.alt), kv("hold", r.hold), kv("go", r.go), kv("given", r.given), kv("why", r.why),
+		kv("opt", r.opt), kv("ww", r.ww), kv("cw", r.cw), kv("wc", r.wc), kv("cc", r.cc), kv("need", r.need), kv("iso", r.iso),
+		kv("cyc", r.cyc), kv("rl", r.rl), kv("aim", r.aim), kv("last", r.last), kv("react", r.react))
+end
+
+---A volley's hold broken off because it cost its unit more than its fire is worth (`volx`): the health lost since the
+---order at the unit's worth per hit point (`lost`) against the read's worth (`w`).
+---@param sq SquadID
+---@param tsq SquadID?
+---@param lost number
+---@param w number
+function AAI_CombatLog_VolleyAbort(sq, tsq, lost, w)
+	line("volx", kv("t", World_GetGameTime()), kv("sq", sq), kv("tsq", tsq), kv("lost", lost), kv("w", w))
+end
+
+---A given volley's hold run out: what its target lost meanwhile (`dhp` health, `dmen` men) and whether it died (`kill`),
+---from any cause -- read for the recording only -- and the rounds its unit fired at a position meanwhile (`rounds`).
+---@param sq SquadID
+---@param tsq SquadID
+---@param dhp number
+---@param dmen integer
+---@param kill boolean
+---@param rounds integer
+function AAI_CombatLog_VolleyEnd(sq, tsq, dhp, dmen, kill, rounds)
+	line("vole", kv("t", World_GetGameTime()), kv("sq", sq), kv("tsq", tsq), kv("dhp", dhp), kv("dmen", dmen), kv("kill", kill),
+		kv("rounds", rounds))
+end
+
+---A round a unit fired at a position while its volley was open (`volf`): the volley's kind (`how`), the seconds since
+---its order (`dt`), the metres from its spot to where the round was aimed (`off`), and which round of the volley (`n`).
+---@param sq SquadID
+---@param tsq SquadID
+---@param how string
+---@param dt number
+---@param off number
+---@param n integer
+function AAI_CombatLog_VolleyFired(sq, tsq, how, dt, off, n)
+	line("volf", kv("t", World_GetGameTime()), kv("sq", sq), kv("tsq", tsq), kv("how", how), kv("dt", dt), kv("off", off),
+		kv("n", n))
+end
+
+-- A construct read that did not pass prints at most once a squad and kind this often.
+local CONS_EVERY = 10.0
+local consNext = {}   -- kind -> squad id -> game time from which the next failed read may print
+
+---An engineer's sandbag or wire read that reached its threshold (AAI_C_Settings_Helpers' construct requirements): the
+---site it read -- a held point's (`pt`, `pd` the squad's metres to that circle's edge) or where it stood, whether its
+---next build was meant for a held point (`want`, PointDefence_Share), the gate a held point's site failed when the
+---read fell back to where the squad stood (`fb`), a wire read for the far side of a wall on a held point (`ww`), and for
+---the wall the squad itself has just built (`chain`); on a point read, the fences already there (`nw`) and what they
+---added (`rep`) -- and every
+---input of the threshold, so a report can recompute it under other constants. `ok` 1 when it passed and the build was
+---asked for; a failed read prints at most once a CONS_EVERY.
+---@param squad Squad
+---@param r table k ("sb" a wall, "wr" a wire), bp, x, z, cx, cz (wire: the cover spot), pt, pd, hold, want, fb, ww, chain, rnd, base, hq, hist, cov, cem, cap, ptw, grn, gd, thr
+function AAI_CombatLog_Construct(squad, r)
+	local now = World_GetGameTime()
+	local id = Squad_GetID(squad)
+	-- A read a check refused before its threshold (the chain's, with `fb`) carries none.
+	local ok = r.thr ~= nil and r.thr < 0.0
+	local byKind = consNext[r.k]
+	if not byKind then
+		byKind = {}
+		consNext[r.k] = byKind
+	end
+	if not ok then
+		if now < (byKind[id] or 0.0) then return end
+		byKind[id] = now + CONS_EVERY
+	end
+	line("cons",
+		kv("t", now), kv("sq", id), kv("p", World_GetPlayerIndex(Squad_GetPlayerOwner(squad))),
+		kv("k", r.k), kv("bp", r.bp), kv("x", r.x), kv("z", r.z), kv("cx", r.cx), kv("cz", r.cz),
+		kv("pt", r.pt), kv("pd", r.pd), kv("hold", r.hold), kv("want", r.want), kv("fb", r.fb), kv("ww", r.ww),
+		kv("chain", r.chain), kv("nw", r.nw), kv("rep", r.rep), kv("pc", r.pc),
+		kv("rnd", r.rnd), kv("base", r.base), kv("hq", r.hq), kv("hist", r.hist), kv("cov", r.cov), kv("cem", r.cem),
+		kv("cap", r.cap), kv("ptw", r.ptw), kv("grn", r.grn), kv("gd", r.gd), kv("thr", r.thr), kv("ok", ok and 1 or 0))
+end
+
+---A construct action ending: what it built, why it ended -- done, paused (the builder stopped constructing, read as
+---finished), stall (a fence order its builder added nothing to for ConstructAction_FenceStall), attack, hit (the
+---building under fire), gone, timeout, or taken (another lock took the squad) -- and how long after the order. A fence
+---order carries the segments found on its line and how many stood built; every row the order's ends (`x1`..`z2`; a
+---building's are its position and facing point). A fence order with a follow-on queued behind it (a point wall's wire)
+---writes one row for each: `stage` 1 for the first, 2 for the follow-on, whose `bp` is its own.
+---@param squad Squad
+---@param action AAI_ConstructAction
+---@param data AAI_ConstructAction_SquadData
+---@param finished boolean
+function AAI_CombatLog_ConstructEnd(squad, action, data, finished)
+	local now = World_GetGameTime()
+	line("cend",
+		kv("t", now), kv("sq", Squad_GetID(squad)), kv("p", World_GetPlayerIndex(Squad_GetPlayerOwner(squad))),
+		kv("bp", data.bpName or action.bpName), kv("fence", action.fence and 1 or 0), kv("fin", finished and 1 or 0),
+		kv("stage", data.stage),
+		kv("why", data.endWhy or (finished and "done" or "taken")), kv("secs", now - data.orderedAt),
+		kv("started", data.startedConstruction and 1 or 0), kv("seg", data.segments), kv("built", data.built),
+		kv("prog", data.progress), kv("x", (data.pos1.x + data.pos2.x) * 0.5), kv("z", (data.pos1.z + data.pos2.z) * 0.5),
+		kv("x1", data.pos1.x), kv("z1", data.pos1.z), kv("x2", data.pos2.x), kv("z2", data.pos2.z))
+end
+
+-- How far round a dropped fence order's line the `cdrop` row lists entities and counts squads.
+local CDROP_RADIUS = 3.0
+-- At most this many entities listed.
+local CDROP_ENTITIES = 8
+
+---@param eg EGroup
+---@param mid Position
+---@param tag string
+---@param out string[]
+local function cdropEntities(eg, mid, tag, out)
+	for i = 1, EGroup_CountSpawned(eg) do
+		if #out >= CDROP_ENTITIES then break end
+		local e = EGroup_GetSpawnedEntityAt(eg, i)
+		local p = Entity_GetPosition(e)
+		out[#out + 1] = sformat("%s:%s@%.1f", tag, BP_GetName(Entity_GetBlueprint(e)),
+			sqrt((p.x - mid.x) ^ 2 + (p.z - mid.z) ^ 2))
+	end
+	EGroup_Clear(eg)
+end
+
+---@param player Player
+---@param sg SGroup
+---@param mid Position
+---@param owner OwnerType
+---@param self Squad
+---@return integer
+local function cdropSquads(player, sg, mid, owner, self)
+	SGroup_Clear(sg)
+	World_GetSquadsNearPoint(player, sg, mid, CDROP_RADIUS, owner)
+	local n = 0
+	for i = 1, SGroup_CountSpawned(sg) do
+		if SGroup_GetSpawnedSquadAt(sg, i) ~= self then n = n + 1 end
+	end
+	SGroup_Clear(sg)
+	return n
+end
+
+---A fence order given up as dropped (AAI_ConstructAction: its squad neither walked nor built for
+---ConstructAction_FenceStall since the order): the squad's state at that moment -- pinned, suppressed, garrisoned,
+---retreating, given a destination, constructing, under attack, its men -- its distance from the line, whether the line's
+---ends and middle take the blueprint now (TEUtils.CanConstructOnPosition, unfaced), and every entity (`own`, `ally`,
+---`enemy`, `world`) and the squads of each side within CDROP_RADIUS of the line's middle. Written only on a drop, to
+---name why the game took the order and never began it.
+---@param squad Squad
+---@param pbg EntityPBG
+---@param data AAI_ConstructAction_SquadData
+function AAI_CombatLog_ConstructDrop(squad, pbg, data)
+	local player = Squad_GetPlayerOwner(squad)
+	local p1, p2 = data.pos1, data.pos2
+	local mid = World_Pos((p1.x + p2.x) * 0.5, p1.y, (p1.z + p2.z) * 0.5)
+	local pos = Squad_GetPosition(squad)
+	local eg = EGroup_CreateIfNotFound("aai_combatlog_cdrop")
+	local ents = {}
+	EGroup_Clear(eg)
+	World_GetEntitiesNearPoint(player, eg, mid, CDROP_RADIUS, OT_Player)
+	cdropEntities(eg, mid, "own", ents)
+	World_GetEntitiesNearPoint(player, eg, mid, CDROP_RADIUS, OT_Ally)
+	cdropEntities(eg, mid, "ally", ents)
+	World_GetEntitiesNearPoint(player, eg, mid, CDROP_RADIUS, OT_Enemy)
+	cdropEntities(eg, mid, "enemy", ents)
+	World_GetNeutralEntitiesNearPoint(eg, mid, CDROP_RADIUS)
+	cdropEntities(eg, mid, "world", ents)
+	local sg = SGroup_CreateIfNotFound("aai_combatlog_cdrop")
+	line("cdrop",
+		kv("t", World_GetGameTime()), kv("sq", Squad_GetID(squad)), kv("p", World_GetPlayerIndex(player)),
+		kv("bp", BP_GetName(pbg)), kv("stage", data.stage), kv("secs", World_GetGameTime() - data.orderedAt),
+		kv("pin", Squad_IsPinned(squad) and 1 or 0), kv("sup", Squad_IsSuppressed(squad) and 1 or 0),
+		kv("held", Squad_IsInHoldEntity(squad) and 1 or 0), kv("retr", Squad_IsRetreating(squad) and 1 or 0),
+		kv("dest", Squad_HasDestination(squad) and 1 or 0), kv("cons", Squad_IsConstructing(squad) and 1 or 0),
+		kv("atk", Squad_IsUnderAttack(squad, 5.0) and 1 or 0), kv("men", Squad_Count(squad)),
+		kv("d", sqrt((pos.x - mid.x) ^ 2 + (pos.z - mid.z) ^ 2)),
+		kv("okA", TEUtils.CanConstructOnPosition(player, p1, pbg) and 1 or 0),
+		kv("okM", TEUtils.CanConstructOnPosition(player, mid, pbg) and 1 or 0),
+		kv("okB", TEUtils.CanConstructOnPosition(player, p2, pbg) and 1 or 0),
+		kv("sqOwn", cdropSquads(player, sg, mid, OT_Player, squad)), kv("sqAlly", cdropSquads(player, sg, mid, OT_Ally, squad)),
+		kv("sqEnemy", cdropSquads(player, sg, mid, OT_Enemy, squad)),
+		kv("x1", p1.x), kv("z1", p1.z), kv("x2", p2.x), kv("z2", p2.z), kv("ents", tconcat(ents, ",")))
+end
+
+-- How far round a snare's caster the nearest enemy vehicle is looked for.
+local CAST_VEHICLE_RADIUS = 100.0
+
+---A snare ability used: whether the AI throws its snares at all, and can afford them.
+---@param squad Squad the caster
+---@param abilityName string
+function AAI_CombatLog_Cast(squad, abilityName)
+	local player = Squad_GetPlayerOwner(squad)
+	local pos = Squad_GetPosition(squad)
+	local sg = SGroup_CreateIfNotFound("aai_combatlog_cast")
+	World_GetSquadsNearPoint(player, sg, pos, CAST_VEHICLE_RADIUS, OT_Enemy)
+	local best
+	for i = 1, SGroup_CountSpawned(sg) do
+		local other = SGroup_GetSpawnedSquadAt(sg, i)
+		if TEUtils.IsSquadVehicle(other) then
+			local d = World_DistancePointToPoint(pos, Squad_GetPosition(other))
+			if not best or d < best then best = d end
+		end
+	end
+	SGroup_Clear(sg)
+	line("cast",
+		kv("t", World_GetGameTime()), kv("sq", Squad_GetID(squad)),
+		kv("p", World_GetPlayerIndex(player)), kv("abil", abilityName),
+		kv("mu", Player_GetResource(player, RT_Munition)), kv("vd", best))
+end
+
+---@param e Entity
+local function fatkMember(e)
+	local c = fatkCount
+	local invulnerable = Entity_IsInvulnerable(e)
+	local targeting = Entity_GetTargetingType(e)
+	c.n = c.n + 1
+	if invulnerable then c.inv = c.inv + 1 end
+	if targeting == Targeting_Automatic then
+		c.a = c.a + 1
+		if not invulnerable then c.av = c.av + 1 end
+	elseif targeting == Targeting_Manual then
+		c.m = c.m + 1
+	elseif targeting == Targeting_None then
+		c.x = c.x + 1
+	end
+end
+
+---Which force-attack list the squad update is running: the `ooc` of the `fatk` rows its picks write.
+---@param outOfCombat boolean?
+function AAI_CombatLog_ForceAttackList(outOfCombat)
+	fatkList = outOfCombat
+end
+
+---A target a picker chose (`ev=pick`), or passed over for AAI_C.IsWorthFire alone (`ev=skip`).
+---`worth` is what AAI_C.IsWorthFire says now, console overrides included; the member counts are
+---the engine's own reads, so a medic shows as one whatever it has been set to.
+---@param actor Squad|Entity
+---@param act string
+---@param target Squad|Entity|Position
+---@param picked boolean
+function AAI_CombatLog_ForceAttack(actor, act, target, picked)
+	local actorIsSquad = scartype(actor) == ST_SQUAD
+	local actorID = actorIsSquad and Squad_GetID(actor) or Entity_GetID(actor)
+	local kind = scartype(target)
+	local targetID = nil
+	if kind == ST_SQUAD then targetID = Squad_GetID(target)
+	elseif kind == ST_ENTITY then targetID = Entity_GetID(target) end
+	local t = World_GetGameTime()
+	local key = sformat("%s%d:%s:%s:%s", actorIsSquad and "s" or "e", actorID, act,
+		picked and "pick" or "skip", tostring(targetID))
+	local last = fatkLast[key]
+	if last and t - last < FATK_INTERVAL then return end
+	fatkLast[key] = t
+
+	local c = fatkCount
+	c.n, c.inv, c.a, c.m, c.x, c.av = 0, 0, 0, 0, 0, 0
+	local bp, worth, inSquad, targetPos
+	if kind == ST_SQUAD then
+		bp = BP_GetName(Squad_GetBlueprint(target))
+		for i = 0, Squad_Count(target) - 1 do fatkMember(Squad_EntityAt(target, i)) end
+		worth = picked and AAI_C.IsSquadWorthFire(target)
+		targetPos = Squad_GetPosition(target)
+	elseif kind == ST_ENTITY then
+		bp = BP_GetName(Entity_GetBlueprint(target))
+		fatkMember(target)
+		worth = picked and AAI_C.IsWorthFire(target)
+		inSquad = Entity_IsPartOfSquad(target)
+		targetPos = Entity_GetPosition(target)
+	else
+		targetPos = target
+	end
+	local pos = actorIsSquad and Squad_GetPosition(actor) or Entity_GetPosition(actor)
+	local owner = actorIsSquad and Squad_GetPlayerOwner(actor) or Entity_GetPlayerOwner(actor)
+	line("fatk",
+		kv("t", t), kv(actorIsSquad and "sq" or "ent", actorID), kv("p", World_GetPlayerIndex(owner)),
+		kv("act", act), kv("ooc", fatkList), kv("ev", picked and "pick" or "skip"),
+		kv(kind == ST_SQUAD and "tsq" or "te", targetID), kv("tbp", bp), kv("worth", worth),
+		kv("n", bp and c.n), kv("inv", bp and c.inv), kv("a", bp and c.a), kv("m", bp and c.m),
+		kv("x", bp and c.x), kv("av", bp and c.av), kv("insq", inSquad),
+		kv("tx", targetPos and targetPos.x), kv("tz", targetPos and targetPos.z),
+		kv("d", targetPos and World_DistancePointToPoint(pos, targetPos)))
+end
+
+---What one squad did about an avoidance area it stood in: `act` is skip_heading, stop, exit (walked to the way out
+---in `exit`), retreat or tw_retreat (`why` pinned, unsafe -- the best way out still meets a stronger enemy -- or
+---panic, the roll on `chance`), with the lateness that chance was read at and the safety it was holding.
+---@param squadInfo AAI_SquadInfo
+---@param squadID SquadID
+---@param squadPos Position
+---@param pos Position the area's centre
+---@param radius number
+---@param outer boolean
+---@param threatMult number
+---@param dist number the squad from the centre
+---@param act string
+---@param exit AAI_C_BarrageExit?
+---@param late number?
+---@param chance number?
+---@param why string?
+---@param lockUntil number?
+---@param pressure number? the enemy's pressure on it (AAI_C.AvoidPressure)
+---@param urge number? its own state's push (AAI_C.AvoidUrge)
+function AAI_CombatLog_AvoidMove(squadInfo, squadID, squadPos, pos, radius, outer, threatMult, dist, act,
+		exit, late, chance, why, lockUntil, pressure, urge)
+	local t = World_GetGameTime()
+	line("amove",
+		kv("t", t),
+		kv("sq", squadID),
+		kv("bp", squadInfo.bpName),
+		kv("act", act), kv("why", why),
+		kv("d", dist), kv("r", radius), kv("outer", outer),
+		kv("thr", threatMult), kv("late", late), kv("chance", chance), kv("pres", pressure), kv("urge", urge),
+		kv("ex_x", exit and exit.x), kv("ex_z", exit and exit.z), kv("ex_walk", exit and exit.walk),
+		kv("ex_in", exit and exit.inside), kv("ex_fw", exit and exit.forward), kv("ex_en", exit and exit.ratio),
+		kv("ex_reach", exit and exit.reachIn), kv("ex_dg", exit and exit.danger), kv("ex_cost", exit and exit.cost),
+		kv("ex_unsafe", exit and exit.unsafe), kv("lockt", lockUntil and lockUntil - t),
+		kv("lock", AAI_LockStatusToString(squadInfo.lockStatus)),
+		kv("se", squadInfo.lastSafetyEval), kv("rd", squadInfo.lastRetreatDemand),
+		kv("x", squadPos.x), kv("z", squadPos.z),
+		kv("ax", pos.x), kv("az", pos.z))
+end
+
+---One squad's answer to a strike it could not see land (`kind` v1) or to a steered one's marker (`kind` track):
+---`act` is retreat, pull, spread or stay, `why` how it came to be in danger (cast, react, near); the rest key/value.
+---@param kind string
+---@param squadInfo AAI_SquadInfo
+---@param playerIndex integer
+---@param act string
+---@param why string?
+function AAI_CombatLog_Strike(kind, squadInfo, playerIndex, act, why, ...)
+	local n = select('#', ...)
+	local extra = {}
+	for i = 1, n - 1, 2 do
+		local k, v = select(i, ...)
+		if k and v ~= nil then extra[#extra + 1] = k .. "=" .. num(v) end
+	end
+	local pos = Squad_IsValid(squadInfo.squadID) and Squad_GetPosition(squadInfo.squad) or nil
+	line("strike", kv("t", World_GetGameTime()), kv("kind", kind), kv("sq", squadInfo.squadID), kv("bp", squadInfo.bpName),
+		kv("p", playerIndex), kv("act", act), kv("why", why),
+		kv("x", pos and pos.x or nil), kv("z", pos and pos.z or nil),
+		#extra > 0 and tconcat(extra, "\t") or nil)
+end
+
+--#endregion hooks
+
+--#region Marks and arming
+
+-- Scratch for the army snapshot, reused: positions of one team's squads and each one's
+-- nearest friendly distance.
+local armyX, armyZ, armyNN, armyPts, armyLocks = {}, {}, {}, {}, {}
+
+---One `army` row per team: how many squads, how many hold a task and to how many distinct
+---points, the most on any one point, how many stand alone, the median nearest-friendly
+---distance, the lock mix, and the enemy's view of this army as POI groups. This is the
+---"sent one by one" reading, sampled with every mark.
+---@param t number
+local function armyRows(t)
+	if not AAI_C or not AAI_C.ForEachSquadInfo or not AAI_LockStatusToString then return end
+	for team = 1, 2 do
+		local n, tasked, alone, points, maxpt = 0, 0, 0, 0, 0
+		local pts, locks = armyPts, armyLocks
+		for k in pairs(pts) do pts[k] = nil end
+		for k in pairs(locks) do locks[k] = nil end
+		local xs, zs, m = armyX, armyZ, 0
+		AAI_C.ForEachSquadInfo(function(si)
+			if not si.squad or not Squad_IsValid(si.squadID) then return end
+			local squad = si.squad
+			if Squad_AliveCount(squad) <= 0
+					or TEUtils.TeamIndex(Squad_GetPlayerOwner(squad)) ~= team then
+				return
+			end
+			n = n + 1
+			local lock = AAI_LockStatusToString(si.lockStatus)
+			locks[lock] = (locks[lock] or 0) + 1
+			if si.task and si.task.entity then
+				tasked = tasked + 1
+				local e = Entity_GetID(si.task.entity)
+				local c = (pts[e] or 0) + 1
+				pts[e] = c
+				if c == 1 then points = points + 1 end
+				if c > maxpt then maxpt = c end
+			end
+			local pos = Squad_GetPosition(squad)
+			m = m + 1
+			xs[m], zs[m] = pos.x, pos.z
+		end)
+		-- Nearest friendly squad for each squad. Quadratic, but a few thousand pairs every
+		-- few seconds, and only while a session is open.
+		local nn = armyNN
+		for i = #nn, 1, -1 do nn[i] = nil end
+		for i = 1, m do
+			local best
+			local xi, zi = xs[i], zs[i]
+			for j = 1, m do
+				if j ~= i then
+					local dx, dz = xs[j] - xi, zs[j] - zi
+					local d = dx * dx + dz * dz
+					if not best or d < best then best = d end
+				end
+			end
+			local dist = best and sqrt(best) or 999.0
+			nn[i] = dist
+			if dist > ARMY_ALONE_DIST then alone = alone + 1 end
+		end
+		table.sort(nn)
+		local nnmed = m > 0 and nn[(m + 1) // 2] or nil
+		local lockParts = {}
+		for k, v in pairs(locks) do lockParts[#lockParts + 1] = k .. ":" .. v end
+		table.sort(lockParts)
+		local v = AAI_POI_Var
+		local conc = v and v.ObservedConcentrations and v.ObservedConcentrations[team]
+		local blobs = v and v.Blobs and v.Blobs[team]
+		local own = v and v.Concentrations and v.Concentrations[team]
+		local sh = v and v.Strongholds and v.Strongholds[team]
+		local concMass, seenMass = 0.0, 0.0
+		if conc then
+			for k = 1, #conc do
+				concMass = concMass + conc[k].believed
+				seenMass = seenMass + conc[k].seen
+			end
+		end
+		-- The enemy's picture of this team's defended ground, and the share of its mass in it.
+		local shMass, guard, aoe = 0.0, 0.0, 0.0
+		if sh then
+			for k = 1, #sh do
+				shMass = shMass + sh[k].believed
+				guard = guard + (sh[k].guard or 0.0)
+				aoe = aoe + (sh[k].aoe or 0.0)
+			end
+		end
+		local vpRow = AAI_C_Var and AAI_C_Var.vpRead and AAI_C_Var.vpRead[team]
+		local tw = AAI_D_Var and AAI_D_Var.TeamTotalWeights and AAI_D_Var.TeamTotalWeights[team]
+		line("army",
+			kv("t", t), kv("team", team), kv("n", n),
+			-- The team's anti-tank without snares, and its snare.
+			kv("tat", tw and tw[AAI_D_WeightType.AntiTank]), kv("tsn", tw and tw[AAI_D_WeightType.Snare]),
+			kv("tasked", tasked), kv("points", points), kv("maxpt", maxpt),
+			kv("alone", alone), kv("nnmed", nnmed),
+			kv("locks", #lockParts > 0 and tconcat(lockParts, "|") or nil),
+			-- What the enemy currently believes about this team, as groups.
+			kv("conc", conc and #conc), kv("concmass", concMass), kv("seenmass", seenMass),
+			kv("blobs", blobs and #blobs), kv("own", own and #own),
+			kv("sh", sh and #sh), kv("shmass", shMass),
+			kv("guarded", concMass > 0.0 and shMass / concMass or 0.0),
+			-- What the enemy cannot place of this team: mass believed to exist but not
+			-- located anywhere, and how many of this team's units it tracks through the fog.
+			kv("unloc", AAI_POI_Var.Unlocated and AAI_POI_Var.Unlocated[team]),
+			kv("guard", guard), kv("aoe", aoe),
+			-- This team's own deliberateness reading, as the tasking layer last computed it.
+			kv("d", AAI_Tasking and AAI_Tasking.Deliberateness
+				and AAI_Tasking.Deliberateness(team).d or nil),
+			kv("d_time", AAI_Tasking and AAI_Tasking.Deliberateness
+				and AAI_Tasking.Deliberateness(team).timeRamp or nil),
+			kv("d_guard", AAI_Tasking and AAI_Tasking.Deliberateness
+				and AAI_Tasking.Deliberateness(team).guard or nil),
+			kv("cover", AAI_Tasking and AAI_Tasking.Deliberateness
+				and AAI_Tasking.Deliberateness(team).coverage or nil),
+			kv("covern", AAI_Tasking and AAI_Tasking.Deliberateness
+				and AAI_Tasking.Deliberateness(team).coverN or nil),
+			kv("tradedrop", AAI_Tasking and AAI_Tasking.Deliberateness
+				and AAI_Tasking.Deliberateness(team).tradeDrop or nil),
+			-- This team's posture (TASKING.md 3c) and the two readings behind it.
+			kv("posture", AAI_Tasking and AAI_Tasking.Deliberateness
+				and AAI_Tasking.Deliberateness(team).posture or nil),
+			kv("share", AAI_Tasking and AAI_Tasking.Deliberateness
+				and AAI_Tasking.Deliberateness(team).share or nil),
+			-- The share of the map's points it owns, neutral included, and of the held territory
+			-- (AAI_C.HeldShareOf, whatever Tasking_TerritoryHeldShare says), for every team whichever AI plays it.
+			kv("held", AAI_C and AAI_C.PointsHeldShare and AAI_C.PointsHeldShare(team) or nil),
+			kv("terr", AAI_C and AAI_C.HeldShareOf and AAI_C.HeldShareOf(AAI_C.PointsHeldShare(team),
+				AAI_C.PointsHeldShare(TEUtils.EnemyTeamIndex(team)), AAI_C.PointsUnclaimed) or nil),
+			kv("dugin", AAI_Tasking and AAI_Tasking.Deliberateness
+				and AAI_Tasking.Deliberateness(team).dugIn or nil),
+			kv("grind", AAI_Tasking and AAI_Tasking.Deliberateness
+				and AAI_Tasking.Deliberateness(team).grind),
+			kv("race", AAI_Tasking and AAI_Tasking.VPRace and AAI_Tasking.VPRace(team) or nil),
+			-- The ticket race behind it (AAI_Tasking.UpdateVPRead): tickets and VPs held, the
+			-- point reading (own urgency, close-out, their nearest: the pressure on VPs) and the
+			-- stance reading's own urgency.
+			kv("tk", vpRow and vpRow.tk), kv("vps", vpRow and vpRow.vps),
+			kv("vpu", vpRow and vpRow.u), kv("vpc", vpRow and vpRow.c), kv("vpr", vpRow and vpRow.r),
+			kv("vsu", vpRow and vpRow.su),
+			-- The team's fuel want, the floating and in-hand fuel of its AI players summed, and
+			-- the share of the map's fuel income it holds.
+			kv("fwant", AAI_C_Var and AAI_C_Var.fuelWant and AAI_C_Var.fuelWant[team]),
+			kv("ffloat", AAI_C_Var and AAI_C_Var.fuelFloat and AAI_C_Var.fuelFloat[team]),
+			kv("fbank", AAI_C_Var and AAI_C_Var.fuelBank and AAI_C_Var.fuelBank[team]),
+			kv("fshare", AAI_C and AAI_C.FuelPointShare and (AAI_C.FuelTotal or 0.0) > 0.0
+				and AAI_C.FuelPointShare(team) or nil))
+	end
+end
+
+---The button's heartbeat, and the log's. A `mark` row every few seconds is what makes a gap
+---between `upd` rows readable as a stall rather than as a session that had already stopped.
+function AAI_CombatLog_Refresh()
+	if AAI_CombatLog_Session and AAI_CombatLog_Session.open then
+		local t = World_GetGameTime()
+		if t - lastMark >= MARK_INTERVAL then
+			lastMark = t
+			-- Victory points held per team, so a run's outcome is readable from the marks alone. The
+			-- engine answers each player with the team's count, so one player a team.
+			local vp = { 0, 0 }
+			for team = 1, 2 do
+				local first = AAI_FirstPlayers and AAI_FirstPlayers[team]
+				if first then vp[team] = Player_GetNumVictoryPoints(first) end
+			end
+			line("mark",
+				kv("t", t), kv("dur", t - startTime),
+				kv("updates", updates), kv("units", unitCount),
+				kv("deaths", deaths), kv("rows", rows),
+				kv("vp1", vp[1]), kv("vp2", vp[2]))
+			armyRows(t)
+			playerRows(t)
+			bridgeRows(t)
+		end
+	end
+end
+
+---Arms a session on its own when a person is playing, so a played game is always on record. Named
+---for the dev loop's game-over stop, which keeps "human" unless a test label was set.
+function AAI_CombatLog_ArmForHuman()
+	if not combatLog_enabled or not AAI_CombatLog_Session or AAI_CombatLog_Session.open then return end
+	AAI_CombatLog_GameOverLabel = AAI_CombatLog_GameOverLabel or "human"
+	AAI_CombatLog_SessionStart()
+end
+
+function AAI_CombatLog_Init()
+	if not combatLog_enabled then return end
+	for i = 1, World_GetPlayerCount() do
+		if isHumanPlayer(i) then
+			Rule_AddOneShot(AAI_CombatLog_ArmForHuman, 2.0)
+			break
+		end
+	end
+end
+
+--#endregion Marks and arming
+
+-- Nothing else here may be named `AAI_CombatLog_<delegate>`: core invokes those by name, and
+-- `AAI_CombatLog_Start` opened a session by itself until it was renamed.
+Core_RegisterModule("AAI_CombatLog")
+
+function AAI_CombatLog_OnInit()
+	AAI_CombatLog_Session = { open = false, number = 0 }
+end
+
+-- A load restores the session flag but not the record, which this file's scope has just
+-- cleared, so an interrupted recording says so instead of going quiet.
+function AAI_CombatLog_OnGameRestore()
+	if not AAI_CombatLog_Session then
+		AAI_CombatLog_Session = { open = false, number = 0 }
+	elseif AAI_CombatLog_Session.open then
+		AAI_CombatLog_Session.open = false
+		print(sformat("%s\t=== COMBAT LOG STOP #%d  t=%.2f  reason=load ===",
+			PREFIX, AAI_CombatLog_Session.number, World_GetGameTime()))
+	end
+end
+
+---A test loop may name the session before the match ends (AAI_CombatLog_GameOverLabel, set by
+---the dev helpers); a match that ends on its own then keeps that name instead of "gameover".
+function AAI_CombatLog_OnGameOver()
+	AAI_CombatLog_SessionStop(AAI_CombatLog_GameOverLabel or "gameover")
+end

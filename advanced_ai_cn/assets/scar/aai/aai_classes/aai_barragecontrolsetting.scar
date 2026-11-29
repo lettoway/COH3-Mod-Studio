@@ -1,0 +1,46 @@
+
+---@class AAI_BarrageControlSetting : class
+---@field range number unused: nothing reads it
+---@field actions AAI_Ability[]
+---@field reach number? the longest range its barrages are cast to (AAI_BarrageControlSetting:Reach)
+---@field fireRest AAI_Ability[]? the abilities the fire mission leaves to their own pick (aai_fire.scar)
+AAI_BarrageControlSetting = {
+	__skipsave = true,
+
+	range = 50.0,
+}
+
+---@param o? AAI_BarrageControlSetting
+---@return AAI_BarrageControlSetting
+function AAI_BarrageControlSetting:newDefault(range, actions, o)
+	o = o or {}
+	o.__index = self
+	o.range = range
+	o.actions = actions
+	setmetatable(o, o)
+	return o
+end
+
+---@param o? AAI_BarrageControlSetting
+---@return AAI_BarrageControlSetting
+function AAI_BarrageControlSetting:new(o)
+	o = o or {}
+	o.__index = self
+	setmetatable(o, o)
+	assert(o.actions)
+	return o
+end
+
+---The longest range this piece's barrages are cast to, from its actions' own target ranges.
+---@return number
+function AAI_BarrageControlSetting:Reach()
+	local reach = rawget(self, "reach")
+	if reach then return reach end
+	reach = 0.0
+	for i=1,#self.actions do
+		local params = self.actions[i].targetParams
+		if params and params.range and params.range > reach then reach = params.range end
+	end
+	self.reach = reach
+	return reach
+end

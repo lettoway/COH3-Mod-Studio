@@ -1,0 +1,493 @@
+
+local TeamIndex = TEUtils.TeamIndex
+
+---@class AAI_C_MilitaryTargetType : integer
+
+---@type AAI_C_MilitaryTargetType
+AAI_C_MilitaryTarget_Default = 1
+---@type AAI_C_MilitaryTargetType
+AAI_C_MilitaryTarget_Engineer = 2
+---@type AAI_C_MilitaryTargetType
+AAI_C_MilitaryTarget_Safe = 3
+---@type AAI_C_MilitaryTargetType
+AAI_C_MilitaryTarget_LightVehicle = 4
+---@type AAI_C_MilitaryTargetType
+AAI_C_MilitaryTarget_ATGun = 5
+---@type AAI_C_MilitaryTargetType
+AAI_C_MilitaryTarget_Vehicle = 6
+---@type AAI_C_MilitaryTargetType
+AAI_C_MilitaryTarget_ATVehicle = 7
+---@type AAI_C_MilitaryTargetType
+AAI_C_MilitaryTarget_Emplacement = 8
+---@type AAI_C_MilitaryTargetType
+AAI_C_MilitaryTarget_DefEmplacement = 9
+---@type AAI_C_MilitaryTargetType
+AAI_C_MilitaryTarget_Indirect = 10
+---@type AAI_C_MilitaryTargetType
+AAI_C_MilitaryTarget_Paradrop = 11
+-- Machine guns. Scored as Default is, less the friendly-line terms and the away-from-the-middle
+-- term: they were on Default itself, which is why they were the furthest forward of any team weapon.
+---@type AAI_C_MilitaryTargetType
+AAI_C_MilitaryTarget_Support = 12
+
+AAI_C_MilitaryTarget_Count = 12
+
+---@class AAI_C_MilitaryPointType : integer
+
+---@type AAI_C_MilitaryPointType
+AAI_C_MilitaryPointType_StrategicPoint = 1
+---@type AAI_C_MilitaryPointType
+AAI_C_MilitaryPointType_VictoryPoint = 2
+---@type AAI_C_MilitaryPointType
+AAI_C_MilitaryPointType_Other = 3
+
+---@class AAI_C_MilitaryPoint : class
+---@field pdWallBack number[]? per team, the metres its point walls stand further back after one the engine never started
+---@field pdWireOut number[]? per team, the metres its walls' wire stands further out after one the game dropped
+---@field defSeen number[]? per team, the believed enemy mass near the point actually seen, before the expected attack
+---@field neck number[]? per team, 0..1: how much of the held ground hangs on this point (AAI_C.UpdateSupplyRead)
+---@field neckWorth number[]? per team, the capture worth of the held points its loss would cut off
+---@field cut number[]? per team, 1 when the team holds it but it is not supplied from the team's HQs
+---@field cutBase number[]? per team, the baseline cut-off value: worth of its other ground holding it keeps supplied (AAI_C.CutBaseline)
+---@field cutBaseN number[]? per team, cutBase over the map's largest
+---@field graphNode integer? its sector's node in AAI_C_Var.pointGraph
+---@field claimed boolean? true once any team has held it (AAI_C.HeldShareOf)
+---@field reconnWorth number[]? per team, on a point it does not hold: the cut-off pocket of its own its capture would join back
+---@field reach integer[]? per team, on a point it does not hold: 0 when it borders none of the team's supplied ground, so it would be cut off once taken
+---@field approachWorth number[]? per team, on a point it does not hold that borders the supplied ground: its share of the cut-off points' worth its capture opens the way to
+---@field ownCapture number[]? per team, on a point it does not hold: its own capture worth, before the supply terms
+---@field retake number[]? per team: what a lone squad would be paid to take it, unguarded (MilitaryPoint_DefendRetakeShare)
+---@field chokeC number[]? per team, 0..1 how narrow its chokepoint on the enemy's side is (AAI_C.PointChoke)
+---@field chokeX number[]? per team, that chokepoint's position
+---@field chokeZ number[]?
+---@field approachOpen table? the openness of its approaches, cached per team
+---@field lastCall number? the call term at its last weighing, for the recorder; likewise the last* below
+---@field lastAnchor number?
+---@field lastPair number?
+---@field lastArmor number?
+---@field lastCompany integer?
+---@field lastCrowd number?
+---@field lastCross number? the walk's AAI_C.CrossFactor, when over 1
+---@field screenDir table<integer, number[]|false>? per team, the way an attack would come to it (AAI_C.ScreenAhead)
+---@field lastStall number? a fed lone enemy's answer cut at the last draw (Stall_AnswerCut, AAI_Help.StallTask)
+---@field lastStallFlank number? the lean to a point flanking a lone enemy at the last draw (Stall_FlankCapture)
+---@field lastDir number? the director's pull at the squad's last draw (AAI_Director.TaskPull)
+---@field lastEnRoute number? the share of the best point's weight it took at the last draw, lying on the way there (Tasking_EnRoute*)
+---@field lastFollow number? the fight-follow multiplier at the last draw (Tasking_FightFollow*)
+---@field lastWindow number? the retreat window's read at the last draw (Tasking_Window*)
+---@field lastStand number? the ground in front of it at the last draw (AAI_C.PointStandZ)
+---@field standZ table<integer, { t: number, z: number? }>? per team, that read and when it was made
+---@field lastEffort number? the main effort's multiplier at the last draw (Director_Effort*)
+---@field lastEffortLane number? the share of that pull a squad drawn inward from its lane kept (Director_EffortLaneCut)
+---@field lastLane number? the lane's multiplier at the last draw (Tasking_LaneBias)
+---@field lastFlank number? the flank lean's multiplier at the last draw (Tasking_InfantryFlankBias, Tasking_VehicleFlankBias)
+---@field lastClaimed boolean? another squad of ours held its capturer slot at the last weighing
+---@field lastLeanShare number?
+---@field lastFront number?
+---@field lastHelp number?
+---@field lastSpace integer?
+---@field lastSnare number?
+---@field lastSnareArmor number?
+---@field lastSnareCover number?
+---@field lastSnareGuard number?
+---@field entity Entity
+---@field entityID EntityID? read once at creation; the handle goes nil when the entity is removed
+---@field eg EGroup
+---@field isVP boolean
+---@field canBeCaptured boolean
+---@field sectorID SectorID
+---@field timeoutTime number
+---@field timesTimedout integer
+---@field priority table<AAI_C_MilitaryTargetType, number[]>
+---@field lastWeight number
+---@field lastPathLen integer   nodes on the route scored with lastWeight; the recorder reads it
+---@field lastFire number?     the share of the picking squad's health its walk and stand there spend in remembered guns' fire
+---@field lastPathCached boolean
+---@field lastPath TE_PathfindNode[]? the route scored with lastWeight, point end first
+---@field lastTraffic number? the traffic term taken off lastWeight
+---@field lastWalk number? the walk's direction term in lastWeight (Tasking_WalkLean)
+---@field randVal number[]
+---@field threat number[]
+---@field threatPure number[]
+---@field threatHistory number[]
+---@field threatAT number[]
+---@field threatSnare number[] the Snare grid, indexed as threatAT
+---@field threatATHistory number[]
+---@field threatArmor number[]
+---@field emplacementValue number[]
+---@field captureValue number[]
+---@field guard number[] 0..1, how heavily the enemy holds it
+---@field bpName string? the entity's blueprint name, read once
+---@field captureR number|false? the radius of the circle about the flag inside its capture area, false for none (AAI_C.CaptureRadius)
+---@field stake number[] the point's value before geometry: attack side plus the opening fuel bonus;
+---on a point the team holds, its defence worth
+---@field fuel number[] the fuel part of the attack side (AAI_C.FuelPointValue)
+---@field fuelOpen number[] the opening fuel bonus (AAI_C.EarlyFuelBonus)
+---@field fuelContest number[] the opening's focus on fuel fought over: focus x side share x nearness to the midline
+---@field fight number[] 0..1, how much the point is being fought over: contested, targeted, lost
+---lately, or held and about to be attacked
+---@field defNeed number[] 0..1, on a point the team holds: how much it needs defending (AAI_C.DefenceNeed)
+---@field defEe number[] the believed attack behind defNeed, the flag's drop included
+---@field defO number[] our own mass behind defNeed, near the point or tasked to it
+---@field defWorth number[] what the point is worth at full need: DefendScale x its capture value
+---@field threatPull number[] the enemy-presence term of the attack value, which the fight pull carries
+---@field lostAt number[] game time the team last lost the point, 0 never
+---@field lateral number 0 on the line between the bases, 1 at a flank edge; 0 until the HQs are known
+---@field lastLean number? the centre lean taken off lastWeight by a team weapon's last search
+---@field taskedSquads SGroup[]
+---@field capturerSquadsIDs SquadID[]
+---@field defenderIDs SquadID[]? per team, on a point it holds: the squad the dispatcher sent to stand on it, 0 none (Capture_DefendShare)
+---@field lastUpdateOwner integer
+---@field autoswitchOwnerMilitaryPoints AAI_C_MilitaryPoint[]
+---@field pathfindNode TE_PathfindNode
+AAI_MilitaryPointClass = {
+	__skipsave = true,
+}
+
+function AAI_MilitaryPointClass:__tostring()
+	return "MilPt: "..BP_GetName(Entity_GetBlueprint(self.entity)).." ("..Entity_GetID(self.entity)..")"
+end
+
+---@param entity Entity
+---@param o? AAI_C_MilitaryPoint
+---@return AAI_C_MilitaryPoint
+function AAI_MilitaryPointClass:new(entity, o)
+	o = o or {}
+
+	o.entity = entity
+	o.entityID = Entity_GetID(entity)
+
+	o.eg = EGroup_CreateUnique()
+	EGroup_Single(o.eg, entity)
+
+	o.bpName = BP_GetName(Entity_GetBlueprint(entity))
+	o.isVP = Entity_IsVictoryPoint(entity)
+	o.canBeCaptured = o.isVP or Entity_IsStrategicPoint(entity)
+	o.sectorID = World_GetTerritorySectorID(Entity_GetPosition(entity))
+	o.timeoutTime = 0.0
+	o.timesTimedout = 0
+
+	o.priority = {}
+	for i=1,AAI_C_MilitaryTarget_Count do
+		o.priority[i] = {0.0, 0.0}
+	end
+
+	o.lastWeight = 0.0
+	o.lastPathLen = 0
+	o.lastPathCached = false
+
+	o.randVal = {0.0, 0.0}
+	o.threat = {0.0, 0.0}
+	o.threatPure = {0.0, 0.0}
+	o.threatHistory = {0.0, 0.0}
+	o.threatATHistory = {0.0, 0.0}
+	o.threatAT = {0.0, 0.0}
+	o.threatSnare = {0.0, 0.0}
+	o.threatArmor = {0.0, 0.0}
+	o.emplacementValue = {0.0, 0.0}
+	o.captureValue = {0.0, 0.0}
+	o.guard = {0.0, 0.0}
+	AAI_MilitaryPoint_EnsureValueFields(o)
+	o.taskedSquads = {
+		SGroup_CreateIfNotFound("AAI_MilitaryPoint_"..Entity_GetID(entity).."_1"),
+		SGroup_CreateIfNotFound("AAI_MilitaryPoint_"..Entity_GetID(entity).."_2"),
+	}
+	o.capturerSquadsIDs = {0, 0}
+
+	o.lastUpdateOwner = 0
+	o.autoswitchOwnerMilitaryPoints = {}
+
+	o.__index = self
+	setmetatable(o, o)
+	return o
+end
+
+function AAI_MilitaryPointClass:Destroy()
+	EGroup_Destroy(self.eg)
+	SGroup_Destroy(self.taskedSquads[1])
+	SGroup_Destroy(self.taskedSquads[2])
+end
+
+function AAI_MilitaryPointClass:Update()
+	if self.timesTimedout > 0 and World_GetGameTime() - self.timeoutTime > 120.0 then
+		self.timesTimedout = 0
+	end
+end
+
+function AAI_MilitaryPointClass:OnTimedOut()
+	self.timeoutTime = World_GetGameTime()
+	self.timesTimedout = self.timesTimedout + 1
+end
+
+---@param squadInfo AAI_SquadInfo
+---@param noCapture? boolean
+function AAI_MilitaryPointClass:OnSquadTasked(squadInfo, noCapture)
+	if squadInfo.task == self then return end
+
+	local squad = squadInfo.squad
+	local teamIndex = TeamIndex(Squad_GetPlayerOwner(squad))
+
+	local oldCapturerSquadInfo
+	local oldCapturerSquadID = self.capturerSquadsIDs[teamIndex]
+	if oldCapturerSquadID ~= 0 then
+		if Squad_IsValid(oldCapturerSquadID) then
+			oldCapturerSquadInfo = AAI_C.GetSquadInfo(oldCapturerSquadID)--[[@as AAI_SquadInfo]]
+		else
+			oldCapturerSquadID = 0
+			self.capturerSquadsIDs[teamIndex] = 0
+		end
+	end
+
+	local setCapturer = false
+	local oldCapturerSquad
+	-- A team weapon holding the slot gives it to the squad now coming, whatever the distance, and
+	-- stays on as support (AAI_C.SupportingCapture): retasking it would pack up a gun that has set up.
+	local handOff = false
+	if noCapture then
+		if oldCapturerSquadID == squadInfo.squadID then
+			AAI_MilitaryPoint_TaskAway(self, oldCapturerSquadInfo, "nocapture")
+			self.capturerSquadsIDs[teamIndex] = 0
+		end
+	elseif oldCapturerSquadID ~= squadInfo.squadID and Squad_CanCaptureStrategicPoint(squad, self.entity) then
+		setCapturer = oldCapturerSquadID == 0
+		if not setCapturer then
+			oldCapturerSquad = Squad_FromID(oldCapturerSquadID)
+			if Squad_HasTeamWeapon(oldCapturerSquad) and not TEUtils.IsSquadVehicle(oldCapturerSquad)
+					and not squadInfo.teamWeapon then
+				setCapturer, handOff = true, true
+			else
+				-- A holder still walking gives way to a claim Capture_SwitchMargin better (AAI_C.CaptureClaim): the
+				-- walk, and who should be capturing -- and, as the dispatcher holds it (Capture_TaskArrive), only to
+				-- a newcomer there Capture_ReplaceArriveMargin sooner. One taking the point is handed over by the
+				-- dispatcher alone, which keeps it there until the newcomer arrives.
+				local P = AAI_Personality
+				local now = World_GetGameTime()
+				local holdClaim, left, holdWalk = AAI_C.CaptureHolderClaim(oldCapturerSquadInfo, self, teamIndex, now)
+				local claim, walk = AAI_C.CaptureClaim(squadInfo, self, teamIndex, now)
+				local arrives = not P.Capture_TaskArrive or P.Capture_ReplaceArriveMargin <= 0.0
+					or walk <= holdWalk - P.Capture_ReplaceArriveMargin
+				if not left and claim + P.Capture_SwitchMargin < holdClaim and arrives then
+					setCapturer = true
+					oldCapturerSquadInfo.taskPassedID = Entity_GetID(self.entity)
+					oldCapturerSquadInfo.taskPassedUntil = now + AAI_Personality.Tasking_PassedFor
+				end
+			end
+		end
+		if setCapturer then
+			if oldCapturerSquadID ~= 0 and not handOff then
+				-- Handed straight on: no drop to record.
+				local D = AAI_MilitaryPoint_Drop
+				local skip = D.skip
+				D.skip = true
+				self:OnSquadTaskedAway(oldCapturerSquadInfo)
+				D.skip = skip
+			end
+			self.capturerSquadsIDs[teamIndex] = squadInfo.squadID
+			squadInfo.slotAt, squadInfo.slotSrc = World_GetGameTime(), AAI_MilitaryPoint_Drop.give or "task"
+		end
+	end
+
+	squadInfo.task = self
+
+	--print("Squad "..tostring(squadInfo).." tasked to military point "..tostring(self))
+
+	SGroup_Add(self.taskedSquads[teamIndex], squad)
+
+	if setCapturer and oldCapturerSquad and not handOff then
+		AAI_C.UpdateTask(oldCapturerSquadInfo)
+	end
+end
+
+---@param squadInfo AAI_SquadInfo
+function AAI_MilitaryPointClass:OnSquadTaskedAway(squadInfo)
+	local squad = squadInfo.squad
+	local teamIndex = TeamIndex(Squad_GetPlayerOwner(squad))
+
+	--print("Squad "..tostring(squadInfo).." tasked away from military point "..tostring(self))
+
+	squadInfo.task = nil
+	squadInfo.taskMovePos = nil
+
+	if self.capturerSquadsIDs[teamIndex] == squadInfo.squadID then
+		self.capturerSquadsIDs[teamIndex] = 0
+		if AAI_CombatLog and not AAI_MilitaryPoint_Drop.skip then AAI_MilitaryPoint_LogDrop(self, squadInfo, teamIndex) end
+	end
+
+	SGroup_Remove(self.taskedSquads[teamIndex], squad)
+end
+
+-- For the recorder's `cap ev=drop` rows: `by` names what is letting a capturer slot go (AAI_MilitaryPoint_TaskAway
+-- sets it around its call; an outer caller's name holds), `skip` marks a slot handed straight on to another squad, and
+-- `give` how a slot about to be taken is given (AAI_C.CaptureGive), for the squad's `slotSrc`.
+AAI_MilitaryPoint_Drop = {
+	__skipsave = true,
+	---@type string?
+	by = nil,
+	skip = false,
+	---@type string?
+	give = nil,
+}
+
+---The lone capturer's multiple on a point no squad of ours is taking (MilitaryPoint_NoCapturerPresentCaptureValueMod): in
+---full while the point's guard reads MilitaryPoint_CaptureGuardBonusFrom or under, falling straight to none at
+---CaptureGuardBonusMax.
+---@param guard number
+---@return number
+function AAI_MilitaryPoint_LoneMult(guard)
+	local P = AAI_Personality
+	local lo, hi = P.MilitaryPoint_CaptureGuardBonusFrom, P.MilitaryPoint_CaptureGuardBonusMax
+	local fade = 1.0
+	if guard > lo then fade = hi > lo and math.max(0.0, (hi - guard) / (hi - lo)) or 0.0 end
+	return 1.0 + (P.MilitaryPoint_NoCapturerPresentCaptureValueMod - 1.0) * fade
+end
+
+---Tasks a squad away from its point, naming the releaser on the recorder's `cap ev=drop` row.
+---@param task AAI_C_MilitaryPoint
+---@param squadInfo AAI_SquadInfo
+---@param by string
+function AAI_MilitaryPoint_TaskAway(task, squadInfo, by)
+	local D = AAI_MilitaryPoint_Drop
+	local prev = D.by
+	D.by = prev or by
+	task:OnSquadTaskedAway(squadInfo)
+	D.by = prev
+end
+
+---The recorder's `cap ev=drop` row: a squad lost a point's capturer slot to anything but another squad taking it --
+---`by` the releaser, `held` its seconds on the slot, `walk` its walk there left, `src` how it got the slot. None on a
+---point its team holds, where the slot only outlives the capture.
+---@param mp AAI_C_MilitaryPoint
+---@param squadInfo AAI_SquadInfo
+---@param teamIndex integer
+---@param by string? the releaser, when not AAI_MilitaryPoint_Drop's
+function AAI_MilitaryPoint_LogDrop(mp, squadInfo, teamIndex, by)
+	local e = mp.entity
+	if not World_OwnsEntity(e) and TeamIndex(Entity_GetPlayerOwner(e)) == teamIndex then return end
+	local now = World_GetGameTime()
+	local walk = nil
+	if Squad_IsValid(squadInfo.squadID) and Squad_AliveCount(squadInfo.squad) > 0 then
+		local _
+		_, walk = AAI_C.CaptureClaim(squadInfo, mp, teamIndex, now)
+	end
+	AAI_CombatLog_Capture(teamIndex, "drop", squadInfo.squadID, mp.entityID, "by", by or AAI_MilitaryPoint_Drop.by or "other",
+		"held", squadInfo.slotAt and now - squadInfo.slotAt or nil, "walk", walk, "src", squadInfo.slotSrc)
+end
+
+---The per-team value readings UpdateMilitaryPoint writes, created where a point restored from an
+---older save lacks them. A plain function, not a method: it runs on restored points.
+---@param milPt AAI_C_MilitaryPoint
+function AAI_MilitaryPoint_EnsureValueFields(milPt)
+	if not milPt.stake then milPt.stake = {0.0, 0.0} end
+	if not milPt.threatSnare then milPt.threatSnare = {0.0, 0.0} end
+	if not milPt.fuel then milPt.fuel = {0.0, 0.0} end
+	if not milPt.fuelOpen then milPt.fuelOpen = {0.0, 0.0} end
+	if not milPt.fuelContest then milPt.fuelContest = {0.0, 0.0} end
+	if not milPt.fight then milPt.fight = {0.0, 0.0} end
+	if not milPt.threatPull then milPt.threatPull = {0.0, 0.0} end
+	if not milPt.lostAt then milPt.lostAt = {0.0, 0.0} end
+	if not milPt.lateral then milPt.lateral = 0.0 end
+	if not milPt.defNeed then milPt.defNeed = {0.0, 0.0} end
+	if not milPt.defEe then milPt.defEe = {0.0, 0.0} end
+	if not milPt.defO then milPt.defO = {0.0, 0.0} end
+	if not milPt.defWorth then milPt.defWorth = {0.0, 0.0} end
+	if not milPt.ownCapture then milPt.ownCapture = {0.0, 0.0} end
+end
+
+-- What the capture side put into the last score `GetSquadBasePriority` built, kept only while a
+-- squad update is being recorded. The recorder reads it for the point a task search picked, so
+-- a retask can be attributed: the lone-capturer multiple flips whenever another squad takes or
+-- releases the slot, and it multiplies a value worth tens of points.
+AAI_MilitaryPoint_LastCapture = {
+	__skipsave = true,
+	value = 0.0,
+	mult = 0.0,
+	lone = false,
+	---@type integer 0 nobody holds the capturer slot, 1 this squad, 2 another
+	owner = 0,
+	---@type number? the support class's quiet fuel lean, nil for any other class
+	quiet = nil,
+	---@type number? the support class's fight pull
+	pull = nil,
+}
+
+---@param squadInfo AAI_SquadInfo
+---@param teamIndex? integer the squad's team, when the caller holds it
+function AAI_MilitaryPointClass:GetSquadBasePriority(squadInfo, teamIndex)
+	local squad = squadInfo.squad
+	teamIndex = teamIndex or TeamIndex(Squad_GetPlayerOwner(squad))
+	local squadType = AAI_Personality.MilitaryPoint_SquadTargetTypes[squadInfo.bpName]
+	if not squadType then
+		if TEUtils.IsSquadVehicle(squad) then
+			squadType = AAI_C_MilitaryTarget_Vehicle
+		else
+			squadType = AAI_C_MilitaryTarget_Default
+		end
+	end
+	local result = self.priority[squadType][teamIndex]
+	local rec = AAI_CombatLog and AAI_MilitaryPoint_LastCapture or nil
+	if rec then rec.value, rec.mult, rec.lone, rec.owner, rec.quiet, rec.pull = 0.0, 0.0, false, 0, nil, nil end
+	-- As of the squad's last task search; read from the engine for one that has had none.
+	local vehicle = squadInfo.taskVehicle
+	if vehicle == nil then vehicle = TEUtils.IsSquadVehicle(squad) end
+	local teamWeapon = squadInfo.teamWeapon
+	if teamWeapon == nil then teamWeapon = not vehicle and Squad_HasTeamWeapon(squad) and true or false end
+	local own = not World_OwnsEntity(self.entity) and TeamIndex(Entity_GetPlayerOwner(self.entity)) == teamIndex
+	self.lastClaimed = false
+	if not own then
+		local mult = AAI_Personality.MilitaryPoint_SquadTargetTypeCaptureMult[squadType] or 1.0
+		if teamWeapon then mult = mult * AAI_Personality.MilitaryPoint_TeamWeaponCaptureMult end
+		local curCapturerSquadID = self.capturerSquadsIDs[teamIndex]
+		if rec then
+			rec.owner = curCapturerSquadID == 0 and 0
+				or (curCapturerSquadID == squadInfo.squadID and 1 or 2)
+		end
+		if (curCapturerSquadID == 0 or curCapturerSquadID == squadInfo.squadID)
+				and not AAI_Personality.MilitaryPoint_DontPrioritizeCapture[squadInfo.bpName]
+				and Squad_CanCaptureStrategicPoint(squad, self.entity)
+				-- Being the only one going is worth a multiple on a point nobody is holding. On a
+				-- guarded one it is what sent squads in one at a time, so it fades as the guard rises.
+				and (self.guard[teamIndex] or 0.0) <= AAI_Personality.MilitaryPoint_CaptureGuardBonusMax
+				then
+			if not teamWeapon then
+				mult = mult * AAI_MilitaryPoint_LoneMult(self.guard[teamIndex] or 0.0)
+				if rec then rec.lone = true end
+			end
+		elseif curCapturerSquadID ~= 0 then
+			-- One of ours is already going: the point will be taken without this squad, so most
+			-- of the capture value is not on offer to it. 59% of all picks went to a point whose
+			-- capturer slot another squad already held, which is what the trickle looks like from
+			-- inside the score.
+			-- Contested fuel in the opening is a fight still to be won, not a flag: a squad there counts up
+			-- to what the lone capturer does, or a munitions point it would take alone outscores it.
+			local share = AAI_Personality.MilitaryPoint_OtherCapturerMult
+			local top = teamWeapon and 1.0 or AAI_Personality.MilitaryPoint_NoCapturerPresentCaptureValueMod
+			local t = self.fuelContest
+			local c = (t and t[teamIndex] or 0.0) * AAI_Personality.MilitaryPoint_FuelContestShare
+			mult = mult * (share + (top - share) * c)
+			self.lastClaimed = curCapturerSquadID ~= squadInfo.squadID
+		end
+		local capture = mult * self.captureValue[teamIndex]
+		if rec then rec.value, rec.mult = capture, mult end
+		result = result + capture
+	end
+	local support = AAI_Personality.MilitaryPoint_SupportFuel[squadType]
+	if support then
+		-- Nil-safe: a point restored from an older save has none of these until its next score.
+		local t = self.fight
+		local fight = t and t[teamIndex] or 0.0
+		t = self.fuel
+		local fuel = t and t[teamIndex] or 0.0
+		t = self.stake
+		local stake = t and t[teamIndex] or 0.0
+		t = self.threatPull
+		local threatPull = t and t[teamIndex] or 0.0
+		local k = vehicle and AAI_Personality.MilitaryPoint_SupportFuelVehicleMult or 1.0
+		local quiet = k * support.quiet * fuel * (1.0 - fight)
+		-- On a point the team holds the stake is its defence worth, already scaled by the need, so
+		-- a quiet one under the team's focus pulls nothing through it.
+		local pull = k * support.fight * ((own and stake or fight * stake) + fight * threatPull)
+		result = result + quiet + pull
+		if rec then rec.quiet, rec.pull = quiet, pull end
+	end
+	return result
+end

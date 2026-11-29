@@ -1,0 +1,115 @@
+---@class AAI_UnitControlSetting : class
+---@field nearbySearchRadius number
+---@field distExp? number
+---@field mainDangerAssessmentMult number
+---@field friendlyForceSafety number
+---@field historyMult number
+---@field antiTankSafety number
+---@field setup number
+---@field angleThreshold number
+---@field canGarrison boolean
+---@field setupMaxDistance number
+---@field setupWellSafety number
+---@field closestUnitPreference number Only for targeting armor
+---@field closestUnitSpeedPreferenceSpeedMult number
+---@field closestUnitSpeedPosPreference number
+---@field positioningFn AAI_C_UnitControlPositioningFn?
+---@field positioningFn_params any
+---@field baseSafety number | fun(squadInfo: AAI_SquadInfo): number
+---@field usingAbilitySafety number?
+---@field recentPullbackThreatDecrease number
+---@field distance_Threat_Start number
+---@field distance_Threat_Nearby number
+---@field distance_Threat_DangerIncrease number
+---@field distance_Retreat number
+---@field fullPullbackThreshold number
+---@field fullPullbackThreshold_inCombat number
+---@field canAttackMove boolean
+---@field indirect boolean? fires from where it stands, so no line ever places it
+---@field sniper boolean a sniper: AAI_Sniper.Control runs it while an enemy is in its scan
+---@field attackMoveForward AAI_C_UnitControlAttackMoveForwardFn|boolean
+---@field attackMoveForwardDist AAI_C_UnitControlAttackMoveForwardDistFn|number
+---@field targetsArmor boolean
+---@field targetsArmor_Threshold number
+---@field targetsArmor_ArmorMultiplier number
+---@field targetsArmor_FriendlyForceSafetyWithoutArmor number
+---@field targetsArmor_SafetyIncrease number
+---@field taskingSafetyAvoidance number
+---@field taskingArmorAvoidance number
+---@field taskingThreatAvoidance number
+---@field taskingATThreatAvoidance number
+---@field actionChance integer
+---@field setupWellActions AAI_UnitAction[]
+---@field generalActions AAI_UnitAction[]
+AAI_UnitControlSetting = {
+	__skipsave = true,
+
+	nearbySearchRadius = 57.0,
+	nearbyInCombatRadius = 43.0,
+	distExp = nil,
+	mainDangerAssessmentMult = 1.0,
+	friendlyForceSafety = 1.0,
+	historyMult = 0.2,
+	antiTankSafety = 0.0, -- general multiplier on the armor safety equation
+
+	setup = 0.2,
+	angleThreshold = 56.0,
+	angleThresholdAlwaysResetup = 68.0, -- Resetup even if sync weapon is attacking (this is mostly needed because the timer on sync weapon attack check is rather long)
+	canGarrison = true,
+	setupMaxDistance = 42.0,
+	setupMaxDistanceFriendlyCheckRadius = 20.0,
+	setupWellSafety = 5.0,
+	closestUnitPreference = 0.65,
+	closestUnitSpeedPreferenceSpeedMult = 2.25,
+	closestUnitSpeedPosPreference = 0.85,
+	enableForceAttack = false,
+
+	positioningFn = nil,
+	positioningFn_params = nil,
+
+	baseSafety = 3.55,
+	usingAbilitySafety = nil,
+	recentPullbackThreatDecrease = 0.125,
+
+	distance_Threat_Start = 30.0,
+	distance_Threat_Nearby = 5.0,
+	distance_Threat_DangerIncrease = 8.5,
+	distance_Retreat = -1.0,
+
+	fullPullbackThreshold = 0.65,
+	fullPullbackThreshold_inCombat = 0.325,
+	fullPullbackThreshold_distThreshold = 13.0,
+	pullbackLockTimer = 2.0,
+	canAttackMove = true,
+	sniper = false,
+	attackMoveForward = false,
+	attackMoveForwardDist = function(squadInfo, closestEnemyDist, pos, facing, target)
+		if closestEnemyDist < 20.0 then return 0.0 end
+		return 25.0
+	end,
+
+	targetsArmor = false,
+	targetsArmor_Threshold = 3.5,
+	targetsArmor_ArmorMultiplier = 2.0,
+	targetsArmor_FriendlyForceSafetyWithoutArmor = 0.005,
+	targetsArmor_SafetyIncrease = 0.15,
+
+	taskingChokeAvoidance = 0.05,
+	taskingSafetyAvoidance = 0.005,
+	taskingArmorAvoidance = 0.05,
+	taskingThreatAvoidance = -0.005,
+	taskingATThreatAvoidance = 0.0,
+
+	actionChance = 100,
+	generalActions = {},
+	setupWellActions = {},
+}
+
+---@param o AAI_UnitControlSetting
+---@return AAI_UnitControlSetting
+function AAI_UnitControlSetting:new(o)
+	o = o or {}
+	o.__index = self
+	setmetatable(o, o)
+	return o
+end

@@ -1,0 +1,45 @@
+
+---@alias AAI_ConstructActionBase_TargetFunc fun(self: AAI_ConstructAction, squadInfo: AAI_SquadInfo, params?: any): Position|Squad|Entity|nil, Position?
+
+---@class AAI_ConstructActionBase : AAI_UnitAction
+---@field pbg EntityPBG | AbilityPBG
+---@field bpName string
+---@field populationCheckSquadBP? SquadPBG
+---@field targetFunc? AAI_ConstructActionBase_TargetFunc
+---@field targetFuncParams? table
+---@field target? Position|Squad|Entity
+---@field facing? Position
+AAI_ConstructActionBase = {
+	__skipsave = true,
+	__index = AAI_UnitAction,
+
+	type = AAI_UnitActionType_ConstructActionBase,
+}
+setmetatable(AAI_ConstructActionBase, AAI_ConstructActionBase)
+
+---@param pbg EntityPBG | AbilityPBG
+---@param target? Position|Squad|Entity
+---@param facing? Position
+---@param o? AAI_ConstructActionBase
+---@return AAI_ConstructActionBase
+function AAI_ConstructActionBase:newActive(pbg, target, facing, o)
+	o = AAI_UnitAction:newDefault(nil, nil, o) --[[@as AAI_ConstructActionBase]]
+
+	o.pbg = pbg
+	o.bpName = BP_GetName(pbg)
+	o.target = target
+	o.facing = facing
+
+	o.__index = self
+	setmetatable(o, o)
+	return o
+end
+
+---@param squadInfo AAI_SquadInfo
+---@return boolean
+function AAI_ConstructActionBase:ValidateRequirement(squadInfo)
+	local squad = squadInfo.squad
+	local player = Squad_GetPlayerOwner(squad)
+	return (not self.populationCheckSquadBP or TEUtils.VerifyPopulationRequirement(player, self.populationCheckSquadBP))
+		and AAI_UnitAction.ValidateRequirement(self, squadInfo)
+end

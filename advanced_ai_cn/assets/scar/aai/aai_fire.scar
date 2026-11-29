@@ -1,0 +1,776 @@
+-- The fire mission (docs/gun-positions.md, C): what a piece with a BarrageControl entry fires at a target, and how.
+-- Each read weighs every target in the piece's reach -- each seen squad by its class, clumps of two, a static under
+-- repair, the guns and bunkers the team believes in fog -- against every order the piece can give: its own fire left
+-- alone, its own fire on a chosen squad or spot, and each ready ability by kind. One scale of worth, the munitions an
+-- order spends priced by what the player holds; the best order is given when it beats what the gun does on its own.
+
+AAI_Fire = { __skipsave = true }
+
+local max = math.max
+local min = math.min
+local exp = math.exp
+local sfind = string.find
+local ssub = string.sub
+local tsort = table.sort
+local eps = 0.0001
+
+-- A piece that leaves its gun to itself is recorded at most this often.
+local FIRE_LOG_EVERY = 10.0
+-- Squads paired into clumps, from the scan's first.
+local CLUMP_SCAN = 16
+
+---@type table<string, string|false>
+local kindCache = {}
+---@type Position|Squad|nil
+local pendingTarget = nil
+local pendingHold = 0.0
+
+---What an ability is to the fire mission: the first FireMission_KindNames entry found in its name, else its preset's
+---kind (a barrage for the clump pick, smoke for the smoke pick); nil for one it leaves to its own pick.
+---@param action AAI_Ability
+---@return string?
+function AAI_Fire.Kind(action)
+	local bp = action.blueprint
+	if not bp then return nil end
+	local name = BP_GetName(bp)
+	local k = kindCache[name]
+	if k == nil then
+		local names = AAI_Personality.FireMission_KindNames
+		for i = 1, #names do
+			if sfind(name, names[i][1], 1, true) then
+				k = names[i][2]
+				break
+			end
+		end
+		if k == nil then
+			local f = AAI_C_Settings_Helpers.ability.filter
+			if action.targetFilter == f.clump then
+				k = "barrage"
+			elseif action.targetFilter == f.smoke then
+				k = "smoke"
+			else
+				k = false
+			end
+		end
+		kindCache[name] = k
+	end
+	return k or nil
+end
+
+---What a munition costs on the worth's scale: FireMission_MunitionPrice x Ref / (Ref + the bank over the save-up).
+---@param player Player
+---@return number
+function AAI_Fire.MunitionPrice(player)
+	local P = AAI_Personality
+	local ref = max(eps, P.FireMission_MunitionRef)
+	local bank = max(0.0, Player_GetResource(player, RT_Munition) - P.Economy_AmmoSaveUp)
+	return P.FireMission_MunitionPrice * ref / (ref + bank)
+end
+
+---What a remembered gun holds and blocks (AAI_Tasking.GunStake), read again every FireMission_StakeRefresh seconds.
+---@param teamIndex integer
+---@param e table the danger entry
+---@param now number
+---@return number
+function AAI_Fire.Stake(teamIndex, e, now)
+	if e.fsAt and now - e.fsAt < AAI_Personality.FireMission_StakeRefresh then return e.fs end
+	local stake = AAI_Tasking.GunStake(teamIndex, e)
+	e.fs, e.fsAt = stake, now
+	return stake
+end
+
+---Whether a danger-list entry is a gun or bunker the fire mission shoots at.
+---@param e table?
+---@return boolean
+local function isGun(e)
+	local k = e and e.kind
+	return k == "hmg" or k == "atgun" or k == "bunker"
+end
+
+---What a squad the team remembers as a gun or bunker adds to its barrage rank (AAI_C.GetBarrageTarget):
+---BarragePos_StakeRank x what it holds and blocks.
+---@param teamIndex integer
+---@param squadID SquadID
+---@param now number
+---@return number
+function AAI_Fire.StakeRank(teamIndex, squadID, now)
+	local P = AAI_Personality
+	if P.BarragePos_StakeRank <= 0.0 then return 0.0 end
+	local list = AAI_Tasking_Var.danger and AAI_Tasking_Var.danger[teamIndex]
+	local e = list and list["s" .. squadID]
+	if not isGun(e) then return 0.0 end
+	---@cast e table
+	return P.BarragePos_StakeRank * AAI_Fire.Stake(teamIndex, e, now)
+end
+
+---A seen enemy squad's class to the fire mission, its worth, its danger-list entry when the team remembers it as a gun
+---or bunker, and whether it is an anti-tank one.
+---@param s Squad
+---@param teamIndex integer
+---@param now number
+---@return string cls
+---@return number value
+---@return table? entry
+---@return boolean antiTank
+---@return boolean static
+function AAI_Fire.Class(s, teamIndex, now)
+	local P = AAI_Personality
+	local bp = BP_GetName(Squad_GetBlueprint(s))
+	local list = AAI_Tasking_Var.danger and AAI_Tasking_Var.danger[teamIndex]
+	local e = list and list["s" .. Squad_GetID(s)]
+	if not isGun(e) then e = nil end
+	local static = TEUtils.IsSquadStatic(s) or AAI_C.IsStaticSquad(s, bp)
+	local cls, at = "inf", false
+	if static then
+		cls = Squad_IsUnderRepair(s) and "repair" or "heavy"
+		at = e ~= nil and e.kind == "atgun"
+	elseif AAI_C.IsRepairing(s) then
+		cls = "crew"
+	elseif P.HMGBlueprints[bp] and Squad_HasSetupTeamWeapon(s) then
+		cls = "mg"
+	elseif Squad_HasTeamWeapon(s) then
+		cls = "heavy"
+		at = AAI_C.IsATGun(s)
+	end
+	local v = P.FireMission_Value[cls] or 0.0
+	if cls == "inf" or cls == "crew" then v = v * Squad_GetHealthPercentage(s, true) end
+	if e then v = v * (1.0 + P.FireMission_StakeWeight * AAI_Fire.Stake(teamIndex, e, now)) end
+	return cls, v, e, at, static
+end
+
+---Whether an ability can be cast now, munitions apart: the squad has it, the player can pay for it, and its own
+---requirement holds (its recharge, a rank). Returns the munitions it spends.
+---@param action AAI_Ability
+---@param unitInfo AAI_SquadInfo
+---@param squad Squad
+---@param player Player
+---@return number? munitions nil when it cannot be cast
+local function readyMunitions(action, unitInfo, squad, player)
+	local bp = action.blueprint
+	if not bp or not Squad_HasAbility(squad, bp) then return nil end
+	local mu = 0.0
+	if not AAI_C.AbilityFree(unitInfo, bp) then
+		local cost = Player_GetAbilityBPCost(player, bp)
+		if not TEUtils.VerifyCostRequirements(player, cost) and not TEUtils.VerifyCostRequirementsSquad(squad, cost) then
+			return nil
+		end
+		mu = cost.munition or 0.0
+	end
+	if not AAI_UnitAction.ValidateRequirement(action, unitInfo) then return nil end
+	return mu
+end
+
+---Whether a friendly squad stands within r of a spot.
+---@param player Player
+---@param x number
+---@param z number
+---@param r number
+---@return boolean
+local function friendsNear(player, x, z, r)
+	local sg = SGroup_CreateIfNotFound("aai_fire_friends")
+	World_GetSquadsNearPoint(player, sg, World_Pos(x, 0.0, z), r, OT_Ally)
+	AAI_C.FilterNearbySquads(sg)
+	return SGroup_CountSpawned(sg) > 0
+end
+
+---What smoke on a gun is worth to the team, 0..1: its squads within the gun's reach and FireMission_SmokeReachMargin,
+---infantry for a gun that fires on infantry and vehicles for an anti-tank one, in full at FireMission_SmokeNeedFull.
+---@param player Player
+---@param x number
+---@param z number
+---@param range number
+---@param antiTank boolean
+---@return number
+function AAI_Fire.SmokeNeed(player, x, z, range, antiTank)
+	local P = AAI_Personality
+	local sg = SGroup_CreateIfNotFound("aai_fire_need")
+	World_GetSquadsNearPoint(player, sg, World_Pos(x, 0.0, z), range + P.FireMission_SmokeReachMargin, OT_Ally)
+	local n = 0
+	for i = 1, SGroup_CountSpawned(sg) do
+		local s = SGroup_GetSpawnedSquadAt(sg, i)
+		if not Squad_IsRetreating(s) and TEUtils.IsSquadVehicle(s) == antiTank then n = n + 1 end
+	end
+	return min(1.0, n / max(eps, P.FireMission_SmokeNeedFull))
+end
+
+---Where smoke helps a friend, as the smoke pick reads it: a squad of the team within reach, healthy and suppressed or
+---pinned, at the gun that holds it down; else the nearest screen the team has asked for (AAI_C_SmokePosQT) still live.
+---@param player Player
+---@param teamIndex integer
+---@param pos Position the piece's
+---@param range number
+---@param now number
+---@return Position?
+function AAI_Fire.SupportSmoke(player, teamIndex, pos, range, now)
+	local P = AAI_Personality
+	local sg = SGroup_CreateIfNotFound("aai_fire_support")
+	local sg2 = SGroup_CreateIfNotFound("aai_fire_support2")
+	World_GetSquadsNearPoint(player, sg, pos, range, OT_Ally)
+	for i = 1, SGroup_CountSpawned(sg) do
+		local s = SGroup_GetSpawnedSquadAt(sg, i)
+		if Squad_GetHealthPercentage(s, true) > 0.8 and (Squad_IsSuppressed(s) or Squad_IsPinned(s)) and Squad_AliveCount(s) > 2 then
+			Squad_GetLastAttackers(s, sg2, 15.0)
+			for j = 1, SGroup_CountSpawned(sg2) do
+				local s2 = SGroup_GetSpawnedSquadAt(sg2, j)
+				if Squad_IsOfType(s2, "suppression") or P.HMGBlueprints[BP_GetName(Squad_GetBlueprint(s2))] then
+					local at = Squad_GetPosition(s2)
+					if World_DistanceSquaredPointToPoint(pos, at) <= range * range then return at end
+				end
+			end
+		end
+	end
+	local qt = AAI_C_SmokePosQT and AAI_C_SmokePosQT[teamIndex]
+	local req = qt and qt:Closest(pos, range, function(entry) return entry[1] > now end)
+	return req and req[2] or nil
+end
+
+-- Pools reused across reads: candidates, options, and the orders over the bar (AAI_Fire.Read), best first.
+local cands = {}
+local opts = {}
+local orders = {}
+AAI_Fire.orders = orders
+
+---@param i integer
+---@return table
+local function candAt(i)
+	local c = cands[i]
+	if not c then
+		c = {}
+		cands[i] = c
+	end
+	c.squad, c.key, c.e, c.spent, c.need, c.sx, c.sz = nil, nil, nil, nil, nil, nil, nil
+	c.at, c.static, c.moving, c.range = false, false, false, 40.0
+	c.share, c.lx, c.lz = 1.0, nil, nil
+	c.anchorID, c.ax, c.az = nil, nil, nil
+	return c
+end
+
+---The share of a shell's damage a vehicle's plate lets through, FireMission_Value.veh's factor: the piece's lobbed
+---penetration (`bhp`) over the plate's armour from the DPS table's entity row, nothing below 0.03, a deflection dealing
+---`bdf`, the rear DPS_RearDamage times. `cos` is the hull's heading against the way to the struck side.
+---@param ent table the vehicle's entity row (AAI_DPS.Entity)
+---@param row table the piece's squad row
+---@param cos number
+---@return number
+function AAI_Fire.PlateShare(ent, row, cos)
+	local P = AAI_Personality
+	local arm, mult = ent.arm, 1.0
+	if cos <= -P.DPS_PlateCos then
+		arm, mult = ent.rear or ent.arm, P.DPS_RearDamage
+	elseif cos < P.DPS_PlateCos then
+		arm = ent.side or ent.arm
+	end
+	local pen = min(1.0, (row.bhp or 0.0) / max(0.01, arm or 1.0))
+	if pen < 0.03 then pen = 0.0 end
+	return (pen + (1.0 - pen) * (row.bdf or 0.0)) * mult
+end
+
+---A seen squad on the move as the shells would meet it: where to lead the cast (c.lx, c.lz) and the share of the
+---order's worth left once it has walked through the flight (c.share). Standing still, the spot it stands on and all of it.
+---@param c table the candidate
+---@param s Squad
+---@param p Position its position
+---@param d2 number its squared distance from the piece
+local function moveRead(c, s, p, d2)
+	c.lx, c.lz, c.share = p.x, p.z, 1.0
+	if not c.moving then return end
+	local P = AAI_Personality
+	local speed = AAI_POI.SquadSpeed(s)
+	local flight = max(P.FireMission_FlightMin, math.sqrt(d2) / max(eps, P.FireMission_FlightSpeed))
+	local walk = speed * flight
+	local miss = walk
+	if Squad_HasDestination(s) then
+		local dest = Squad_GetDestination(s)
+		local dx, dz = dest.x - p.x, dest.z - p.z
+		local room = math.sqrt(dx * dx + dz * dz)
+		if room > eps then
+			local lead = min(room, walk)
+			c.lx, c.lz = p.x + dx / room * lead, p.z + dz / room * lead
+			miss = walk - P.FireMission_LeadTrust * lead
+		end
+	end
+	c.share = exp(-miss / max(eps, P.FireMission_MovingRadius))
+end
+
+---@param i integer
+---@return table
+local function optAt(i)
+	local o = opts[i]
+	if not o then
+		o = {}
+		opts[i] = o
+	end
+	o.action = nil
+	return o
+end
+
+---@param a table
+---@param b table
+local function byWorth(a, b)
+	if a.w ~= b.w then return a.w > b.w end
+	return a.i < b.i
+end
+
+---Where smoke on a gun lands: FireMission_SmokeAhead in front of it, along what it faces.
+---@param c table the candidate
+---@param hx number
+---@param hz number
+local function smokeSpot(c, hx, hz)
+	local l = math.sqrt(hx * hx + hz * hz)
+	if l < eps then
+		c.sx, c.sz = c.x, c.z
+		return
+	end
+	local ahead = AAI_Personality.FireMission_SmokeAhead
+	c.sx, c.sz = c.x + hx / l * ahead, c.z + hz / l * ahead
+end
+
+---@type AAI_ForceAttackFilterFunc
+local function fireFilter(self, unitInfo)
+	return pendingTarget, pendingHold
+end
+
+-- An ability's pick returns its target alone: a second value is the ability's second target.
+---@type AAI_AbilityFilterFunc
+local function abilityFilter(self, unitInfo)
+	return pendingTarget
+end
+
+---A target or ground fire order holds while its squad is in sight, not retreating and in the piece's reach, and a gun
+---it shells in fog is still believed in.
+---@type ForceAttack_ValidateFunc
+local function fireValidate(self, unitInfo)
+	local squad = unitInfo.unit--[[@as Squad]]
+	if self.targetType == ST_SQUAD then
+		local id = self.target--[[@as SquadID]]
+		if not Squad_IsValid(id) then return false end
+		local s = Squad_FromID(id)
+		return Squad_IsAlive(s) and not Squad_IsRetreating(s)
+			and Player_CanSeeSquad(Squad_GetPlayerOwner(squad), s, false) and Squad_CanTargetSquad(squad, s, true)
+	end
+	local vehID = self.fireVehID
+	if vehID then
+		if not Squad_IsValid(vehID) then return false end
+		local v = Squad_FromID(vehID)
+		if not Squad_IsAlive(v) or Squad_IsRetreating(v) then return false end
+		local p = Squad_GetPosition(v)
+		local dx, dz = p.x - (self.fireVehX or p.x), p.z - (self.fireVehZ or p.z)
+		return dx * dx + dz * dz <= AAI_Personality.FireMission_VehDrift ^ 2
+	end
+	local key = self.fireKey
+	if key then
+		local list = AAI_Tasking_Var.danger and AAI_Tasking_Var.danger[TEUtils.TeamIndex(Squad_GetPlayerOwner(squad))]
+		local e = list and list[key]
+		return e ~= nil and e.till >= World_GetGameTime()
+	end
+	return true
+end
+
+---@diagnostic disable-next-line: missing-fields
+AAI_Fire.targetAction = AAI_ForceAttack:newWeighted(1, {
+	logName = "target",
+	stationary = true,
+	stopAfter = true,
+	fireMission = true,
+	targetFilter = fireFilter,
+	validate = fireValidate,
+})
+---@diagnostic disable-next-line: missing-fields
+AAI_Fire.groundAction = AAI_ForceAttack:newWeighted(1, {
+	logName = "ground",
+	stationary = true,
+	stopAfter = true,
+	fireMission = true,
+	targetFilter = fireFilter,
+	validate = fireValidate,
+})
+
+---The abilities of a piece's list the mission does not weigh (a flare), kept in their order for their own pick.
+---@param bcSetting AAI_BarrageControlSetting
+---@return AAI_Ability[]
+local function restOf(bcSetting)
+	local rest = rawget(bcSetting, "fireRest")
+	if rest then return rest end
+	rest = {}
+	for i = 1, #bcSetting.actions do
+		local a = bcSetting.actions[i]
+		if not AAI_Fire.Kind(a) then rest[#rest + 1] = a end
+	end
+	bcSetting.fireRest = rest
+	return rest
+end
+
+---Gives one order: an ability cast at a spot, or target or ground fire through force attack.
+---@param unitInfo AAI_SquadInfo
+---@param o table the option
+---@param c table the candidate
+---@param teamIndex integer
+---@param player Player
+---@param now number
+---@return AAI_UnitAction? action given
+local function give(unitInfo, o, c, teamIndex, player, now)
+	local P = AAI_Personality
+	local kind = o.kind
+	if kind == "target" or kind == "ground" then
+		local tmpl = kind == "target" and AAI_Fire.targetAction or AAI_Fire.groundAction
+		if kind == "target" then
+			pendingTarget = c.squad
+		else
+			pendingTarget = World_Pos(c.x, World_GetHeightAt(c.x, c.z), c.z)
+		end
+		pendingHold = P.FireMission_Hold
+		local ok = tmpl:Do(unitInfo, true)
+		pendingTarget = nil
+		if not ok then return nil end
+		local active = unitInfo.activeAction--[[@as AAI_ForceAttack?]]
+		if active then
+			active.fireKey = c.cls == "fog" and c.key or nil
+			active.fireVehID, active.fireVehX, active.fireVehZ = c.anchorID, c.ax, c.az
+		end
+		AAI_D.RegisterBarragePos(teamIndex, World_Pos(c.x, 0.0, c.z), P.FireMission_GroundRadius, now + P.FireMission_Hold,
+			unitInfo.squadID, player)
+		return active or tmpl
+	end
+	local x, z = c.lx or c.x, c.lz or c.z
+	if kind == "smoke" then x, z = c.sx or c.x, c.sz or c.z end
+	pendingTarget = World_Pos(x, World_GetHeightAt(x, z), z)
+	local cast = o.action:new({ targetFilter = abilityFilter })
+	local ok = cast:Do(unitInfo, true)
+	pendingTarget = nil
+	if not ok then return nil end
+	return cast
+end
+
+---The fire mission's read for one piece: every target in its reach against every order it can give, on one scale.
+---Leaves the orders over the bar -- what the gun does on its own and FireMission_TargetMargin -- in AAI_Fire.orders,
+---best first, each { w = worth, c = target, o = order }.
+---@param unitInfo AAI_SquadInfo
+---@param bcSetting AAI_BarrageControlSetting
+---@param now number
+---@return integer norders
+---@return number auto the worth of the gun's own fire
+---@return integer ncands targets read
+---@return number price a munition's
+---@return number cost
+function AAI_Fire.Read(unitInfo, bcSetting, now)
+	local P = AAI_Personality
+	local squad = unitInfo.squad
+	local player = Squad_GetPlayerOwner(squad)
+	local teamIndex = TEUtils.TeamIndex(player)
+	local pos = Squad_GetPosition(squad)
+	local cost = P.FireMission_Cost
+	for i = 1, #orders do orders[i].c, orders[i].o = nil, nil end
+	for i = 1, #cands do cands[i].squad, cands[i].e = nil, nil end
+
+	-- The orders it can give.
+	local nopt = 0
+	local reach = 0.0
+	local actions = bcSetting.actions
+	for i = 1, #actions do
+		local a = actions[i]--[[@as AAI_Ability]]
+		local kind = a.weight and AAI_Fire.Kind(a) or nil
+		if kind then
+			cost = cost + a.req_cost
+			local mu = readyMunitions(a, unitInfo, squad, player)
+			if mu then
+				local tp = a.targetParams
+				local rmax = tp and tp.range or bcSetting:Reach()
+				local rmin = tp and tp.ignoreRange or 0.0
+				nopt = nopt + 1
+				local o = optAt(nopt)
+				o.kind, o.action, o.mu, o.rmin2, o.rmax2 = kind, a, mu, rmin * rmin, rmax * rmax
+				if rmax > reach then reach = rmax end
+			end
+		end
+	end
+	local gunRange = 0.0
+	if P.FireMission_GroundFire[unitInfo.bpName] then
+		local row = AAI_DPS.Row(unitInfo.bpName)
+		gunRange = row and row.rmax or bcSetting:Reach()
+		local rmin2, rmax2 = P.FireMission_MinRange ^ 2, gunRange * gunRange
+		nopt = nopt + 1
+		local o = optAt(nopt)
+		o.kind, o.mu, o.rmin2, o.rmax2 = "target", 0.0, rmin2, rmax2
+		nopt = nopt + 1
+		o = optAt(nopt)
+		o.kind, o.mu, o.rmin2, o.rmax2 = "ground", 0.0, rmin2, rmax2
+		if gunRange > reach then reach = gunRange end
+	end
+	local price = AAI_Fire.MunitionPrice(player)
+	if nopt == 0 or reach <= 0.0 then
+		for i = #orders, 1, -1 do orders[i] = nil end
+		return 0, 0.0, 0, price, cost
+	end
+
+	local Value, Fit = P.FireMission_Value, P.FireMission_Fit
+	local reach2 = reach * reach
+	local minAuto2 = P.FireMission_MinRange ^ 2
+	local gun2 = gunRange * gunRange
+	local nc = 0
+	local autoW, autoD2 = 0.0, nil
+
+	-- Seen squads.
+	local sg = SGroup_CreateIfNotFound("aai_fire_scan")
+	World_GetSquadsNearPoint(player, sg, pos, reach, OT_Enemy)
+	AAI_C.FilterNearbySquads(sg)
+	local count = SGroup_CountSpawned(sg)
+	cost = cost + count * P.FireMission_CostPer
+	local gunRow = AAI_DPS.Row(unitInfo.bpName)
+	local vehs = nil
+	for i = 1, count do
+		local s = SGroup_GetSpawnedSquadAt(sg, i)
+		local isVeh = TEUtils.IsSquadVehicle(s)
+		if isVeh and gunRow and not Squad_IsRetreating(s) and Player_CanSeeSquad(player, s, false) then
+			local p = Squad_GetPosition(s)
+			local dx, dz = p.x - pos.x, p.z - pos.z
+			local d2 = dx * dx + dz * dz
+			local ent = Squad_Count(s) > 0 and AAI_DPS.Entity(BP_GetName(Entity_GetBlueprint(Squad_EntityAt(s, 0)))) or nil
+			local dl = math.sqrt(d2)
+			if d2 <= reach2 and ent and dl > eps then
+				-- The way from the hull to the gun, and the hull's heading.
+				local ux, uz = -dx / dl, -dz / dl
+				local h = Squad_GetHeading(s)
+				local cosGun = h.x * ux + h.z * uz
+				local hull = AAI_Fire.PlateShare(ent, gunRow, cosGun)
+				local far = AAI_Fire.PlateShare(ent, gunRow, -cosGun)
+				local value = P.FireMission_Value.veh or 0.0
+				nc = nc + 1
+				local c = candAt(nc)
+				c.squad, c.cls, c.v, c.x, c.z, c.d2 = s, "veh", value * hull, p.x, p.z, d2
+				c.moving = Squad_IsMoving(s)
+				moveRead(c, s, p, d2)
+				local past = P.FireMission_VehPast
+				local px, pz = p.x - ux * past, p.z - uz * past
+				local ex, ez = px - pos.x, pz - pos.z
+				nc = nc + 1
+				local cp = candAt(nc)
+				cp.cls, cp.v, cp.x, cp.z, cp.d2 = "vehpast", value * far, px, pz, ex * ex + ez * ez
+				cp.anchorID, cp.ax, cp.az = Squad_GetID(s), p.x, p.z
+				cp.moving, cp.share = c.moving, c.share
+				if c.moving then cp.lx, cp.lz = c.lx - ux * past, c.lz - uz * past end
+				vehs = vehs or {}
+				vehs[#vehs + 1] = { x = p.x, z = p.z, ux = ux, uz = uz, far = value * far, past = cp }
+			end
+		elseif not isVeh and not Squad_IsRetreating(s) and Player_CanSeeSquad(player, s, false) then
+			local p = Squad_GetPosition(s)
+			local dx, dz = p.x - pos.x, p.z - pos.z
+			local d2 = dx * dx + dz * dz
+			if d2 <= reach2 then
+				local cls, v, e, at, static = AAI_Fire.Class(s, teamIndex, now)
+				nc = nc + 1
+				local c = candAt(nc)
+				c.squad, c.cls, c.v, c.e, c.at, c.static, c.x, c.z, c.d2 = s, cls, v, e, at, static, p.x, p.z, d2
+				c.moving = Squad_IsMoving(s)
+				moveRead(c, s, p, d2)
+				if e then
+					c.key, c.range = "s" .. Squad_GetID(s), e.range or c.range
+					smokeSpot(c, e.hx or 0.0, e.hz or 0.0)
+				else
+					local row = AAI_DPS.Row(BP_GetName(Squad_GetBlueprint(s)))
+					if row and row.rmax then c.range = row.rmax end
+					local h = Squad_GetHeading(s)
+					smokeSpot(c, h.x, h.z)
+				end
+				-- What the gun shoots on its own: the nearest it sees in its reach, by its class -- a hurt squad nearer
+				-- than a fresh one is no reason to order the fresh one shot.
+				if gunRange > 0.0 and d2 >= minAuto2 and d2 <= gun2 and (not autoD2 or d2 < autoD2) then
+					local f = Fit[cls] and Fit[cls].auto or 0.0
+					local stake = e and 1.0 + P.FireMission_StakeWeight * AAI_Fire.Stake(teamIndex, e, now) or 1.0
+					autoW, autoD2 = (Value[cls] or 0.0) * stake * f, d2
+				end
+			end
+		end
+	end
+	-- A crew repairing behind a vehicle, as the gun sees it: a shot at the crew comes down on the far plate too, and a
+	-- shot past the vehicle bursts among the crew.
+	if vehs then
+		local reach, width, blast2 = P.FireMission_VehPast + P.FireMission_PastWidth, P.FireMission_PastWidth,
+			P.FireMission_CrewBlast ^ 2
+		for ci = 1, nc do
+			local c = cands[ci]
+			if c.cls == "crew" then
+				local own = c.v
+				for k = 1, #vehs do
+					local v = vehs[k]
+					local rx, rz = c.x - v.x, c.z - v.z
+					local along = -(rx * v.ux + rz * v.uz)
+					local across = math.abs(rx * v.uz - rz * v.ux)
+					if along >= 0.0 and along <= reach and across <= width then c.v = c.v + v.far end
+					local qx, qz = c.x - v.past.x, c.z - v.past.z
+					if qx * qx + qz * qz <= blast2 then v.past.v = v.past.v + own end
+				end
+			end
+		end
+	end
+	-- Clumps: two seen squads, neither static, within BarragePos_NearbyRadius.
+	local seen = nc
+	local near2 = P.BarragePos_NearbyRadius ^ 2
+	for i = 1, min(seen, CLUMP_SCAN) do
+		local a = cands[i]
+		if not a.static then
+			for j = i + 1, min(seen, CLUMP_SCAN) do
+				local b = cands[j]
+				local dx, dz = a.x - b.x, a.z - b.z
+				if not b.static and dx * dx + dz * dz <= near2 then
+					local x, z = (a.x + b.x) * 0.5, (a.z + b.z) * 0.5
+					local ex, ez = x - pos.x, z - pos.z
+					nc = nc + 1
+					local c = candAt(nc)
+					c.cls, c.v, c.x, c.z, c.d2 = "clump", a.v + b.v, x, z, ex * ex + ez * ez
+					c.moving = a.moving and b.moving
+					if c.moving then
+						c.share = math.sqrt(a.share * b.share)
+						c.lx, c.lz = (a.lx + b.lx) * 0.5, (a.lz + b.lz) * 0.5
+					else
+						c.share, c.lx, c.lz = 1.0, x, z
+					end
+					break
+				end
+			end
+		end
+	end
+	-- The guns and bunkers the team believes out of sight.
+	local list = AAI_Tasking_Var.danger and AAI_Tasking_Var.danger[teamIndex]
+	if list then
+		for key, e in otable_pairs(list) do
+			if isGun(e) and e.till >= now and not e.packed then
+				local dx, dz = e.x - pos.x, e.z - pos.z
+				local d2 = dx * dx + dz * dz
+				local inSight = false
+				if d2 <= reach2 and ssub(key, 1, 1) == "s" then
+					local id = tonumber(ssub(key, 2))
+					if id and Squad_IsValid(id) then inSight = Player_CanSeeSquad(player, Squad_FromID(id), false) end
+				end
+				if d2 <= reach2 and not inSight then
+					local base = Value[e.kind == "hmg" and "mg" or "heavy"] or 0.0
+					nc = nc + 1
+					local c = candAt(nc)
+					c.cls, c.e, c.key, c.x, c.z, c.d2 = "fog", e, key, e.x, e.z, d2
+					c.v = base * (e.conf or 1.0) * (1.0 + P.FireMission_StakeWeight * AAI_Fire.Stake(teamIndex, e, now))
+					c.at, c.range = e.kind == "atgun", e.range or c.range
+					smokeSpot(c, e.hx or 0.0, e.hz or 0.0)
+				end
+			end
+		end
+	end
+	-- Smoke for a pinned friend or a screen the team asked for.
+	for oi = 1, nopt do
+		local o = opts[oi]
+		if o.kind == "smoke" then
+			local at = AAI_Fire.SupportSmoke(player, teamIndex, pos, math.sqrt(o.rmax2), now)
+			if at then
+				local dx, dz = at.x - pos.x, at.z - pos.z
+				nc = nc + 1
+				local c = candAt(nc)
+				c.cls, c.v, c.x, c.z, c.d2 = "support", Value.support or 0.0, at.x, at.z, dx * dx + dz * dz
+			end
+			break
+		end
+	end
+
+	-- Every order on every target, on one scale.
+	local threshold = autoW + P.FireMission_TargetMargin
+	if gunRange <= 0.0 then threshold = threshold + P.FireMission_HoldWorth end
+	local spentW = P.FireMission_SpentWeight
+	local norders = 0
+	for ci = 1, nc do
+		local c = cands[ci]
+		local row = Fit[c.cls]
+		if row and c.v > 0.0 then
+			for oi = 1, nopt do
+				local o = opts[oi]
+				local kind = o.kind
+				local fit = row[kind]
+				if fit and fit > 0.0 and c.d2 >= o.rmin2 and c.d2 <= o.rmax2 and (kind ~= "target" or c.squad) then
+					local w = c.v * fit
+					if kind == "smoke" then
+						if c.cls ~= "support" then
+							if c.need == nil then c.need = AAI_Fire.SmokeNeed(player, c.x, c.z, c.range, c.at) end
+							w = w * c.need
+						end
+					else
+						if c.spent == nil then c.spent = AAI_D.BarrageSpent(teamIndex, c.x, c.z, now) end
+						w = w * exp(-spentW * c.spent)
+						-- Target fire follows a squad on foot; a vehicle drives out from under the shells' flight.
+						if c.moving and (kind ~= "target" or c.cls == "veh") then w = w * (c.share or 1.0) end
+					end
+					w = w - o.mu * price
+					if w > threshold then
+						norders = norders + 1
+						local r = orders[norders]
+						if not r then
+							r = {}
+							orders[norders] = r
+						end
+						r.w, r.c, r.o, r.i = w, c, o, norders
+					end
+				end
+			end
+		end
+	end
+	for i = #orders, norders + 1, -1 do orders[i] = nil end
+	if norders > 1 then tsort(orders, byWorth) end
+	return norders, autoW, nc, price, cost
+end
+
+---The fire mission for one piece: its read (AAI_Fire.Read), then the best order that can be given -- an ability cast,
+---target or ground fire -- or, with none over the bar, the abilities it leaves to their own pick. In place of
+---AAI_UnitAction_DoFromWeightedList on the piece's BarrageControl list, with the same returns.
+---@param unitInfo AAI_UnitInfo
+---@param bcSetting AAI_BarrageControlSetting
+---@return number cost
+---@return AAI_UnitAction? action given
+function AAI_Fire.Run(unitInfo, bcSetting)
+	local P = AAI_Personality
+	if not P.FireMission_Enabled or unitInfo.type ~= ST_SQUAD then
+		return AAI_UnitAction_DoFromWeightedList(unitInfo, bcSetting.actions, true)
+	end
+	---@cast unitInfo AAI_SquadInfo
+	local active = unitInfo.activeAction
+	-- Its order runs on: the update goes on to the gun's danger read, as it does under a barrage.
+	if active and active.fireMission then return 0.005, nil end
+	local now = World_GetGameTime()
+	if (unitInfo.fireNext or 0.0) > now then return 0.005, nil end
+	unitInfo.fireNext = now + P.FireMission_Interval
+
+	local norders, autoW, nc, price, cost = AAI_Fire.Read(unitInfo, bcSetting, now)
+	local squad = unitInfo.squad
+	local player = Squad_GetPlayerOwner(squad)
+	local teamIndex = TEUtils.TeamIndex(player)
+	local rec = AAI_CombatLog and AAI_CombatLog_Fire and {} or nil
+	local friendR = P.FireMission_FriendlyRadius
+	for i = 1, min(norders, P.FireMission_Tries) do
+		local r = orders[i]
+		local c, o = r.c, r.o
+		cost = cost + 0.01
+		if o.kind == "smoke" or not friendsNear(player, c.lx or c.x, c.lz or c.z, friendR) then
+			local given = give(unitInfo, o, c, teamIndex, player, now)
+			if given then
+				if rec then
+					local alt = orders[i + 1]
+					rec.opt, rec.abil = o.kind, o.action and BP_GetName(o.action.blueprint) or nil
+					rec.cls, rec.tsq = c.cls, c.squad and Squad_GetID(c.squad) or nil
+					rec.x, rec.z, rec.d = c.x, c.z, math.sqrt(c.d2)
+						rec.mv = c.moving and c.share or nil
+						rec.lx, rec.lz = c.moving and c.lx or nil, c.moving and c.lz or nil
+					rec.w, rec.v, rec.need, rec.spent, rec.mu, rec.price = r.w, c.v, c.need, c.spent, o.mu, price
+					rec.auto, rec.alt = autoW, alt and (alt.o.kind .. ":" .. alt.c.cls) or nil
+					rec.altw = alt and alt.w or nil
+					rec.nc, rec.no = nc, norders
+					AAI_CombatLog_Fire(squad, rec)
+				end
+				return cost, given
+			end
+		end
+	end
+	if rec and nc > 0 and now - (unitInfo.fireLogAt or -99.0) >= FIRE_LOG_EVERY then
+		unitInfo.fireLogAt = now
+		rec.opt, rec.auto, rec.nc, rec.no, rec.price = "auto", autoW, nc, norders, price
+		AAI_CombatLog_Fire(squad, rec)
+	end
+
+	local rest = restOf(bcSetting)
+	if #rest == 0 then return cost, nil end
+	local restCost, action = AAI_UnitAction_DoFromWeightedList(unitInfo, rest, true)
+	return cost + restCost, action
+end

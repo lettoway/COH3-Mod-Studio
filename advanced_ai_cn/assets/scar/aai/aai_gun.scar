@@ -1,0 +1,767 @@
+-- Team weapons in contact (docs/team-weapons.md). A machine gun or a towed anti-tank gun with an enemy about is
+-- run here from AAI_C.FUnitControl, on the gun's state as the engine runs it (AAI_Gun.State): no order reaches a gun
+-- that is setting up or tearing down, a set-up gun holds while it fires or sees an enemy in its arc and turns only
+-- onto what it sees outside an arc that has stood empty, and a packed gun deploys where it stands -- or a step
+-- aside, where the cover map's lattice gives it the line -- facing what it sees in reach. Leaving is the danger
+-- read's (AAI_C.GunCrewGoing, AAI_C.GunStayOrGo), which reads the same state through AAI_Gun.Up.
+
+AAI_Gun = { __skipsave = true }
+
+local max = math.max
+local min = math.min
+local sqrt = math.sqrt
+local cos = math.cos
+local eps = 0.0001
+
+--#region State
+
+---The time table for a gun's class: "hmg", "at", or the machine gun's for anything else.
+---@param P table AAI_Personality
+---@param t table<string, number>
+---@param cls string?
+---@return number
+local function byClass(P, t, cls)
+	return t[cls or "hmg"] or t.hmg
+end
+
+---The entity that fires the gun holds a target: what the engine acquired, and on a packed gun the sign that it is
+---turning and setting up on it by itself.
+---@param squad Squad
+---@return boolean
+function AAI_Gun.ShooterHasTarget(squad)
+	local shooter = AAI_C.TeamWeaponGunner(squad)
+	if not shooter then return false end
+	local ok, t = pcall(Entity_GetAttackTargetSquad, shooter)
+	return ok and t ~= nil
+end
+
+---Notes an order that sets the gun up or turns it -- a face or a set-up -- for AAI_Gun.State's deploy window.
+---@param si AAI_SquadInfo
+---@param now number
+---@param wasUp boolean whether the gun stood set up when it was given, so tears down first
+function AAI_Gun.Ordered(si, now, wasUp)
+	si.gunOrderAt, si.gunOrderUp = now, wasUp
+end
+
+---A team weapon's state as the engine runs it (docs/context/aai.md, *Team weapons as the engine runs them*):
+--- - "up": set up and still;
+--- - "tear": set up and moving -- tearing down for a move or a turn, which Squad_HasSetupTeamWeapon reads as set up
+---   until it is done -- or set up by an attack-move within Gun_DeploySeconds, which reads set up from its start;
+--- - "deploy": packed and setting up -- an attack-move that stopped, within the deploy time of an order
+---   (AAI_Gun.Ordered), turning, or the engine's own set-up on a target its shooter acquired;
+--- - "walk": packed with a destination;
+--- - "packed": none of these.
+---Any order on a "deploy" or "tear" gun sets it up twice.
+---@param si AAI_SquadInfo
+---@param squad Squad
+---@param now number
+---@return string
+function AAI_Gun.State(si, squad, now)
+	local P = AAI_Personality
+	local cls = AAI_C.GunClass(squad)
+	local moving = Squad_IsMoving(squad)
+	local dest = Squad_HasDestination(squad)
+	local am = Squad_IsAttackMoving(squad)
+	if Squad_HasSetupTeamWeapon(squad) then
+		if moving or dest then return "tear" end
+		-- An attack-move's set-up reads set up from its start, 4.75 s before the gun fires.
+		if am then
+			local at = si.gunAutoAt or now
+			si.gunAutoAt = at
+			if now - at < byClass(P, P.Gun_DeploySeconds, cls) then return "deploy" end
+			return "up"
+		end
+		si.gunAutoAt = nil
+		return "up"
+	end
+	if am and not moving then return "deploy" end
+	if dest then
+		si.gunAutoAt = nil
+		return "walk"
+	end
+	local orderAt = si.gunOrderAt
+	if orderAt then
+		local window = byClass(P, P.Gun_TurnSeconds, cls) + byClass(P, P.Gun_DeploySeconds, cls) + P.Gun_StateSlack
+		if si.gunOrderUp then window = window + byClass(P, P.Gun_TearSeconds, cls) end
+		if now - orderAt < window then return "deploy" end
+	end
+	if moving then return "deploy" end
+	if AAI_Gun.ShooterHasTarget(squad) then
+		local at = si.gunAutoAt or now
+		si.gunAutoAt = at
+		if now - at < byClass(P, P.Gun_TurnSeconds, cls) + byClass(P, P.Gun_DeploySeconds, cls) + P.Gun_StateSlack then
+			return "deploy"
+		end
+	else
+		si.gunAutoAt = nil
+	end
+	return "packed"
+end
+
+---Whether a team weapon stands set up or is setting up, for the reads that value its stand: a deploy is a gun about
+---to fire where it points, a tear-down one that is leaving.
+---@param si AAI_SquadInfo?
+---@param squad Squad
+---@return boolean
+function AAI_Gun.Up(si, squad)
+	if not si then return Squad_HasSetupTeamWeapon(squad) end
+	local s = AAI_Gun.State(si, squad, World_GetGameTime())
+	return s == "up" or s == "deploy"
+end
+
+--#endregion
+
+--#region Reads
+
+---How far a machine gun's barrel traverses either side: its Gun_HMGHalf entry, else Danger_HMGHalfAngle.
+---An anti-tank gun's is AAI_C.ATGunHalf.
+---@param squad Squad
+---@param at boolean
+---@return number radians
+function AAI_Gun.Half(squad, at)
+	if at then return AAI_C.ATGunHalf(squad) end
+	return AAI_Personality.Gun_HMGHalf[BP_GetName(Squad_GetBlueprint(squad))] or AAI_Personality.Danger_HMGHalfAngle
+end
+
+---The gun's reach: its weapon's range, Breakthrough_TeamWeaponFallbackRange when that reads nothing.
+---@param squad Squad
+---@return number
+function AAI_Gun.Reach(squad)
+	local r = Squad_GetEffectiveMaxWeaponRange(squad)
+	if not r or r < eps then r = AAI_Personality.Breakthrough_TeamWeaponFallbackRange end
+	return r
+end
+
+---What the gun sees in its reach that it is for: a machine gun's enemy infantry at the suppression its fire lands
+---(AAI_C.HMGSuppressValue, no discount for turning), an anti-tank gun's enemy vehicles at 1 each. Only what its
+---player sees: the gun fires at nothing else. Summed inside the arc and outside it, each with its weighted centre.
+---@param sg SGroup the nearby enemy squads
+---@param player Player
+---@param pos Position the gun
+---@param hx number the barrel's heading
+---@param hz number
+---@param cosHalf number the cosine of the arc's half-angle
+---@param reach number
+---@param at boolean an anti-tank gun
+---@return table r { wIn, inX, inZ, wOut, outX, outZ, n } -- centres are sums, divide by the weight
+function AAI_Gun.Arc(sg, player, pos, hx, hz, cosHalf, reach, at)
+	local r = { wIn = 0.0, inX = 0.0, inZ = 0.0, wOut = 0.0, outX = 0.0, outZ = 0.0, n = 0 }
+	local reach2 = reach * reach
+	for i = 1, SGroup_CountSpawned(sg) do
+		local e = SGroup_GetSpawnedSquadAt(sg, i)
+		r.n = r.n + 1
+		if TEUtils.IsSquadVehicle(e) == at and not Squad_IsCasualty(e) and not Squad_IsRetreating(e)
+				and (at or not TEUtils.IsSquadStatic(e)) then
+			local ep = Squad_GetPosition(e)
+			local dx, dz = ep.x - pos.x, ep.z - pos.z
+			local d2 = dx * dx + dz * dz
+			if d2 <= reach2 and AAI_D.CanSeeSquad(player, e, false) then
+				local w, inArc
+				if at then
+					local d = sqrt(d2)
+					w, inArc = 1.0, d < 1.0 or (dx * hx + dz * hz) / d >= cosHalf
+				else
+					w, inArc = AAI_C.HMGSuppressValue(e, pos, hx, hz, cosHalf, reach, 1.0)
+					w = max(w, AAI_Personality.Gun_WorthFloor)
+				end
+				if inArc then
+					r.wIn, r.inX, r.inZ = r.wIn + w, r.inX + w * ep.x, r.inZ + w * ep.z
+				else
+					r.wOut, r.outX, r.outZ = r.wOut + w, r.outX + w * ep.x, r.outZ + w * ep.z
+				end
+			end
+		end
+	end
+	return r
+end
+
+---The enemy squad nearest the gun that its team knows of (AAI_D.VisibilityMult above nothing), vehicles first for
+---an anti-tank gun; nil when it knows of none.
+---@param sg SGroup
+---@param player Player
+---@param pos Position
+---@param at boolean
+---@return Position?
+function AAI_Gun.Known(sg, player, pos, at)
+	local best, bestD2, bestVeh = nil, math.huge, false
+	for i = 1, SGroup_CountSpawned(sg) do
+		local e = SGroup_GetSpawnedSquadAt(sg, i)
+		if not Squad_IsCasualty(e) and not Squad_IsRetreating(e) and AAI_D.VisibilityMult(player, e) > 0.0 then
+			local veh = at and TEUtils.IsSquadVehicle(e)
+			local ep = Squad_GetPosition(e)
+			local d2 = (ep.x - pos.x) ^ 2 + (ep.z - pos.z) ^ 2
+			if (veh and not bestVeh) or (veh == bestVeh and d2 < bestD2) then
+				best, bestD2, bestVeh = ep, d2, veh
+			end
+		end
+	end
+	return best
+end
+
+--#endregion
+
+--#region Orders
+
+---Keeps the unit control record (unitControlTargetInfo) on the gun's spot and facing, for the reads that space guns
+---and judge a lane by it. A spot within UnitControl_KeepSetupDistance of the one held keeps its age.
+---@param si AAI_SquadInfo
+---@param spot Position
+---@param face Position
+function AAI_Gun.Mark(si, spot, face)
+	local ti = si.unitControlTargetInfo
+	if ti.active and (ti.setupPos.x - spot.x) ^ 2 + (ti.setupPos.z - spot.z) ^ 2
+			<= AAI_Personality.UnitControl_KeepSetupDistance ^ 2 then
+		ti.headingPos = face
+		return
+	end
+	ti:Activate(spot, face)
+end
+
+---A team weapon at the end of a walk that carried a facing: the engine sets it up facing that way by itself, enemy
+---or not, so its control is told it is deploying (AAI_Gun.Ordered) and nothing orders it on top -- an order then set
+---it up twice. A gun already set up is left as it is.
+---@param si AAI_SquadInfo?
+---@param squad Squad
+function AAI_Gun.Arrived(si, squad)
+	if si and Squad_HasTeamWeapon(squad) and not Squad_HasSetupTeamWeapon(squad) then
+		AAI_Gun.Ordered(si, World_GetGameTime(), false)
+	end
+end
+
+---Turns or deploys the gun facing `face` with one order (SCMD_Face sets a packed gun up facing it; on a set-up gun it
+---tears down, turns and sets up again), noted for the state read.
+---@param si AAI_SquadInfo
+---@param squad Squad
+---@param player Player
+---@param face Position
+---@param wasUp boolean
+---@param now number
+function AAI_Gun.Face(si, squad, player, face, wasUp, now)
+	local sg = SGroup_CreateIfNotFound("aai_gun_order")
+	SGroup_Single(sg, squad)
+	QueuedMovement_ClearForSquadID(si.squadID)
+	LocalCommand_SquadPos(player, sg, SCMD_Face, face, false)
+	AAI_Gun.Ordered(si, now, wasUp)
+	AAI_Gun.Mark(si, Squad_GetPosition(squad), face)
+end
+
+---Walks the gun to `spot` with the facing `face`, which sets it up there facing it (AAI_Gun.Arrived); the walk is
+---the gun's own until Gun_WalkHold past what it should take, so contact on the way does not stop it short.
+---@param si AAI_SquadInfo
+---@param squad Squad
+---@param player Player
+---@param spot Position
+---@param face Position
+---@param now number
+---@param kind string what the walk is for, on the record
+function AAI_Gun.WalkTo(si, squad, player, spot, face, now, kind)
+	local P = AAI_Personality
+	spot = World_GetNearestInteractablePoint(spot)
+	QueuedMovement_ClearForSquadID(si.squadID)
+	si.movePos = spot
+	QueuedMovement_Move(squad, spot, face, false, P.AcceptableMoveCommandRadius)
+	AAI_C.DeployOnArrival(squad, face)
+	AAI_Gun.Mark(si, spot, face)
+	local d = World_DistancePointToPoint(Squad_GetPosition(squad), spot)
+	si.gunWalkUntil = now + d / max(eps, P.DPS_InfantrySpeed) + P.Gun_WalkHold
+	si.gunWalkKind = kind
+end
+
+---Attack-moves the gun toward `spot`: it walks until an enemy it sees is in reach, then stops and sets itself up
+---facing it (the engine's own set-up, which AAI_Gun.State reads as a deploy).
+---@param si AAI_SquadInfo
+---@param squad Squad
+---@param spot Position
+---@param now number
+function AAI_Gun.AttackMoveTo(si, squad, spot, now)
+	local P = AAI_Personality
+	local goal = World_GetNearestInteractablePoint(spot)
+	local sg = SGroup_CreateIfNotFound("aai_gun_order")
+	SGroup_Single(sg, squad)
+	QueuedMovement_ClearForSquadID(si.squadID)
+	si.movePos = goal
+	Cmd_AttackMove(sg, goal, false)
+	local d = World_DistancePointToPoint(Squad_GetPosition(squad), goal)
+	si.gunWalkUntil = now + d / max(eps, P.DPS_InfantrySpeed) + P.Gun_WalkHold
+	si.gunWalkKind = "up"
+end
+
+---Where a gun at `pos` sets up to fire on `target`: where it stands when the lattice gives it the line, else the
+---nearest spot that does (AAI_C.SightSpot), else where it stands.
+---@param pos Position
+---@param target Position
+---@param reach number
+---@return Position spot
+---@return boolean moved
+---@return integer tries
+function AAI_Gun.Spot(pos, target, reach)
+	local spot, tries = AAI_C.SightSpot(pos, target, reach)
+	if not spot then return pos, false, tries end
+	local moved = (spot.x - pos.x) ^ 2 + (spot.z - pos.z) ^ 2 > AAI_Personality.Gun_SpotMin ^ 2
+	return moved and spot or pos, moved, tries
+end
+
+--#endregion
+
+--#region Control
+
+---Whether this controller runs the squad: a machine gun or a towed anti-tank gun -- not a casemate, a mortar, an
+---artillery piece or a sniper -- standing in the open.
+---@param setting table the squad's unit control setting
+---@param squad Squad
+---@param isVehicle boolean
+---@return boolean
+function AAI_Gun.Owns(setting, squad, isVehicle)
+	if isVehicle or setting.indirect or setting.sniper or not Squad_HasTeamWeapon(squad) then return false end
+	if Squad_IsInHoldEntity(squad) or Squad_IsInHoldSquad(squad) then return false end
+	local cls = AAI_C.GunClass(squad)
+	return cls == "hmg" or cls == "at"
+end
+
+---Runs a gun with an enemy about (the module's header). Returns its cost and whether it holds the gun: the caller
+---locks a held gun to unit control and frees one that is not, for the task pass. A held gun is this control's
+---alone: a help walk it was on ends and its front spot is dropped, or help re-aims it under the same lock and
+---its walk tears down a gun setting up.
+---@param si AAI_SquadInfo
+---@param setting table
+---@param player Player
+---@param teamIndex integer
+---@param pos Position
+---@param sg SGroup the enemy squads near it
+---@param inCombat boolean
+---@param log table?
+---@return number cost
+---@return boolean held
+function AAI_Gun.Control(si, setting, player, teamIndex, pos, sg, inCombat, log)
+	local cost, held = AAI_Gun.Run(si, setting, player, teamIndex, pos, sg, inCombat, log)
+	if held then
+		if si.helpState then AAI_Help.End(si, "contact") end
+		si.frontAt = nil
+	end
+	return cost, held
+end
+
+---AAI_Gun.Control's body.
+---@param si AAI_SquadInfo
+---@param setting table
+---@param player Player
+---@param teamIndex integer
+---@param pos Position
+---@param sg SGroup
+---@param inCombat boolean
+---@param log table?
+---@return number cost
+---@return boolean held
+function AAI_Gun.Run(si, setting, player, teamIndex, pos, sg, inCombat, log)
+	local P = AAI_Personality
+	local squad = si.squad
+	local now = World_GetGameTime()
+	local cost = P.Gun_Cost
+	local state = AAI_Gun.State(si, squad, now)
+	if log then log.gn = state end
+	if state == "deploy" or state == "tear" then
+		-- An attack-move that stopped and set the gun up on a target: once it fires the set-up is done, and the
+		-- order is ended there -- left on, it walks the gun on when that target goes, before "up" would end it.
+		if state == "deploy" and Squad_IsAttackMoving(squad) and Squad_HasSetupTeamWeapon(squad)
+				and AAI_C.TeamWeaponFiring(squad, P.UnitControl_FireWindow) then
+			local sgo = SGroup_CreateIfNotFound("aai_gun_order")
+			SGroup_Single(sgo, squad)
+			LocalCommand_Squad(player, sgo, SCMD_Stop, false)
+			si.gunWalkUntil = nil
+			if log then log.gn_do = "amstop" end
+			return cost, true
+		end
+		if log then log.gn_do = "wait" end
+		return cost, true
+	end
+	local at = AAI_C.GunClass(squad) == "at"
+
+	-- The anti-tank hunt reads armour beyond the gun's own reach; it holds the gun while it walks to a shot.
+	if at then
+		local held, huntCost = AAI_C.ATHunt(si, now)
+		cost = cost + huntCost
+		if held then
+			if log then log.gn_do = "hunt" end
+			return cost, true
+		end
+	end
+
+	local reach = AAI_Gun.Reach(squad)
+	local sync = AAI_C.SyncWeaponEntity(squad)
+	local h = sync and Entity_GetHeading(sync) or Squad_GetHeading(squad)
+	local r = AAI_Gun.Arc(sg, player, pos, h.x, h.z, cos(AAI_Gun.Half(squad, at)), reach, at)
+	cost = cost + r.n * P.Gun_ScanCost
+	local firing = AAI_C.TeamWeaponFiring(squad, P.UnitControl_FireWindow)
+	if r.wIn > 0.0 then
+		si.gunArcAt = now
+		si.gunArcSince = si.gunArcSince or now
+	else
+		si.gunArcSince = nil
+	end
+	if log then
+		log.gn_in, log.gn_out, log.gn_fire = r.wIn, r.wOut, firing and 1 or 0
+	end
+
+	if state == "up" then
+		si.gunWalkUntil = nil
+		AAI_Gun.Mark(si, pos, World_Pos(pos.x + h.x * 20.0, 0.0, pos.z + h.z * 20.0))
+		-- Set up by an attack-move: left on, the order walks the gun on once its target is gone.
+		if Squad_IsAttackMoving(squad) then
+			local sgo = SGroup_CreateIfNotFound("aai_gun_order")
+			SGroup_Single(sgo, squad)
+			LocalCommand_Squad(player, sgo, SCMD_Stop, false)
+		end
+		if firing or r.wIn > 0.0 then
+			-- Something in its arc it has not fired at for Gun_BlockedSeconds, behind what the lattice holds:
+			-- a step aside that sees it.
+			if not firing and r.wIn > 0.0 and now - si.gunArcSince >= P.Gun_BlockedSeconds then
+				local target = World_Pos(r.inX / r.wIn, 0.0, r.inZ / r.wIn)
+				if AAI_C.LatticeSees(pos, target, reach) == false then
+					local spot, moved, tries = AAI_Gun.Spot(pos, target, reach)
+					cost = cost + tries * P.GunSight_TryCost
+					if moved then
+						AAI_Gun.WalkTo(si, squad, player, spot, target, now, "sight")
+						si.gunArcSince = nil
+						if log then log.gn_do = "sight" end
+						return cost, true
+					end
+				end
+			end
+			if not at and AAI_C.HMGSuppress(si, now) then cost = cost + P.HMG_SuppressCost end
+			AAI_C.GunEscort(si)
+			cost = cost + AAI_Gun.Actions(si, setting, true)
+			if log then log.gn_do = "hold" end
+			return cost, true
+		end
+		-- Its arc empty for Gun_ReFaceQuiet, and what it sees in reach all outside it: it turns onto that.
+		if r.wOut >= P.Gun_ReFaceMin and now - (si.gunArcAt or -1e9) >= P.Gun_ReFaceQuiet then
+			local face = World_Pos(r.outX / r.wOut, 0.0, r.outZ / r.wOut)
+			AAI_Gun.Face(si, squad, player, face, true, now)
+			if log then log.gn_do = "reface" end
+			return cost, true
+		end
+		if r.wOut > 0.0 then
+			if log then log.gn_do = "hold" end
+			return cost, true
+		end
+		-- Nothing it sees in reach: a machine gun moves up to a fight of ours it cannot reach.
+		if not at then
+			local moved, upCost = AAI_Gun.MoveUp(si, squad, player, teamIndex, now, log, sg)
+			cost = cost + upCost
+			if moved then return cost, true end
+		end
+		cost = cost + AAI_Gun.Actions(si, setting, true)
+		if log then log.gn_do = "stand" end
+		-- Out of a fight the gun is the task pass's and the lane plan's to place.
+		return cost, inCombat
+	end
+
+	if state == "walk" then
+		-- Its own walk goes on to its end; anyone else's stops for what it sees in reach.
+		if now < (si.gunWalkUntil or 0.0) then
+			if log then log.gn_do = "walk_" .. (si.gunWalkKind or "own") end
+			return cost, true
+		end
+		if r.wIn + r.wOut <= 0.0 then
+			if log then log.gn_do = "walk" end
+			return cost, false
+		end
+	end
+
+	-- Packed, or stopped from a walk: deploy facing what it sees in reach, where it sees it from.
+	si.gunWalkUntil = nil
+	local w = r.wIn + r.wOut
+	if w > 0.0 then
+		local target = World_Pos((r.inX + r.outX) / w, 0.0, (r.inZ + r.outZ) / w)
+		local spot, moved, tries = AAI_Gun.Spot(pos, target, reach)
+		cost = cost + tries * P.GunSight_TryCost
+		if moved then
+			AAI_Gun.WalkTo(si, squad, player, spot, target, now, "sight")
+			if log then log.gn_do = "sight" end
+		else
+			AAI_Gun.Face(si, squad, player, target, false, now)
+			if log then log.gn_do = "deploy" end
+		end
+		return cost, true
+	end
+	if state == "walk" then
+		if log then log.gn_do = "walk" end
+		return cost, false
+	end
+	if not at then
+		local moved, upCost = AAI_Gun.MoveUp(si, squad, player, teamIndex, now, log)
+		cost = cost + upCost
+		if moved then return cost, true end
+	end
+	-- Nothing in reach: set up facing the nearest enemy it knows of, for it to walk into.
+	local known = AAI_Gun.Known(sg, player, pos, at)
+	if known then
+		AAI_Gun.Face(si, squad, player, known, false, now)
+		if log then log.gn_do = "deploy_known" end
+		return cost, true
+	end
+	if log then log.gn_do = "free" end
+	return cost, false
+end
+
+---What a set-up machine gun waits for before it moves up: the seen enemy infantry in its arc just past its reach, at
+---Gun_WalkInWait for one at the reach's edge, down to nothing Gun_WalkInMargin past it. A move up tears the gun down,
+---and one ordered as an enemy walks in leaves the gun packed when the enemy arrives.
+---@param squad Squad
+---@param player Player
+---@param sg SGroup? the enemy squads near it
+---@param reach number
+---@return number
+function AAI_Gun.WalkInWait(squad, player, sg, reach)
+	local P = AAI_Personality
+	if not sg or P.Gun_WalkInWait <= 0.0 or not Squad_HasSetupTeamWeapon(squad) then return 0.0 end
+	local sync = AAI_C.SyncWeaponEntity(squad)
+	if not sync then return 0.0 end
+	local pos, h = Squad_GetPosition(squad), Entity_GetHeading(sync)
+	local cosHalf = cos(P.Danger_HMGHalfAngle)
+	local best = 0.0
+	for i = 1, SGroup_CountSpawned(sg) do
+		local e = SGroup_GetSpawnedSquadAt(sg, i)
+		if Player_CanSeeSquad(player, e, false) and not TEUtils.IsSquadVehicle(e) and not TEUtils.IsSquadStatic(e)
+				and not Squad_IsCasualty(e) and not Squad_IsRetreating(e) then
+			local ep = Squad_GetPosition(e)
+			local dx, dz = ep.x - pos.x, ep.z - pos.z
+			local d = sqrt(dx * dx + dz * dz)
+			if d > eps and (dx * h.x + dz * h.z) / d >= cosHalf then
+				local w = 1.0 - max(0.0, d - reach) / P.Gun_WalkInMargin
+				if w > best then best = w end
+			end
+		end
+	end
+	return P.Gun_WalkInWait * min(1.0, best)
+end
+
+---A machine gun's move up, out of reach of anything it sees: the fight of ours in its lane it cannot reach
+---(AAI_C.GunFrontRead, its bar AAI_C.GunFrontBar, raised by AAI_Gun.WalkInWait), taken by an attack-move to the
+---read's spot, which stops it and sets it up on the first enemy it sees in reach. Not while it fires.
+---@param si AAI_SquadInfo
+---@param squad Squad
+---@param player Player
+---@param team integer
+---@param now number
+---@param log table?
+---@param sg SGroup? the enemy squads near it, for AAI_Gun.WalkInWait
+---@return boolean moved
+---@return number cost
+function AAI_Gun.MoveUp(si, squad, player, team, now, log, sg)
+	local P = AAI_Personality
+	if P.GunFront_Weight <= 0.0 or AAI_C.TeamWeaponFiring(squad, P.UnitControl_FireWindow) then return false, 0.0 end
+	if now < (si.gunUpAt or 0.0) then return false, 0.0 end
+	si.gunUpAt = now + P.Gun_MoveUpInterval
+	local seen = si.lastClosestSeenEnemyDistance
+	local fr = AAI_C.GunFrontRead(si, team, seen and seen < 99999.0 and seen or nil)
+	local cost = P.GunFront_Cost
+	if not fr then return false, cost end
+	local bar = AAI_C.GunFrontBar(si, team, now)
+	local wait = AAI_Gun.WalkInWait(squad, player, sg, fr.range)
+	bar = bar + wait
+	if log and wait > 0.0 then log.gf_wait = wait end
+	if log then
+		log.gf_s, log.gf_gap, log.gf_b, log.gf_bar, log.gf_fr, log.gf_held = fr.score, fr.gap, fr.balance, bar, fr.fid, fr.held
+		log.gf_near, log.gf_rng = fr.near, fr.range
+	end
+	if fr.score < bar then return false, cost end
+	AAI_Gun.AttackMoveTo(si, squad, World_Pos(fr.sx, 0.0, fr.sz), now)
+	if log then log.gn_do = "moveup" end
+	return true, cost
+end
+
+---The squad's own abilities, as the old set-up path drew them: UnitControl's action chance, the set-up list first on
+---a gun standing set up, then the general list.
+---@param si AAI_SquadInfo
+---@param setting table
+---@param setUp boolean
+---@return number cost
+function AAI_Gun.Actions(si, setting, setUp)
+	if not setting.actionChance or Rand(0, 100) >= setting.actionChance or AbilityMonitor_SquadUsingAny(si.squadID) then
+		return 0.0
+	end
+	local cost, action = 0.0, nil
+	if setUp and setting.setupWellActions then
+		local c
+		c, action = AAI_UnitAction_DoFromWeightedList(si, setting.setupWellActions, true)
+		cost = cost + c
+	end
+	if not action and setting.generalActions then
+		local c
+		c, action = AAI_UnitAction_DoFromWeightedList(si, setting.generalActions, true)
+		cost = cost + c
+	end
+	if action then QueuedMovement_ClearForSquadID(si.squadID) end
+	return cost
+end
+
+--#endregion
+
+--#region Grenades coming
+
+-- What a player reads off an enemy squad: whether its type carries a grenade (Squad_HasAbility, the blueprint's own
+-- list whatever is researched, kept per blueprint) and whether that grenade is unlocked for its player, latched the
+-- first time one of the player's squads could cast it (Squad_CanCastAbilityOnPosition, which also says no while it
+-- recharges or munitions are short) or the AI saw it thrown. Not saved: a load reads them again.
+local nadeKinds = {}
+local nadeUnlocked = {}
+local nadeRetry = {}
+local nadeIndex = nil
+local nadeFar = 0.0
+
+---The index of every ability in GunNade_Abilities, by blueprint name; and the longest throw among them.
+---@return table<string, integer>
+local function nadeIndexOf()
+	if not nadeIndex then
+		nadeIndex = {}
+		local list = AAI_Personality.GunNade_Abilities
+		for i = 1, #list do
+			nadeIndex[BP_GetName(list[i][1])] = i
+			nadeFar = max(nadeFar, list[i][2])
+		end
+	end
+	return nadeIndex
+end
+
+---A grenade the AI saw thrown is unlocked for its player.
+---@param squad Squad the thrower
+---@param ability AbilityPBG
+function AAI_Gun.NadeCast(squad, ability)
+	local i = nadeIndexOf()[BP_GetName(ability)]
+	if not i then return end
+	local p = World_GetPlayerIndex(Squad_GetPlayerOwner(squad))
+	nadeUnlocked[p] = nadeUnlocked[p] or {}
+	nadeUnlocked[p][i] = true
+end
+
+---The longest-reaching grenade an enemy squad can throw as a player reads it -- its type carries it and it is
+---unlocked -- with that throw's seconds from the cast to the burst; nil when it has none.
+---@param squad Squad
+---@param now number
+---@return number? range
+---@return number? burst
+function AAI_Gun.NadeRange(squad, now)
+	local list = AAI_Personality.GunNade_Abilities
+	local bp = BP_GetName(Squad_GetBlueprint(squad))
+	local kinds = nadeKinds[bp]
+	if not kinds then
+		kinds = {}
+		for i = 1, #list do
+			if Squad_HasAbility(squad, list[i][1]) then kinds[#kinds + 1] = i end
+		end
+		nadeKinds[bp] = kinds
+	end
+	if #kinds == 0 then return nil end
+	local p = World_GetPlayerIndex(Squad_GetPlayerOwner(squad))
+	local unlocked = nadeUnlocked[p]
+	if not unlocked then
+		unlocked = {}
+		nadeUnlocked[p] = unlocked
+	end
+	local range, burst = nil, nil
+	for k = 1, #kinds do
+		local i = kinds[k]
+		local e = list[i]
+		if not unlocked[i] then
+			local key = p * 1000 + i
+			if now >= (nadeRetry[key] or 0.0) then
+				nadeRetry[key] = now + AAI_Personality.GunNade_UnlockRetry
+				if Squad_CanCastAbilityOnPosition(squad, e[1], Squad_GetPosition(squad)) then unlocked[i] = true end
+			end
+		end
+		if unlocked[i] and (not range or e[2] > range) then range, burst = e[2], e[3] end
+	end
+	return range, burst
+end
+
+---One enemy squad's grenade share against a gun, 0..1: how near the burst its walk into throw range and the throw
+---itself bring, against the gun's own way out (`need`), over GunNade_Lead seconds before it.
+---@param d number metres to the gun
+---@param range number its throw's range
+---@param burst number its throw's seconds from the cast to the burst
+---@param moving boolean
+---@param need number seconds the gun needs to be clear: its pack-up when set up and the walk out
+---@param speed number? metres a second it walks in at, infantry pace when nil
+---@return number
+function AAI_Gun.NadeShare(d, range, burst, moving, need, speed)
+	local P = AAI_Personality
+	local walk = max(0.0, d - range)
+	local t = walk / max(eps, speed or P.DPS_InfantrySpeed) + burst
+	local share = max(0.0, min(1.0, (need + P.GunNade_Lead - t) / max(eps, P.GunNade_Lead)))
+	if walk > 0.0 and not moving then share = share * P.GunNade_StillShare end
+	return share
+end
+
+---Grenades coming at a team weapon, 0..1 as the chance of at least one, and where from: every enemy squad near it
+---(`sg`) that can throw one (AAI_Gun.NadeRange), not pinned or retreating, by AAI_Gun.NadeShare -- a suppressed one
+---with the game's shorter reach and slower walk, and inside a set-up gun's arc at GunNade_ArcShare of that.
+---@param squad Squad the gun
+---@param pos Position
+---@param sg SGroup the enemy squads near it
+---@param setUp boolean
+---@param now number
+---@return number threat
+---@return Position? from the throwers' centre, weighted by their shares
+function AAI_Gun.NadeThreat(squad, pos, sg, setUp, now)
+	local P = AAI_Personality
+	local cls = AAI_C.GunClass(squad)
+	local need = (setUp and byClass(P, P.Gun_TearSeconds, cls) or 0.0) + P.GunNade_WalkOut / max(eps, P.DPS_InfantrySpeed)
+	local half = setUp and AAI_Gun.Half(squad, cls == "at") or nil
+	local reach = P.GunNade_Reach
+	nadeIndexOf()
+	local far = nadeFar + reach
+	local none, w, fx, fz = 1.0, 0.0, 0.0, 0.0
+	for i = 1, SGroup_CountSpawned(sg) do
+		local e = SGroup_GetSpawnedSquadAt(sg, i)
+		if not TEUtils.IsSquadVehicle(e) and not Squad_IsPinned(e) and not Squad_IsRetreating(e) then
+			local ep = Squad_GetPosition(e)
+			local d = World_DistancePointToPoint(ep, pos)
+			if d <= far then
+				local range, burst = AAI_Gun.NadeRange(e, now)
+				local suppressed = range ~= nil and Squad_IsSuppressed(e)
+				if suppressed then range = range * P.GunNade_SuppressedRange end
+				if range and d <= range + reach then
+					local speed = P.DPS_InfantrySpeed * (suppressed and P.GunNade_SuppressedSpeed or 1.0)
+					local share = AAI_Gun.NadeShare(d, range, burst --[[@as number]], Squad_IsMoving(e), need, speed)
+					if share > 0.0 and half and AAI_C.InGunArc(squad, ep, half) then share = share * P.GunNade_ArcShare end
+					if share > 0.0 then
+						none = none * (1.0 - share)
+						w, fx, fz = w + share, fx + ep.x * share, fz + ep.z * share
+					end
+				end
+			end
+		end
+	end
+	if w <= 0.0 then return 0.0, nil end
+	return 1.0 - none, World_Pos(fx / w, pos.y, fz / w)
+end
+
+---Seconds from a thrown grenade leaving the hand to its burst, for an ability in GunNade_Abilities; nil for any other.
+---@param abilityName string?
+---@return number?
+function AAI_Gun.NadeBurst(abilityName)
+	local i = abilityName and nadeIndexOf()[abilityName]
+	return i and AAI_Personality.GunNade_Abilities[i][4] or nil
+end
+
+---The chance a team weapon caught in a thrown grenade's area retreats rather than walking out: none while its
+---pack-up and the walk out of the area take less than the time left to the burst, rising over GunNade_LandRamp as it
+---cannot; then by the health the burst would take, GunNade_HitShare of a whole crew at the centre and less toward the
+---edge, as a share of what it has, about GunNade_RetreatShare.
+---@param squad Squad
+---@param inside number metres of its way out under the area
+---@param radius number the area's
+---@param left number seconds to the burst
+---@return number 0..1
+function AAI_Gun.NadeRetreatChance(squad, inside, radius, left)
+	local P = AAI_Personality
+	local escape = (Squad_HasSetupTeamWeapon(squad) and byClass(P, P.Gun_TearSeconds, AAI_C.GunClass(squad)) or 0.0)
+		+ inside / max(eps, P.DPS_InfantrySpeed)
+	local lands = max(0.0, min(1.0, (escape - left) / max(eps, P.GunNade_LandRamp)))
+	local depth = max(0.0, min(1.0, inside / max(eps, radius)))
+	local loss = lands * P.GunNade_HitShare * depth / max(eps, Squad_GetHealthPercentage(squad, true))
+	return max(0.0, min(1.0, (loss - P.GunNade_RetreatShare) / max(eps, P.GunNade_RetreatRamp) + 0.5))
+end
+
+--#endregion

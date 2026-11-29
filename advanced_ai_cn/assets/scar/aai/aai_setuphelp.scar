@@ -1,0 +1,437 @@
+-- The setup screen's AI difficulty information tab: what each difficulty changes, computed from the tables the AIs
+-- play by and the AI behaviour settings as the setup has them, so a retuned value changes the text.
+-- Pressure is quoted as a load on a reference army rather than as the AI's own number: how many of
+-- ten infantry squads are fighting.
+
+local floor = math.floor
+local max = math.max
+local sformat = string.format
+
+AAI_SetupHelp = {
+	__skipsave = true,
+	-- The army pressure is quoted against, in mainline infantry squads: the unit the AI's pressure
+	-- weights are set against.
+	RefSquads = 10,
+}
+
+local difficultyCount = 4
+
+-- One ability of each kind the AIs dodge, read from their own tables by blueprint name. A kind an AI
+-- version has no entry for shows as a dash.
+local dodgeKinds = {
+	{ label = '手榴弹', fired = '手榴弹掷出时', table = 'Avoidance_SquadAbilities', ability = 'GERMAN.GRENADE_M24_STICK_GRENADIER_GER' },
+	{ label = '炸药包', fired = '炸药包掷出时', table = 'Avoidance_SquadAbilities', ability = 'AMERICAN.SATCHEL_CHARGE_ENGINEERS_US' },
+	{ label = '迫击炮齐射', fired = '首发炮弹射出时', table = 'Avoidance_SquadAbilities', ability = 'AMERICAN.BARRAGE_81MM_MORTAR_US' },
+	{ label = '火箭炮齐射', fired = '首枚火箭发射时', table = 'Avoidance_SquadAbilities', ability = 'GERMAN.BARRAGE_NEBELWERFER_150MM_HE_GER' },
+	{ label = '榴弹炮齐射', fired = '首发炮弹射出时', table = 'Avoidance_SquadAbilities', ability = 'BRITISH.BARRAGE_HOWITZER_BL_5_5_UK' },
+	{ label = '场外炮击', table = 'Avoidance_PlayerAbilities', ability = 'AFRIKA_KORPS.ITALIAN_INFANTRY_REGISTERED_ARTILLERY_AK' },
+	{ label = '空中扫射', table = 'Avoidance_PlayerAbilities', ability = 'AMERICAN.STRAFING_RUN_P47_US' },
+}
+
+local bonusRows = {
+	{ key = 'manpower', label = '人力收入' },
+	{ key = 'munitions', label = '弹药收入' },
+	{ key = 'fuel', label = '油料收入' },
+	{ key = 'command', label = '指挥点获取速率' },
+	{ key = 'xp', label = '老兵经验获取' },
+	{ key = 'starting_mp', label = '初始人力', flat = true },
+	{ key = 'production_rate', label = '生产速率' },
+	{ key = 'upkeep', label = '维护费', help = '部队维护开销。低于 100% 时，相同资源收入下可维持更多部队。' },
+	{ key = 'popcap', label = '人口上限', flat = true },
+	{ key = 'infantry_received_acc', label = '步兵受击命中率', help = '步兵受击命中率。低于 100% 时轻武器抗打击能力更强。' },
+}
+
+--#region Reading
+
+---A lobby AI behaviour setting as a share, nil where the lobby does not offer it.
+---@param valueOf fun(id: string): AAI_SetupValue?
+---@param key string
+---@return number?
+local function option(valueOf, key)
+	local def = AAI_SetupDefs.ByKey[key]
+	if not (def and AAI_SetupDefs.Offered(def)) then return nil end
+	local v = tonumber(valueOf(key))
+	return v and v * 0.01
+end
+
+---@param path string 'FACTION.NAME' under ABILITY
+---@return string?
+local function abilityName(path)
+	local faction, name = string.match(path, '^([%w_]+)%.([%w_]+)$')
+	local group = faction and ABILITY and ABILITY[faction]
+	local bp = group and group[name]
+	if not bp then return nil end
+	local ok, bpName = pcall(BP_GetName, bp)
+	return ok and bpName or nil
+end
+
+---@param settings table? an AI version's settings
+---@param kind table one of dodgeKinds
+---@return AAI_AvoidanceSetting?
+local function dodgeSetting(settings, kind)
+	local tbl = settings and settings[kind.table]
+	if not tbl then return nil end
+	local name = abilityName(kind.ability)
+	return name and tbl[name] or nil
+end
+
+--#endregion Reading
+
+--#region Pressure
+
+---The AI's capacity for the reference army: what its demand is measured against.
+---@return number
+local function refCapacity()
+	local S = AAI_C_Settings
+	return S.Stress_CapacityBase + S.Stress_CapacityPerUnit * AAI_SetupHelp.RefSquads ^ S.Stress_CapacityExp
+end
+
+---Pressure in the reference army with `fighting` squads in a fight and `hard` of those assaulting or
+---close to retreating, before the attention capacity setting divides it.
+---@param fighting number
+---@param hard number
+---@return number
+local function pressureAt(fighting, hard)
+	local S = AAI_C_Settings
+	local n = AAI_SetupHelp.RefSquads
+	local demand = (n - fighting) * S.Stress_ActivityCalm + (fighting - hard) * S.Stress_ActivityInCombat
+		+ hard * S.Stress_ActivityAssaulting
+	return max(0.0, demand / refCapacity() - 1.0)
+end
+
+---The load in the reference army that brings the AI to a pressure, as the screen says it.
+---@param pressure number before the attention capacity setting divides it
+---@return string
+local function load(pressure)
+	local S = AAI_C_Settings
+	local n = AAI_SetupHelp.RefSquads
+	local demand = (pressure + 1.0) * refCapacity()
+	local fighting = (demand - n * S.Stress_ActivityCalm) / (S.Stress_ActivityInCombat - S.Stress_ActivityCalm)
+	if fighting < 0.5 then return '任意交战' end
+	if fighting < n + 0.5 then return sformat('%d / %d 交战中', floor(fighting + 0.5), n) end
+	local hard = (demand - n * S.Stress_ActivityInCombat) / (S.Stress_ActivityAssaulting - S.Stress_ActivityInCombat)
+	if hard < n + 0.5 then return sformat('全部，%d 突击中', max(1, floor(hard + 0.5))) end
+	return '从不'
+end
+
+---@param v number a share
+---@return string
+local function percent(v)
+	return sformat('%d%%', floor(v * 100.0 + 0.5))
+end
+
+--#endregion Pressure
+
+--#region Sections
+
+-- A cell is one text, `Full`, or in a split row two (`A`, `B`: the chance to react, then the delay),
+-- each in a column of its own so a table's values line up.
+
+---@param label string
+---@param help string? the row's tooltip, nil where its name says it all
+---@param cell fun(d: integer): string
+---@return table
+local function row(label, help, cell)
+	local cells = {}
+	for d = 1, difficultyCount do cells[d] = { IsFull = true, Full = cell(d), A = '', B = '' } end
+	return { Label = label, Help = help, Cells = cells }
+end
+
+---@param label string
+---@param help string
+---@param cell fun(d: integer): string, string
+---@return table
+local function splitRow(label, help, cell)
+	local cells = {}
+	for d = 1, difficultyCount do
+		local a, b = cell(d)
+		cells[d] = { IsFull = false, Full = '', A = a, B = b }
+	end
+	return { Label = label, Help = help, Cells = cells }
+end
+
+---@param valueOf fun(id: string): AAI_SetupValue?
+---@param vanilla boolean? for the game's own AI, which gets them as well
+---@return table
+local function bonusSection(valueOf, vanilla)
+	local rows = {}
+	for i = 1, #bonusRows do
+		local b = bonusRows[i]
+		local tbl = AAI_CheatTable(b.key, valueOf)
+		if tbl then
+			rows[#rows + 1] = row(b.label, b.help, function(d)
+				local v = AAI_CheatValue(tbl, b.key, d, 1.0)
+				return b.flat and sformat('%+d', v) or percent(v)
+			end)
+		end
+	end
+	local note = vanilla
+		and '游戏原生 AI 在此项上获得的数值（与其余 AI 一致，按队伍满额加成强度计算，并由“AI 加成”标签页按队缩放）。'
+		or '每个 AI 在队伍满额加成强度下获得的数值，由“AI 加成”标签页按队缩放，完全替代游戏自带加成。'
+	if AAI_CustomBonuses(valueOf) then
+		note = '当前为自定义加成（见“AI 加成”标签页）：各难度加成相同，仅 AI 战术水平存在差异。'..note
+	end
+	return { Title = '加成', Note = note, Rows = rows }
+end
+
+-- The game's own AI bonuses, Easy to Expert: Relic's AI_SetDifficultyModifiers (ai/ai_utils.scar),
+-- which aai_main.scar replaces with an empty function. Its table is local to it, so it is copied.
+local baseGameBonuses = {
+	{ label = '人力收入', cells = { 0.5, 0.8, 1.0, 1.4 } },
+	{ label = '弹药收入', cells = { 0.5, 0.8, 1.0, 1.2 } },
+	{ label = '油料收入', cells = { 0.5, 0.8, 1.0, 1.4 } },
+	{ label = '受击命中率', help = '步兵与载具受击命中率。', cells = { 1.0, 1.0, 1.0, 0.95 } },
+	{ label = '受击压制', cells = { 1.0, 1.0, 1.0, 0.9 },
+		help = '步兵受到压制的快慢。由于游戏脚本按实体检索步兵却将效果作用于小队，此项可能一直未实际生效。' },
+}
+
+---@return table
+local function baseGameSection()
+	local rows = {}
+	for i = 1, #baseGameBonuses do
+		local b = baseGameBonuses[i]
+		rows[#rows + 1] = row(b.label, b.help, function(d) return percent(b.cells[d]) end)
+	end
+	return {
+		Title = '游戏原生加成',
+		Note = '游戏原本在各难度下赋予 AI 的加成，现已被上方加成替代（其余项搭配专家级战斗加成）。',
+		Rows = rows,
+	}
+end
+
+---@param valueOf fun(id: string): AAI_SetupValue?
+---@return table
+local function attentionSection(valueOf)
+	local S = AAI_C_Settings
+	local capacity = option(valueOf, 'attention_capacity') or 1.0
+	local idleOption = 2.0 - (option(valueOf, 'idle_attention') or 1.0)
+	local half = AAI_SetupHelp.RefSquads * 0.5
+	local atHalf = pressureAt(half, 0.0) / capacity
+	local atAll = pressureAt(AAI_SetupHelp.RefSquads, 0.0) / capacity
+	local function idleKept(d, stress)
+		local neglect = S.Stress_IdleNeglect[d] * idleOption * (stress / (stress + S.Stress_IdleNeglectHalfPoint))
+		return max(S.Stress_IdleNeglectFloor, 1.0 - neglect)
+	end
+	local function farKept(d, stress)
+		local base = S.Locality_BaseFraction
+		return 1.0 - S.Locality_Strength[d] * (base + (1.0 - base) * (stress / (stress + S.Locality_StressHalfPoint)))
+	end
+	local rows = {
+		row('决策轮次（常态）', '无紧迫战况时，AI 为其单位分配的决策轮次比例（基准为按兵力规模在各 AI 玩家间均分算力）。高于 100% 时，在有需求的情况下会获得超出均分份额的轮次。',
+			function(d) return percent(S.Stress_UpdateAllowance[d]) end),
+		row('轮次减半阈值', '使决策轮次减半的战局压力值；达到该值的两倍时，轮次将降至原来的三分之一。',
+			function(d) return load(S.Stress_UpdateAllowanceHalfPoint[d] * capacity) end),
+		row('最长无行动间隔', '无论战局多紧迫，单位获得下一次决策轮次的间隔都不会超过此上限。',
+			function(d) return sformat('%.1f s', S.PriorityQueue_PassInterval / S.Stress_UpdateAllowanceFloor[d]) end),
+		row(sformat('闲置单位（%d 处交战中）', half), '当 10 支小队中有对应数量于他处交战时，闲置待命单位仍可保留的决策轮次权重。',
+			function(d) return percent(idleKept(d, atHalf)) end),
+		row(sformat('闲置单位（%d 处交战中）', AAI_SetupHelp.RefSquads), '所有小队均处于交战状态时的对应权重。',
+			function(d) return percent(idleKept(d, atAll)) end),
+		row('远端单位（常态）', sformat('距离 AI 上次执行决策位置 %d 米及以上的单位，其下次决策轮次的累积速度；超过 %d 米后增速开始放缓。逐片区推进是 AI 将单位整合进同一波行动的方式。',
+				floor(S.Locality_MaxDistance), floor(S.Locality_NearDistance)),
+			function(d) return percent(farKept(d, 0.0)) end),
+		row(sformat('远端单位（%d 处交战中）', AAI_SetupHelp.RefSquads), '所有小队均处于交战状态时的对应权重。',
+			function(d) return percent(farKept(d, atAll)) end),
+	}
+	return {
+		Title = '注意力',
+		Note = '“当前版” AI 会轮流为旗下单位做决策：单次轮次指为一个单位作出 1 项决定（移动位置、继续交战、撤退或释放技能）。战局压力会减少可用轮次。',
+		Rows = rows,
+	}
+end
+
+---@param valueOf fun(id: string): AAI_SetupValue?
+---@return table
+local function pressureSection(valueOf)
+	local S = AAI_C_Settings
+	local capacity = option(valueOf, 'attention_capacity') or 1.0
+	local rows = {
+		row('停止购兵阈值', sformat('当拥有至少 %d 支小队且战局压力达到此阈值时，AI 将暂停购买单位与升级。库存资源可缓解该限制（存够 %d 人力即可完全解除，油料按 %.2f 倍折算），长时间未购兵也会逐步缓解，满 %d 秒后完全解除。',
+				S.Stress_EconomyMinSquads, floor(S.Stress_BankFullRelief), S.Stress_BankFuelValue, floor(S.Stress_TimeFullRelief)),
+			function(d) return load(S.Stress_SkipEconomy[d] * capacity) end),
+		row('停止弹药升级阈值', sformat('当战局压力达到此阈值时，AI 将暂停消耗弹药购买武器升级。存够 %d 弹药或连续 %d 秒未购买后可完全解除。',
+				floor(S.Stress_BankFullReliefMunitions), floor(S.Stress_TimeFullRelief)),
+			function(d) return load(S.Stress_SkipAmmoPurchases[d] * capacity) end),
+		row('暂缓推进阈值', '当同队任一 AI 的战局压力达到此阈值时，队伍已集结的进攻推进将暂缓发起；已在交战中的战线则会继续推进。',
+			function(d) return load(S.Stress_SkipBreakthrough[d] * capacity) end),
+	}
+	local perSquad = (S.Stress_ActivityInCombat - S.Stress_ActivityCalm) / refCapacity()
+	return {
+		Title = '战局高压下',
+		Note = sformat('Pressure is how much the AI has to handle at once, quoted here for an army of %d mainline infantry squads. A unit counts by the square root of how much stronger it is than such a squad; a unit assaulting or close to retreating counts %.1f times a fighting one; each ability it dodges adds about %.1f fighting squads, and %.1f more for every unit it moves, for a few seconds. Pressure builds at once and fades by one fighting squad every %.1f s once the fighting stops. The attention capacity setting (Lobby settings) divides all of it.',
+			AAI_SetupHelp.RefSquads,
+			(S.Stress_ActivityAssaulting - S.Stress_ActivityCalm) / (S.Stress_ActivityInCombat - S.Stress_ActivityCalm),
+			S.Stress_AvoidanceExecuted / perSquad, S.Stress_AvoidancePerUnit / perSquad, perSquad / S.Stress_DecayPerSecond),
+		Rows = rows,
+	}
+end
+
+local dodgeHelp = 'AI 作出反应的概率，以及随后指挥单位撤离/转移的耗时。'
+
+---The chance to react, from the chance to miss.
+---@param miss number per cent
+---@return string
+local function reacts(miss)
+	return sformat('%d%%', floor(100.0 - miss + 0.5))
+end
+
+---@param lo number
+---@param hi number
+---@return string
+local function seconds(lo, hi)
+	if hi - lo < 0.05 then return sformat('%.1f s', lo) end
+	return sformat('%.1f-%.1f s', lo, hi)
+end
+
+---A dodge row's tooltip, from the kind's own preset: when its delay starts and how the firing range
+---moves it. A squad's ability starts the delay at its first projectile and is scaled by range; an
+---ability called in from off the map has no squad, so it starts at the call and is not.
+---@param kind table one of dodgeKinds
+---@param setting AAI_AvoidanceSetting?
+---@param S table the AI version's settings
+---@return string
+local function dodgeHelpFor(kind, setting, S)
+	if not setting then return dodgeHelp end
+	local parts = { dodgeHelp }
+	if kind.fired and setting.projectileConfirmation then
+		parts[#parts + 1] = sformat('延迟自%s时开始计算，而非技能下达之时；若 %d 秒内未实际开火/发射，则不会作出反应。',
+			kind.fired, S.Avoidance_ProjectileVerifyMaxDuration)
+	else
+		parts[#parts + 1] = '延迟自技能呼叫/下达时开始计算。'
+	end
+	if kind.fired and setting.scaleDelayByDistance then
+		parts[#parts + 1] = sformat('以上时间为 %d 米距离发射的基准值。距离更远时最多延后 %.1f 秒（自 %d 米起）；距离更近时最多提前 %.1f 秒（在 %d 米及以内）。',
+			setting.baseDistance, setting.maxDelayIncrease, setting.maxDistance, setting.maxDelayReduction, setting.minDistance)
+	end
+	return table.concat(parts, ' ')
+end
+
+---When team weapons move out of a barrage, around its first shell's landing (Avoidance_TeamWeaponWindow).
+---@param w false|number[]
+---@return string
+local function teamWeaponWindow(w)
+	if not w then return '步兵参与时' end
+	if w[2] <= 0.0 then return sformat('命中前 %.1f-%.1f 秒', -w[1], -w[2]) end
+	if w[1] >= 0.0 then return sformat('命中后 %.1f-%.1f 秒', w[1], w[2]) end
+	if -w[1] == w[2] then return sformat('前后 %.1f 秒内', w[2]) end
+	return sformat('命中前 %.1f 秒至命中后 %.1f 秒', -w[1], w[2])
+end
+
+---Both AIs dodge alike, from the same tables; pressure slows only the Current AI, so only its table
+---carries the rows with every squad fighting.
+---@param valueOf fun(id: string): AAI_SetupValue?
+---@param withPressure boolean
+---@return table
+local function dodgeSection(valueOf, withPressure)
+	local S = AAI_C_Settings
+	local missSlider = 1.0 - (option(valueOf, 'dodge_miss') or 1.0)
+	local delaySlider = 1.0 - (option(valueOf, 'dodge_delay') or 1.0)
+	local atAll = pressureAt(AAI_SetupHelp.RefSquads, 0.0) / (option(valueOf, 'attention_capacity') or 1.0)
+	-- The Classic AI has no pressure of its own and dodges at a fixed one (its Avoidance_FixedStress).
+	---@diagnostic disable-next-line: undefined-global
+	local fixed = not withPressure and AAI_SetupHelp.HasClassic() and AAIL_C_Settings.Avoidance_FixedStress or nil
+	local rows = {}
+	for k = 1, #dodgeKinds do
+		local kind = dodgeKinds[k]
+		local setting = dodgeSetting(S, kind)
+		rows[#rows + 1] = splitRow(kind.label, dodgeHelpFor(kind, setting, S), function(d)
+			if not setting then return '', '-' end
+			local s = delaySlider
+			if fixed then s = AAI_C.DodgeSliderAt(delaySlider, AAI_C.AvoidanceDelayStressShift(setting, d), fixed) end
+			local lo, hi = AAI_C.AvoidanceDelay(setting, d, s, nil)
+			return reacts(AAI_C.AvoidanceMissChance(setting, d, missSlider)), seconds(lo, hi)
+		end)
+	end
+	-- Pressure moves a short delay further than a long one, so one of each.
+	for _, k in ipairs(withPressure and { 1, 3 } or {}) do
+		local kind = dodgeKinds[k]
+		local setting = dodgeSetting(S, kind)
+		if setting then
+			rows[#rows + 1] = splitRow(sformat('%s（%d 处交战中）', kind.label, AAI_SetupHelp.RefSquads),
+				sformat('再次说明（%s，所有小队均交战时）：压力会使规避变慢且更不可靠，但无论压力再高，影响都不会超过固定上限。', kind.label),
+				function(d)
+					local miss = AAI_C.AvoidanceMissChance(setting, d,
+						AAI_C.DodgeSliderAt(missSlider, S.Avoidance_StressMissShift, atAll))
+					local lo, hi = AAI_C.AvoidanceDelay(setting, d,
+						AAI_C.DodgeSliderAt(delaySlider, AAI_C.AvoidanceDelayStressShift(setting, d), atAll), nil)
+					return reacts(miss), seconds(lo, hi)
+				end)
+		end
+	end
+	rows[#rows + 1] = row('武器班组撤离移动', sformat('炮击范围内的徒步重机枪、迫击炮或火炮开始撤离移动的时间，自炮击首枚炮弹落点起算。对于未测量弹着点的炮击，则比步兵提前以下秒数行动：专家级为 %.1f 秒。',
+		S.Avoidance_TeamWeaponLead[#S.Avoidance_TeamWeaponLead]),
+		function(d) return teamWeaponWindow(S.Avoidance_TeamWeaponWindow[d]) end)
+	-- How often a squad deep inside retreats rather than walking out, at its earliest and its latest reaction.
+	local retreatHelp = '处于炮击中心区域的小队选择直接撤退（利用撤退减伤）而非步行撤出的频率：'
+		..'第一个数字对应最早延迟触发时的反应，第二个数字对应最晚延迟触发时或二次判定时仍在范围内的情况。'
+		..'各类技能在靠近边缘区域时会设定各自概率；处于压制状态的小队更倾向于撤退，而处于钉死状态，或最佳撤离路线仍会遭遇更强敌人的小队，无论判定结果如何都会撤退——AI 永不撤退的技能除外。'
+	for _, k in ipairs({ 3, 5, 6 }) do
+		local kind = dodgeKinds[k]
+		local setting = dodgeSetting(S, kind)
+		if setting then
+			rows[#rows + 1] = row(sformat('撤退：%s', kind.label), retreatHelp, function(d)
+				local r = setting.radius
+				return sformat('%s-%s', percent(AAI_C.AvoidRetreatChance(setting.retreat, d, 0.0, r, r, false, false)),
+					percent(AAI_C.AvoidRetreatChance(setting.retreat, d, 1.0, r, r, false, false)))
+			end)
+		end
+	end
+	local mortar = dodgeSetting(S, dodgeKinds[3])
+	if mortar then
+		rows[#rows + 1] = row('武器班组撤退', '处于迫击炮齐射深处的徒步重机枪、迫击炮或火炮情况相同，需先收炮才能步行撤离；在边缘区域则会直接步行撤出。',
+			function(d)
+				local r = mortar.radius
+				return sformat('%s-%s', percent(AAI_C.AvoidRetreatChance(mortar.retreat, d, 0.0, r, r, true, false)),
+					percent(AAI_C.AvoidRetreatChance(mortar.retreat, d, 1.0, r, r, true, false)))
+			end)
+	end
+	return {
+		Title = '技能规避',
+		Note = 'For each kind of ability aimed at its units: the chance the AI reacts at all, then how long it takes to move them out. For an ability a squad uses, the delay starts when its grenade or charge is thrown or its first shell fired, not when it is ordered; an artillery barrage from close range is reacted to sooner, from long range later (each row\'s tooltip gives the ranges), while a mortar shell takes as long at any range; off-map abilities start the delay at the call. The two dodge settings (Lobby settings) move these towards Expert and beyond, or towards Easy and beyond. Both AIs dodge alike. '
+			..(withPressure and '战局压力对上述两项均会产生影响（不超过固定上限）：当前版 AI 需要处理的事务越多，反应频率越低、时机越晚（对应所有小队均在交战的行）。'
+				or '经典版 AI 没有独立的压力机制：其规避延迟相当于当前版 AI 在稳定负载下的水平，且上述时间已包含该延迟。'),
+		Split = true,
+		Rows = rows,
+	}
+end
+
+---@param valueOf fun(id: string): AAI_SetupValue?
+---@return table
+local function fogSection(valueOf)
+	local D = AAI_D_Settings
+	local insight = option(valueOf, 'fog_insight') or 1.0
+	return {
+		Title = '战争迷雾',
+		Note = '同队 AI 共享同一份敌方态势情报，基准取队内最高难度；“大厅设置”中的“战争迷雾洞察力”会对其产生影响。',
+		Rows = {
+			row('失踪单位位置推算', '敌方单位进入战争迷雾后，AI 推算的位置会从上次目击点向其实际位置靠拢的程度。',
+				function(d) return percent(AAI_FogInsightValue(d, D.POI_PredictShare, D.POI_PredictShareTop, insight)) end),
+		},
+	}
+end
+
+--#endregion Sections
+
+---True when the Classic AI is loaded, so the tab can show it.
+---@return boolean
+function AAI_SetupHelp.HasClassic()
+	---@diagnostic disable-next-line: undefined-global
+	return AAIL_C_Settings ~= nil
+end
+
+---What the AI difficulty information tab shows for one AI version: sections of rows, a cell per
+---difficulty, Easy to Expert. The Classic AI's difficulty sets only its bonuses and its dodging, the
+---Current AI's dodging without pressure. Vanilla, the game's own AI, gets the same bonuses, with the
+---game's own that they replace.
+---@param valueOf fun(id: string): AAI_SetupValue? where settings are read
+---@param kind '当前版'|'经典版'|'原版'
+---@return table[]
+function AAI_SetupHelp.Difficulties(valueOf, kind)
+	if kind == '经典版' then
+		return { bonusSection(valueOf), dodgeSection(valueOf, false) }
+	elseif kind == '原版' then
+		return { bonusSection(valueOf, true), baseGameSection() }
+	end
+	return { bonusSection(valueOf), attentionSection(valueOf), pressureSection(valueOf),
+		dodgeSection(valueOf, true), fogSection(valueOf) }
+end

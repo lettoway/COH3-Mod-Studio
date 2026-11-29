@@ -1,0 +1,776 @@
+-- The last-ditch volley: a squad that fired a shell or a rocket at an enemy squad, once its team loses sight of that
+-- squad (fog, smoke), fires at the ground where it was last seen, led along its last seen way, with every weapon it
+-- holds that may fire at the ground and reaches the spot with no shot blocker between -- when that volley is worth more
+-- than its own fire on what it still sees. Small arms fire no projectile, so the shots that start a record are the
+-- anti-tank and splash weapons'. One read per escape; a pounce's or a dive's member fires its volley within its part.
+
+AAI_Volley = { __skipsave = true }
+
+local exp, sqrt, max, min = math.exp, math.sqrt, math.max, math.min
+local eps = 1e-6
+-- The span a target's speed is read over: shorter, a step read between two ticks reads as a dash.
+local VEL_SPAN = 0.5
+
+-- Empty again after a load: a record lasts Volley_Window seconds. The records in the order they began, each squad's by
+-- its id, and the volleys given, for their end row.
+---@type table[]
+local recs = {}
+---@type table<SquadID, table>
+local bySquad = {}
+---@type table[]
+local given = {}
+-- When each of the AI's units last fired a round, by its id: what its reload is read from.
+---@type table<SquadID, number>
+local lastRound = {}
+
+local pendingPos, pendingHold = nil, nil
+
+---A given volley kept for its rounds' rows (AAI_Volley.Fired) and its end row (AAI_Volley_Step), in a recording only:
+---what its target had when it went, the spot and when.
+---@param sid SquadID
+---@param tid SquadID
+---@param now number
+---@param hold number
+---@param x number the spot
+---@param z number
+---@param how string
+local function noteGiven(sid, tid, now, hold, x, z, how)
+	if not AAI_CombatLog or not Squad_IsValid(tid) then return end
+	local tgt = Squad_FromID(tid)
+	given[#given + 1] = { sid = sid, tid = tid, hp0 = Squad_GetHealth(tgt), n0 = Squad_AliveCount(tgt), t0 = now,
+		till = now + hold, x = x, z = z, how = how, rounds = 0 }
+end
+
+---A round a squad fired at a position (AAI_C_OnProjectileFired), in a recording: one row for each fired while a volley
+---of its own is open -- how long after the order, and how far from the spot.
+---@param squad Squad
+---@param pos Position
+function AAI_Volley.Fired(squad, pos)
+	if not AAI_CombatLog or #given == 0 then return end
+	local sid = Squad_GetID(squad)
+	local now = World_GetGameTime()
+	for i = 1, #given do
+		local g = given[i]
+		if g.sid == sid and now <= g.till then
+			g.rounds = g.rounds + 1
+			if AAI_CombatLog_VolleyFired then
+				AAI_CombatLog_VolleyFired(sid, g.tid, g.how, now - g.t0, sqrt((pos.x - g.x) ^ 2 + (pos.z - g.z) ^ 2), g.rounds)
+			end
+			return
+		end
+	end
+end
+
+---@param r table
+local function logRow(r)
+	if AAI_CombatLog and AAI_CombatLog_Volley then AAI_CombatLog_Volley(r) end
+end
+
+---Whether a weapon row may fire at the ground from where its squad stands: the table's `agt` when it carries them (2
+---outside a garrison only), else its folder in Volley_GroundClasses.
+---@param w table
+---@param garrisoned boolean
+---@return boolean
+function AAI_Volley.GroundWeapon(w, garrisoned)
+	if AAI_DPS_Data and AAI_DPS_Data.groundKeys then
+		return w.agt == 1 or (w.agt == 2 and not garrisoned)
+	end
+	return AAI_Personality.Volley_GroundClasses[w.cls or ""] == true
+end
+
+---What the team last saw of a target: where, how fast it went, its health, men, cover and whether it was retreating.
+---@param rec table
+---@param tgt Squad
+---@param now number
+local function sample(rec, tgt, now)
+	local p = Squad_GetPosition(tgt)
+	if not rec.seenAt then
+		rec.vx, rec.vz, rec.ax, rec.az, rec.at = 0.0, 0.0, p.x, p.z, now
+	elseif now - rec.at >= VEL_SPAN then
+		local dt = now - rec.at
+		rec.vx, rec.vz = (p.x - rec.ax) / dt, (p.z - rec.az) / dt
+		rec.ax, rec.az, rec.at = p.x, p.z, now
+	end
+	rec.x, rec.z, rec.seenAt = p.x, p.z, now
+	rec.hp, rec.alive, rec.ret = Squad_GetHealth(tgt), Squad_AliveCount(tgt), Squad_IsRetreating(tgt)
+	local cover = 0
+	if Squad_IsInHoldEntity(tgt) then
+		cover = 3
+	else
+		local level = Squad_GetCoverLevel(tgt)
+		if level >= 1.5 then cover = 2 elseif level >= 0.5 then cover = 1 end
+	end
+	rec.cover = cover
+end
+
+---Any round one of the AI's units fired (AAI_C_OnProjectileFired), whatever it was aimed at: when, for its reload.
+---@param squad Squad
+function AAI_Volley.Round(squad)
+	local sid = Squad_GetID(squad)
+	if AAI_C.GetSquadInfo(sid) then lastRound[sid] = World_GetGameTime() end
+end
+
+---A projectile one of the AI's squads fired at an enemy squad (AAI_C_OnProjectileFired): its record, the target and
+---the time, and what the team sees of it now.
+---@param squad Squad the shooter
+---@param target Squad
+function AAI_Volley.Shot(squad, target)
+	local P = AAI_Personality
+	if not P.Volley_Enabled then return end
+	local sid = Squad_GetID(squad)
+	local si = AAI_C.GetSquadInfo(sid)
+	if not si or P.FireMission_GroundFire[si.bpName] then return end
+	local player = Squad_GetPlayerOwner(squad)
+	if Player_ObserveRelationship(player, Squad_GetPlayerOwner(target)) ~= R_ENEMY then return end
+	local now = World_GetGameTime()
+	local tid = Squad_GetID(target)
+	local rec = bySquad[sid]
+	if not rec then
+		rec = { sid = sid }
+		recs[#recs + 1] = rec
+		bySquad[sid] = rec
+	end
+	if rec.tid ~= tid then
+		rec.tid, rec.seenAt = tid, nil
+	end
+	rec.shotAt = now
+	if Player_CanSeeSquad(player, target, false) then sample(rec, target, now) end
+end
+
+---Whether a squad may take its volley now: false while something else holds it; "pounce" for a pounce's or a dive's
+---member whose target it is (not on a raid's way in), "action" under a force attack on that target, "free" under its
+---own control or its task, with no timed hold another system would end.
+---@param si AAI_SquadInfo
+---@param squad Squad
+---@param tid SquadID
+---@param now number
+---@return string|false
+function AAI_Volley.Free(si, squad, tid, now)
+	if Squad_IsRetreating(squad) or Squad_IsPinned(squad) or (si.ridingID or 0) ~= 0
+			or AbilityMonitor_SquadUsingAny(si.squadID) or AAI_Personality.VehicleControl_ExcludeFromControl[si.bpName]
+			or AAI_C.NotDriven(si.squadID, World_GetPlayerIndex(Squad_GetPlayerOwner(squad))) then
+		return false
+	end
+	local a = si.activeAction
+	if a then
+		if a.type == AAI_UnitActionType_Pounce then
+			return a.tid == tid and a.went and not a.enRoute and "pounce"
+		end
+		if a.type == AAI_UnitActionType_ForceAttack and not a.fireMission and a.targetType == ST_SQUAD and a.target == tid then
+			return "action"
+		end
+		return false
+	end
+	local L, ls = AAI_LockStatus, si.lockStatus
+	if not (ls == L.None or ls == L.VehicleMovement or ls == L.OOCCustomPositioning or ls == L.CUC or ls == L.UnitControl) then
+		return false
+	end
+	if si.breakthrough or si.diveTimer > now or (si.raidUntil or 0.0) > now or si.pullbackLockTimer > eps
+			or si.assaultLockTimer > eps or (si.tpN or 0) > 0 then
+		return false
+	end
+	return "free"
+end
+
+---What the unit's own fire is worth over `hold` on the best enemy squad its team sees in its reach: the damage it deals
+---at the target's worth per hit point (AAI_Trade.PerHp).
+---@param squad Squad
+---@param bpName string
+---@param player Player
+---@param pos Position
+---@param reach number
+---@param hold number
+---@param now number
+---@return number
+function AAI_Volley.OwnFire(squad, bpName, player, pos, reach, hold, now)
+	local att = AAI_DPS.Side(squad, bpName)
+	if not att then return 0.0 end
+	att.moving = false
+	local sg = SGroup_CreateIfNotFound("aai_volley_own")
+	World_GetSquadsNearPoint(player, sg, pos, reach, OT_Enemy)
+	AAI_C.FilterNearbySquads(sg)
+	local best = 0.0
+	for i = 1, SGroup_CountSpawned(sg) do
+		local s = SGroup_GetSpawnedSquadAt(sg, i)
+		if Player_CanSeeSquad(player, s, false) and Squad_CanTargetSquad(squad, s, true) then
+			local tside = AAI_DPS.Side(s, BP_GetName(Squad_GetBlueprint(s)))
+			if tside then
+				local p = Squad_GetPosition(s)
+				local d = sqrt((p.x - pos.x) ^ 2 + (p.z - pos.z) ^ 2)
+				local rate = AAI_DPS.Damage(att, tside, d)
+					+ (tside.row.veh and AAI_DPS.HullBlast(att, tside, d) or AAI_DPS.SquadBlast(att, tside, d))
+				local w = rate * hold * AAI_Trade.PerHp({ side = tside, ent = tside.row.veh or nil, price = AAI_Trade.Price(s, false, now) })
+				if w > best then best = w end
+			end
+		end
+	end
+	return best
+end
+
+---What standing at (x, z) costs a unit a second, on the trade read's scale: the damage the enemy squads its team sees
+---there put on it (AAI_DPS.Damage and the hull or squad blast, each within its reach) at its worth per hit point, and
+---a share of its price a second for each danger its team believes there (AAI_Tasking.DangerAt, Volley_BeliefRate) and
+---for smoke beside it (AAI_Volley.SmokeNear, Volley_SmokeRate), where ground fire falls and what creeps up is unseen.
+---@param si AAI_SquadInfo
+---@param squad Squad
+---@param own AAI_DPS_Side the unit as a target
+---@param price number its price
+---@param x number
+---@param z number
+---@return number rate
+---@return number seen
+function AAI_Volley.Exposure(si, squad, own, price, x, z)
+	local P = AAI_Personality
+	local player = Squad_GetPlayerOwner(squad)
+	local pos = World_Pos(x, 0.0, z)
+	local sg = SGroup_CreateIfNotFound("aai_volley_exposure")
+	World_GetSquadsNearPoint(player, sg, pos, P.Volley_ExposureReach, OT_Enemy)
+	AAI_C.FilterNearbySquads(sg)
+	local hps = 0.0
+	for i = 1, SGroup_CountSpawned(sg) do
+		local s = SGroup_GetSpawnedSquadAt(sg, i)
+		if Player_CanSeeSquad(player, s, false) and not Squad_IsRetreating(s) then
+			local side = AAI_DPS.Side(s, BP_GetName(Squad_GetBlueprint(s)))
+			if side then
+				local p = Squad_GetPosition(s)
+				local d = sqrt((p.x - x) ^ 2 + (p.z - z) ^ 2)
+				if d <= (side.row.rmax or 0.0) then
+					hps = hps + AAI_DPS.Damage(side, own, d)
+						+ (own.row.veh and AAI_DPS.HullBlast(side, own, d) or AAI_DPS.SquadBlast(side, own, d))
+				end
+			end
+		end
+	end
+	local seen = hps * AAI_Trade.PerHp({ side = own, ent = own.row.veh or nil, price = price })
+	local team = TEUtils.TeamIndex(player)
+	local believed = AAI_Tasking.DangerAt and AAI_Tasking.DangerAt(team, x, z) or 0
+	local smoke = AAI_Volley.SmokeNear(player, x, z)
+	return seen + price * (believed * P.Volley_BeliefRate + smoke * P.Volley_SmokeRate), seen
+end
+
+---How cut off a spot leaves a unit, 0..1: exp(-friendly squads within Volley_SupportReach of it, the unit itself left
+---out, over Volley_SupportFull). Past a smoke screen or out ahead of its line, alone.
+---@param squad Squad
+---@param x number
+---@param z number
+---@return number
+function AAI_Volley.Isolation(squad, x, z)
+	local P = AAI_Personality
+	local sg = SGroup_CreateIfNotFound("aai_volley_support")
+	World_GetSquadsNearPoint(Squad_GetPlayerOwner(squad), sg, World_Pos(x, 0.0, z), P.Volley_SupportReach, OT_Ally)
+	AAI_C.FilterNearbySquads(sg)
+	local id, n = Squad_GetID(squad), 0
+	for i = 1, SGroup_CountSpawned(sg) do
+		if Squad_GetID(SGroup_GetSpawnedSquadAt(sg, i)) ~= id then n = n + 1 end
+	end
+	return exp(-n / max(eps, P.Volley_SupportFull))
+end
+
+---The volley a squad would fire at its record's target, read three ways on the trade read's scale: wait where it stands
+---for its reload and aim, chase -- a unit that can move, its spot out of reach: the way along its line to the spot that
+---brings it within Volley_ChaseReach of its reach, Volley_ChaseMax at most, at the unit's speed, then the round -- or
+---leave it. Each fire's worth is the kill chance at the target's price and the damage short of it at its worth per hit
+---point, by the share still there when the round lands; each costs AAI_Volley.Exposure a second until then, where it is
+---fired from, a chase's times 1 + Volley_IsolationWeight x AAI_Volley.Isolation there and Volley_IsolationRate of its
+---price a second times that isolation: alone past a screen, what it cannot see is the danger. The better pays when it beats the
+---unit's own fire on what it still sees (AltMargin, Bar). `r` carries the read: the spot (x, z) and distance (d), the
+---seconds the target had been out of sight when the round lands (lost), the share still there (still), the damage, kill
+---chance and worth of the choice (dmg, dead, w), each option's worth and cost (ww, cw, wc, cc), the chase's metres and
+---isolation (need, iso), the reload (cyc a round to the next, rl left of it, aim, last since the unit's last round), the
+---choice (opt), the hold, the weapons that fire (nw), the unit's own fire (alt), and why none goes (why).
+---@param si AAI_SquadInfo
+---@param squad Squad
+---@param tgt Squad
+---@param rec table
+---@param now number
+---@param alt number? what the unit's own fire is worth instead, when the caller knows it
+---@param how string? how the unit is held (AAI_Volley.Free); a pounce's member never chases
+---@return table r
+function AAI_Volley.Read(si, squad, tgt, rec, now, alt, how)
+	local P = AAI_Personality
+	local r = { sq = si.squadID, tsq = rec.tid, tbp = BP_GetName(Squad_GetBlueprint(tgt)), sx = rec.x, sz = rec.z }
+	local row = AAI_DPS.Row(si.bpName)
+	local T = AAI_DPS.Row(r.tbp)
+	if not row or not T or not AAI_DPS_Data.weapons then r.why = "norow" return r end
+	if row.agr == false then r.why = "noground" return r end
+	local wl = (AAI_DPS.LiveRow(squad, row) or row).wl
+	if not wl then r.why = "noground" return r end
+	local garrisoned = Squad_IsInHoldEntity(squad)
+	local pos = Squad_GetPosition(squad)
+	-- A set-up gun turns to a spot outside its traverse (the trade read's turn); a packed one does not fire.
+	local turn = 0.0
+	local gun = AAI_C.SyncWeaponEntity(squad)
+	local arc = gun and AAI_Trade.GunArc(squad, si.bpName) or nil
+	if arc and arc.cos > 1.0 then r.why = "packed" return r end
+	local ws, n = {}, 0
+	local W = AAI_DPS_Data.weapons
+	for i = 1, #wl, 2 do
+		local w = W[wl[i]]
+		if w and AAI_Volley.GroundWeapon(w, garrisoned) then
+			n = n + 1
+			ws[n] = { w = w, c = wl[i + 1] }
+		end
+	end
+	if n == 0 then r.why = "noground" return r end
+	local shotAt = max(rec.shotAt or -1e9, lastRound[si.squadID] or -1e9)
+	r.last = shotAt > -1e8 and now - shotAt or nil
+	-- When the rounds are out, fired from (fx, fz) by a unit there `arrive` seconds on: each weapon's aim from a halt,
+	-- after the reload left from the unit's last round.
+	local function timing(d, arrive)
+		local fireAt = now + arrive
+		for k = 1, n do
+			local e = ws[k]
+			local pre, brst, free = AAI_DPS.StopAt(e.w, d)
+			e.pre, e.cyc = pre + brst, pre + brst + free
+			fireAt = max(fireAt, now + arrive + e.pre + turn, shotAt + e.cyc)
+		end
+		return fireAt
+	end
+	local speed = sqrt((rec.vx or 0.0) ^ 2 + (rec.vz or 0.0) ^ 2)
+	-- The spot a round landing at fireAt is aimed at, led along the target's last seen way, and the share still there.
+	local function aim(fireAt)
+		local walk = speed * (fireAt - rec.seenAt)
+		local lead = walk * P.Volley_LeadTrust
+		local x, z = rec.x, rec.z
+		if speed > eps then x, z = x + rec.vx / speed * lead, z + rec.vz / speed * lead end
+		if not World_PosInBounds(World_Pos(x, 0.0, z)) then x, z = rec.x, rec.z end
+		return x, z, exp(-max(0.0, walk - lead) / max(eps, P.Volley_MissRadius))
+	end
+	-- What it is still known as, not what it is now.
+	local tside = { row = T, hp = rec.hp, cover = rec.cover, moving = false, vet = 0,
+		strength = T.n > 0 and min(1.0, rec.alive / T.n) or 1.0, state = rec.ret and 2 or 0, retreating = rec.ret }
+	local vet = Squad_GetVeterancyRank(squad)
+	-- Only what can hurt it: a gun that may fire at the ground and does nothing to the target neither fires nor keeps a
+	-- chase from going.
+	local kept = 0
+	for k = 1, n do
+		local w = ws[k].w
+		if AAI_DPS.GroundShot(w, tside, (w.bmin or 0.0) + 1.0, vet) > 0.0 then
+			kept = kept + 1
+			ws[kept] = ws[k]
+		end
+	end
+	for k = n, kept + 1, -1 do ws[k] = nil end
+	n = kept
+	if n == 0 then r.why = "harmless" return r end
+	---@return table o
+	local function fireFrom(fx, fz, arrive)
+		local d0 = sqrt((rec.x - fx) ^ 2 + (rec.z - fz) ^ 2)
+		if arc and arrive <= 0.0 and d0 > eps and ((rec.x - fx) * arc.hx + (rec.z - fz) * arc.hz) / d0 < arc.cos then
+			turn = P.Trade_GunTurnSeconds
+		end
+		local fireAt = timing(d0, arrive)
+		local x, z = aim(fireAt)
+		local d = sqrt((x - fx) ^ 2 + (z - fz) ^ 2)
+		fireAt = timing(d, arrive)
+		local still
+		x, z, still = aim(fireAt)
+		d = sqrt((x - fx) ^ 2 + (z - fz) ^ 2)
+		local o = { fx = fx, fz = fz, x = x, z = z, d = d, fireAt = fireAt, still = still, dmg = 0.0, nw = 0, reach = 0.0 }
+		for k = 1, n do
+			local e = ws[k]
+			local w = e.w
+			if (w.rmax or 0.0) > o.reach then o.reach = w.rmax end
+			if d <= (w.rmax or 0.0) and d >= (w.bmin or 0.0) then
+				if not w.ind and o.clear == nil then o.clear = AAI_CoverMap.ShotClear(fx, fz, x, z) end
+				if w.ind or o.clear then
+					o.inReach = true
+					local x1 = AAI_DPS.GroundShot(w, tside, d, vet) * e.cyc * e.c
+					if x1 > 0.0 then o.dmg, o.nw = o.dmg + x1, o.nw + 1 end
+				end
+			end
+		end
+		return o
+	end
+	local wait = fireFrom(pos.x, pos.z, 0.0)
+	local main = ws[1]
+	for k = 2, n do if (ws[k].w.rmax or 0.0) > (main.w.rmax or 0.0) then main = ws[k] end end
+	r.cyc, r.aim = main.cyc, main.pre
+	r.rl = max(0.0, shotAt + main.cyc - now)
+	r.turn = turn
+	-- A chase: a unit that can move, its spot out of reach on a clear line, along the way to the spot.
+	local chase = nil
+	local mobile = not gun and not garrisoned and how ~= "pounce" and not Squad_IsInHoldSquad(squad)
+	if wait.nw == 0 and not wait.inReach and wait.clear ~= false and mobile then
+		local need = wait.d - P.Volley_ChaseReach * wait.reach
+		if need > 0.0 and need <= P.Volley_ChaseMax and wait.d > eps then
+			local ux, uz = (wait.x - pos.x) / wait.d, (wait.z - pos.z) / wait.d
+			-- Where it stops, as an estimate: the order goes to the spot itself, and the game drives it into reach.
+			local v = AAI_POI.SquadSpeed(squad)
+			if v > eps then
+				chase = fireFrom(pos.x + ux * need, pos.z + uz * need, need / v)
+				chase.need = need
+			end
+		end
+	end
+	local best = (wait.nw > 0 and wait) or (chase and chase.nw > 0 and chase) or nil
+	if not best then
+		local o = chase or wait
+		r.x, r.z, r.d, r.lost, r.still, r.nw, r.clear = o.x, o.z, o.d, o.fireAt - rec.seenAt, o.still, o.nw, o.clear
+		r.need = chase and chase.need or nil
+		r.why = (o.inReach and "harmless") or (o.clear == false and "blocked") or "reach"
+		return r
+	end
+	local friends = SGroup_CreateIfNotFound("aai_volley_friends")
+	World_GetSquadsNearPoint(Squad_GetPlayerOwner(squad), friends, World_Pos(best.x, 0.0, best.z), P.Volley_FriendlyRadius, OT_Ally)
+	AAI_C.FilterNearbySquads(friends)
+	if SGroup_CountSpawned(friends) > 0 then
+		r.x, r.z, r.d = best.x, best.z, best.d
+		r.why = "friends"
+		return r
+	end
+	local u = { side = tside, ent = T.veh or nil, price = AAI_Trade.Price(tgt, false, now) }
+	local perHp = AAI_Trade.PerHp(u)
+	local function worth(o)
+		local m, v = o.still * o.dmg, o.still * (1.0 - o.still) * o.dmg * o.dmg
+		local dead = AAI_Trade.DeadChance(u, m, v)
+		return dead * u.price + (1.0 - dead) * m * perHp, dead
+	end
+	local own = AAI_DPS.Side(squad, si.bpName)
+	local ownPrice = AAI_Trade.Price(squad, true, now)
+	if own then own.moving = false end
+	local function cost(o, iso)
+		if not own then return 0.0 end
+		local rate = AAI_Volley.Exposure(si, squad, own, ownPrice, o.fx, o.fz)
+		local i = iso or 0.0
+		return (rate * (1.0 + P.Volley_IsolationWeight * i) + ownPrice * P.Volley_IsolationRate * i) * max(0.0, o.fireAt - now)
+	end
+	local pick, net = nil, 0.0
+	if wait.nw > 0 then
+		wait.w, wait.dead = worth(wait)
+		wait.c = cost(wait)
+		r.ww, r.cw = wait.w, wait.c
+		pick, net = wait, wait.w - wait.c
+	end
+	if chase and chase.nw > 0 then
+		local iso = AAI_Volley.Isolation(squad, chase.fx, chase.fz)
+		chase.w, chase.dead = worth(chase)
+		chase.c = cost(chase, iso)
+		r.wc, r.cc, r.iso, r.need = chase.w, chase.c, iso, chase.need
+		if not pick or chase.w - chase.c > net then pick, net = chase, chase.w - chase.c end
+	end
+	if not pick then r.why = "harmless" return r end
+	r.opt = pick == chase and "chase" or "wait"
+	r.x, r.z, r.d, r.lost, r.still, r.nw, r.clear = pick.x, pick.z, pick.d, pick.fireAt - rec.seenAt, pick.still, pick.nw, pick.clear
+	r.dmg, r.dead, r.price, r.w, r.wg = pick.dmg, pick.dead, u.price, net, pick.w
+	r.hold = max(0.0, pick.fireAt - now) + P.Volley_HoldSlack
+	r.ownPerHp = own and AAI_Trade.PerHp({ side = own, ent = own.row.veh or nil, price = ownPrice }) or 0.0
+	r.alt = alt or AAI_Volley.OwnFire(squad, si.bpName, Squad_GetPlayerOwner(squad), pos,
+		Squad_GetEffectiveMaxWeaponRange(squad), r.hold, now)
+	r.go = net >= r.alt * (1.0 + P.Volley_AltMargin) + P.Volley_Bar
+	if not r.go then r.why = "worth" end
+	return r
+end
+
+---Whether a hold has cost its unit more than its fire is worth: the health it lost since its order at its worth per hit
+---point against the read's worth (`w`). Recorded once (`volx`).
+---@param squad Squad
+---@param sid SquadID
+---@param tid SquadID?
+---@param h table? { w, hp0, perHp }
+---@return boolean
+local function overpaid(squad, sid, tid, h)
+	if not h or not h.w then return false end
+	local lost = (h.hp0 - Squad_GetHealth(squad)) * (h.perHp or 0.0)
+	if lost <= h.w then return false end
+	if AAI_CombatLog and AAI_CombatLog_VolleyAbort then AAI_CombatLog_VolleyAbort(sid, tid, lost, h.w) end
+	return true
+end
+
+---A pause before acting on what the team sees, as a person's: drawn in the difficulty's bracket (Volley_ReactDelay).
+---@param squad Squad
+---@return number
+local function reactDelay(squad)
+	local b = AAI_Personality.Volley_ReactDelay
+	if not b then return 0.0 end
+	local d = b[AAI_C.GetDifficulty(World_GetPlayerIndex(Squad_GetPlayerOwner(squad)))] or b[#b]
+	if not d then return 0.0 end
+	return d[1] + (d[2] - d[1]) * Rand(0, 100) * 0.01
+end
+
+---@type AAI_ForceAttackFilterFunc
+local function volleyFilter(self, unitInfo)
+	return pendingPos, pendingHold
+end
+
+---A volley holds while its target stays out of sight, its squad is not retreating and the hold has not cost it more than
+---its fire is worth (overpaid): once the team sees the target again, the unit's own fire takes it.
+---@type ForceAttack_ValidateFunc
+local function volleyValidate(self, unitInfo)
+	local squad = unitInfo.unit--[[@as Squad]]
+	if Squad_IsRetreating(squad) then return false end
+	local tid = self.volleyTid
+	if overpaid(squad, unitInfo.id, tid, self.volleyHold) then return false end
+	if not tid or not Squad_IsValid(tid) then return true end
+	return not Player_CanSeeSquad(Squad_GetPlayerOwner(squad), Squad_FromID(tid), false)
+end
+
+-- Not stationary: a stationary position attack (SCMD_StationaryAttack) leaves a direct-fire gun to its own fire and
+-- never fires at the spot (test range, 2026-11-17). The spot is in reach, so the plain one does not move the unit.
+---@diagnostic disable-next-line: missing-fields
+AAI_Volley.action = AAI_ForceAttack:newWeighted(1, {
+	logName = "volley",
+	stopAfter = true,
+	issueOnce = true,
+	targetFilter = volleyFilter,
+	validate = volleyValidate,
+})
+
+---Gives a read's volley: a pounce's member fires within its part (AAI_PounceAction), any other by a force attack that
+---keeps its task.
+---@param si AAI_SquadInfo
+---@param squad Squad
+---@param r table the read
+---@param how string AAI_Volley.Free's answer
+---@param now number
+---@return boolean
+function AAI_Volley.Give(si, squad, r, how, now)
+	local pos = World_Pos(r.x, World_GetHeightAt(r.x, r.z), r.z)
+	if how == "pounce" then
+		local sg = SGroup_CreateIfNotFound("aai_volley")
+		SGroup_Single(sg, squad)
+		LocalCommand_SquadPositionAttack(Squad_GetPlayerOwner(squad), sg, pos, false, false, "", false)
+		si.activeAction.volleyUntil = now + r.hold
+		return true
+	end
+	pendingPos, pendingHold = pos, r.hold
+	local ok = AAI_Volley.action:Do(si, false)
+	pendingPos, pendingHold = nil, nil
+	if not ok then return false end
+	local active = si.activeAction--[[@as AAI_ForceAttack?]]
+	if active then
+		active.volleyTid = r.tsq
+		active.volleyHold = { w = r.wg, hp0 = Squad_GetHealth(squad), perHp = r.ownPerHp }
+	end
+	return true
+end
+
+---One record's step: false once it is done with. Its target seen, what the team sees is kept; out of sight, the
+---volley is read once the squad's pause (reactDelay) has passed and it is free to take it.
+---@param rec table
+---@param now number
+---@return boolean keep
+local function step(rec, now)
+	if now - rec.shotAt > AAI_Personality.Volley_Window then return false end
+	local si = AAI_C.GetSquadInfo(rec.sid)
+	if not si or not Squad_IsValid(rec.sid) or not Squad_IsValid(rec.tid) then return false end
+	local squad, tgt = Squad_FromID(rec.sid), Squad_FromID(rec.tid)
+	if Squad_Count(squad) == 0 or Squad_Count(tgt) == 0 then return false end
+	if Player_CanSeeSquad(Squad_GetPlayerOwner(squad), tgt, false) then
+		sample(rec, tgt, now)
+		rec.reactAt = nil
+		return true
+	end
+	if not rec.seenAt then return true end
+	if not rec.reactAt then
+		rec.react = reactDelay(squad)
+		rec.reactAt = now + rec.react
+	end
+	if now < rec.reactAt then return true end
+	local how = AAI_Volley.Free(si, squad, rec.tid, now)
+	if not how then return true end
+	local r = AAI_Volley.Read(si, squad, tgt, rec, now, nil, how)
+	r.how, r.react = how, rec.react
+	if r.go then
+		r.given = AAI_Volley.Give(si, squad, r, how, now)
+		if r.given then noteGiven(rec.sid, rec.tid, now, r.hold, r.x, r.z, how) end
+	end
+	logRow(r)
+	return false
+end
+
+--#region Smoke
+
+-- A vehicle's ground fire into smoke, by the vehicle's id: its target and what the hold may cost (overpaid); and
+-- the squad it last saw in smoke with the time its pause (reactDelay) ends.
+---@type table<SquadID, table>
+local smokeHold = {}
+---@type table<SquadID, table>
+local smokeSeen = {}
+local SMOKE_RELATIONS = { OT_Neutral, OT_Enemy, OT_Ally }
+
+---How near a spot is to a smoke cloud (Volley_SmokeBlueprints), whoever owns it: 1 within the cloud's radius,
+---Volley_SmokeRadius at least, falling to 0 over Volley_SmokeNear beyond it.
+---@param player Player the searching player
+---@param x number
+---@param z number
+---@return number
+function AAI_Volley.SmokeNear(player, x, z)
+	local P = AAI_Personality
+	local names = P.Volley_SmokeBlueprints
+	local pos = World_Pos(x, 0.0, z)
+	local reach, band = P.Volley_SmokeRadius, max(eps, P.Volley_SmokeNear)
+	local eg = EGroup_CreateIfNotFound("aai_volley_smoke")
+	local best = 0.0
+	for k = 1, #SMOKE_RELATIONS do
+		EGroup_Clear(eg)
+		World_GetEntitiesNearPoint(player, eg, pos, reach * 2.0 + band, SMOKE_RELATIONS[k])
+		for i = 1, EGroup_CountSpawned(eg) do
+			local e = EGroup_GetSpawnedEntityAt(eg, i)
+			if names[BP_GetName(Entity_GetBlueprint(e))] then
+				local p = Entity_GetPosition(e)
+				local r = max(reach, Entity_GetRadius(e))
+				local dist = sqrt((p.x - x) ^ 2 + (p.z - z) ^ 2)
+				if dist <= r then return 1.0 end
+				local near = 1.0 - (dist - r) / band
+				if near > best then best = near end
+			end
+		end
+	end
+	return best
+end
+
+---Whether a spot lies inside a smoke cloud (AAI_Volley.SmokeNear 1).
+---@param player Player
+---@param x number
+---@param z number
+---@return boolean
+function AAI_Volley.InSmoke(player, x, z)
+	return AAI_Volley.SmokeNear(player, x, z) >= 1.0
+end
+
+---The ground fire an idle vehicle would put into smoke: the best read (AAI_Volley.Read, nothing of its own fire to give
+---up) over the nearest Volley_SmokeCands enemy squads its team sees within its reach that stand in smoke, each read where
+---it stands, led along its heading while it moves. Nil when none stands in smoke.
+---@param si AAI_SquadInfo
+---@param squad Squad
+---@param now number
+---@return table? r
+function AAI_Volley.SmokeRead(si, squad, now)
+	local P = AAI_Personality
+	local player = Squad_GetPlayerOwner(squad)
+	local pos = Squad_GetPosition(squad)
+	local sg = SGroup_CreateIfNotFound("aai_volley_smokecands")
+	World_GetSquadsNearPoint(player, sg, pos, Squad_GetEffectiveMaxWeaponRange(squad), OT_Enemy)
+	AAI_C.FilterNearbySquads(sg)
+	local cands, n = {}, 0
+	for i = 1, SGroup_CountSpawned(sg) do
+		local s = SGroup_GetSpawnedSquadAt(sg, i)
+		if Player_CanSeeSquad(player, s, false) and Squad_Count(s) > 0 then
+			local p = Squad_GetPosition(s)
+			n = n + 1
+			cands[n] = { s = s, x = p.x, z = p.z, d = (p.x - pos.x) ^ 2 + (p.z - pos.z) ^ 2, id = Squad_GetID(s) }
+		end
+	end
+	table.sort(cands, function(a, b) if a.d ~= b.d then return a.d < b.d end return a.id < b.id end)
+	local own = bySquad[si.squadID]
+	local best, tried = nil, 0
+	for i = 1, n do
+		if tried >= P.Volley_SmokeCands then break end
+		local c = cands[i]
+		if AAI_Volley.InSmoke(player, c.x, c.z) then
+			tried = tried + 1
+			local rec = { sid = si.squadID, tid = c.id, shotAt = own and own.shotAt or now - P.Volley_Window }
+			sample(rec, c.s, now)
+			if Squad_IsMoving(c.s) then
+				local h, v = Squad_GetHeading(c.s), AAI_POI.SquadSpeed(c.s)
+				rec.vx, rec.vz = h.x * v, h.z * v
+			end
+			local r = AAI_Volley.Read(si, squad, c.s, rec, now, 0.0)
+			if not best or (r.w or -1.0) > (best.w or -1.0) then best = r end
+		end
+	end
+	return best
+end
+
+---The smoke pick of the vehicles' in-combat force attack (ForceAttackActions_InCombat): a vehicle that has fired at
+---nothing for Volley_SmokeIdle seconds fires at the ground under the best enemy squad in smoke its team sees, when that
+---is worth it (AAI_Volley.SmokeRead), for one round.
+---@type AAI_ForceAttackFilterFunc
+function AAI_Volley.SmokeFilter(self, unitInfo)
+	local P = AAI_Personality
+	if not P.Volley_Enabled or unitInfo.type ~= ST_SQUAD then return nil end
+	local squad = unitInfo.unit--[[@as Squad]]
+	if not TEUtils.IsSquadVehicle(squad) or Squad_IsAttacking(squad, P.Volley_SmokeIdle) then return nil end
+	---@cast unitInfo AAI_SquadInfo
+	local now = World_GetGameTime()
+	local r = AAI_Volley.SmokeRead(unitInfo, squad, now)
+	if not r then return nil end
+	local sid = unitInfo.squadID
+	local seen = smokeSeen[sid]
+	if not seen or seen.tid ~= r.tsq then
+		seen = { tid = r.tsq, react = reactDelay(squad) }
+		seen.at = now + seen.react
+		smokeSeen[sid] = seen
+	end
+	if now < seen.at then return nil end
+	r.how, r.react = "smoke", seen.react
+	if r.go then
+		smokeHold[sid] = { tid = r.tsq, w = r.wg, hp0 = Squad_GetHealth(squad), perHp = r.ownPerHp }
+		r.given = true
+		noteGiven(unitInfo.squadID, r.tsq, now, r.hold, r.x, r.z, "smoke")
+	end
+	logRow(r)
+	if not r.go then return nil end
+	return World_Pos(r.x, World_GetHeightAt(r.x, r.z), r.z), r.hold
+end
+
+---Ground fire into smoke holds while its target stays alive, seen and in smoke, its vehicle is not retreating and the
+---hold has not cost it more than its fire is worth (overpaid): out of the smoke, the vehicle's own fire takes it; out of
+---sight, the escape volley's record does. A vehicle a smoke cloud stands beside reads it as danger in its retreat read
+---(AAI_C.AssessDanger, RetreatTactic_VehicleSmokeMod).
+---@type ForceAttack_ValidateFunc
+function AAI_Volley.SmokeValidate(self, unitInfo)
+	local squad = unitInfo.unit--[[@as Squad]]
+	local h = smokeHold[unitInfo.id]
+	local tid = h and h.tid
+	if not tid or Squad_IsRetreating(squad) or not Squad_IsValid(tid) then return false end
+	if overpaid(squad, unitInfo.id, tid, h) then return false end
+	local tgt = Squad_FromID(tid)
+	if Squad_Count(tgt) == 0 then return false end
+	local player = Squad_GetPlayerOwner(squad)
+	if not Player_CanSeeSquad(player, tgt, false) then return false end
+	local p = Squad_GetPosition(tgt)
+	return AAI_Volley.InSmoke(player, p.x, p.z)
+end
+
+--#endregion Smoke
+
+---Every Volley_Interval: each record stepped, the ones done with dropped; a recording also closes the volleys whose
+---hold has run out with what their targets lost meanwhile.
+function AAI_Volley_Step()
+	local now = World_GetGameTime()
+	local n = #recs
+	local i = 1
+	while i <= n do
+		local rec = recs[i]
+		if step(rec, now) then
+			i = i + 1
+		else
+			bySquad[rec.sid] = nil
+			recs[i] = recs[n]
+			recs[n] = nil
+			n = n - 1
+		end
+	end
+	local m = #given
+	if m == 0 then return end
+	i = 1
+	while i <= m do
+		local g = given[i]
+		if now >= g.till then
+			if AAI_CombatLog and AAI_CombatLog_VolleyEnd then
+				local alive = Squad_IsValid(g.tid) and Squad_Count(Squad_FromID(g.tid)) > 0
+				local tgt = alive and Squad_FromID(g.tid) or nil
+				AAI_CombatLog_VolleyEnd(g.sid, g.tid, g.hp0 - (tgt and Squad_GetHealth(tgt) or 0.0),
+					g.n0 - (tgt and Squad_AliveCount(tgt) or 0), not alive, g.rounds)
+			end
+			given[i] = given[m]
+			given[m] = nil
+			m = m - 1
+		else
+			i = i + 1
+		end
+	end
+end
+
+---The records under way, for the harness.
+---@return table[]
+function AAI_Volley.Records() return recs end
+
+---Drops every record and open volley, for the harness.
+function AAI_Volley.Reset()
+	for k = #recs, 1, -1 do recs[k] = nil end
+	bySquad, lastRound, smokeHold, smokeSeen = {}, {}, {}, {}
+	for k = #given, 1, -1 do given[k] = nil end
+end

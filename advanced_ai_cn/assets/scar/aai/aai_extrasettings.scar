@@ -1,0 +1,3 @@
+-- Imported by the Extra Settings win conditions. Their AI bonus options are settings of the match
+-- setup (aai_setup_defs.scar, the 'aibonus' section): the lobby's values are where the custom bonuses
+-- start, and AAI_CheatTable reads them. Nothing is left to override here.

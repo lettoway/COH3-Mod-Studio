@@ -1,0 +1,2944 @@
+-- cover grid build + select, extracted from aai_control
+-- per-cell world answers live on the precision lattice and are cached, reusable across refreshes, squads and radii of the
+-- same precision family: the playable area is static map data and kept for the match; terrain cover and height change
+-- wherever a shell lays a crater, so they are kept only within coverGridMaxAge, the same freshness the shared grid
+-- already carries; the neutral-entity aggregates change only when an object is destroyed and are kept coverObjectMaxAge
+
+local floor = math.floor
+local ceil = math.ceil
+local sqrt = math.sqrt
+local max = math.max
+local min = math.min
+local abs = math.abs
+local acos = math.acos
+local pi = math.pi
+
+local eps = 0.001
+local toDeg = 180.0 / pi
+local sqrt2 = math.sqrt(2)
+
+-- The grid works on numbers: a cell's x is its column's, its z its row's, its height its own.
+-- The Position grid is filled only when something outside asks for it (coverPosFill).
+---@type Position[][]
+local aai_c_coverPos = {}
+local coverPosFilled = false
+---@type number[]
+local aai_c_cellX, aai_c_cellZ = {}, {}
+---@type number[][]
+local aai_c_coverHeight = {}
+
+-- A cell's cover direction, unit, as numbers. A cell the direction pass has not reached since the
+-- tables grew still counts as having one, (0, 0), as the zero Position it was given did.
+---@type number[][]
+local aai_c_coverDirX, aai_c_coverDirZ = {}, {}
+---@type boolean[][]
+local aai_c_coverHasDir = {}
+---@type Position[][]
+local aai_c_coverDirection = {}
+local coverDirFilled = false
+
+---@type number[][]
+local aai_c_coverDirectionSimilarity = {}
+---@return number[][]
+function GetCoverDirectionSimilarityData() return aai_c_coverDirectionSimilarity end
+
+---@type number[][]
+local aai_c_coverDirectionBreakMod = {}
+
+---@type number[][]
+local aai_c_coverEntityMax = {}
+
+---@type number[][]
+local aai_c_coverValue = {}
+
+---@type number[][]
+local aai_c_coverTerrainValue = {}
+
+---@type number[][]
+local aai_c_coverValueSmooth = {}
+
+---@type number[][]
+local aai_c_coverFinalValue = {}
+---@return number[][]
+function GetCoverFinalValueData() return aai_c_coverFinalValue end
+
+---@type (number|false)[][]
+local aai_c_coverPathfindingWeight = {}
+---@return (number|false)[][] pathfinding weights per cell, false where the pathfinder must not route
+function GetCoverPathfindingWeightData() return aai_c_coverPathfindingWeight end
+---@type boolean[][]
+local aai_c_coverImpass = {}
+-- The share of the enemy's fire that reaches a cell, as a search with params.exposureReach set
+-- read it: each enemy within its weapon's reach with a clear line, times what the cell's cover
+-- facing that enemy lets through, over every enemy counted. 0 elsewhere.
+---@type number[][]
+local aai_c_coverExposure = {}
+---@type boolean[][]
+local aai_c_coverLOS = {}
+-- pass 1's bounds answer for this refresh, reused by the smoothing, direction, scoring, pathfinding and selection passes
+---@type boolean[][]
+local aai_c_coverInBounds = {}
+
+local aai_c_coverDataCenter = World_Pos(0.0, 0.0, 0.0)
+
+local coverMaxCount = -1
+local coverSteps = 0
+local coverStepsExt = 0
+---@return integer grid half-extent in cells, so the grid is 2*stepsExt+1 cells per axis
+function GetCoverStepsExt() return coverStepsExt end
+---@return integer scored half-extent in cells
+function GetCoverSteps() return coverSteps end
+-- validity of the last shared cover grid, so GetBestCoverPosition can skip the rebuild while it still fits the request
+---@class AAI_C_CoverGridState
+---@field time number
+---@field center Position
+---@field radius number
+---@field enemyPos? Position
+---@field enemyDir? Position the grid centre's unit bearing to enemyPos
+---@field params AAI_C_CoverDataRefreshParams
+---@field player Player
+---@field squadID SquadID
+---@field preferCloseRange boolean
+---@field spots boolean? it read spots (CoverSearch_Spots) rather than the grid
+---@field range table? the range read it priced its spots by
+---@type AAI_C_CoverGridState?
+local coverGridState = nil
+local coverGridMaxAge = 4.0             -- s, two C_Secondary cycles
+local coverObjectMaxAge = 15.0          -- s, the neutral-entity answers
+local coverGridSquadMoveCells = 2.0     -- the grid carries 2 cells of margin beyond the search circle
+local coverGridEnemyMoveTol = 3.0       -- m, about one second of walking
+
+-- The spot search's candidates and inputs (CoverSearch_Spots, its region below RefreshCoverData's scoring).
+local sp = {
+	n = 0, x = {}, z = {}, box = {}, kind = {}, h = {}, ter = {}, obj = {}, base = {}, dist = {}, walk = {},
+	stat = {}, val = {}, sight = {}, reach = {}, order = {},
+	-- a candidate's walk round what infantry cannot vault (AAI_CoverMap.WalkPath), its points
+	wx = {}, wz = {},
+	-- the shooters a candidate's side is read against, and how much each threatens the squad; each one's weight by its
+	-- shot line to the candidate being read (CoverMove_ShotLines)
+	sn = 0, sx = {}, sz = {}, sd = {}, sq = {}, sw = {}, swSum = 1.0, vw = {},
+	-- per position key of a spot or lattice cell: in bounds; its terrain and height as read at `t`
+	inb = {}, t = {}, tv = {}, hv = {},
+	lastClear = 0, losBound = 1.0, guns = nil,
+	-- the range read the next search prices its spots by (SetCoverSearchRange), the one handed to the search
+	-- running, and the one it priced by
+	rangeNext = nil, rangeNow = nil, range = nil,
+	-- a line's context for the next search (SetCoverSearchLine) and the one running; per bin, the approach fan's
+	-- weights and the most open lane the line's other members already have
+	lineNext = nil, lineNow = nil, setOn = false, setW = {}, setL = {}, setWSum = 0.0, lanes = {},
+	-- the squad's men, and what its line faces at a pick (nil: the way it walks), for the frontage read
+	men = 1, faceX = nil, faceZ = nil,
+	-- per candidate, what the frontage term (or the layer's cover) would add at its full (sp.score), until sp.front
+	-- reads it
+	slope = {},
+	-- the measured layer read against the shooters (CoverBox_Layer), and what full heavy cover is worth in the score
+	layer = false, layerFull = 0.0,
+}
+
+---The cell's Position, filled from the numbers the search keeps. Only the scored circle's cells
+---have their own height; the rest take the grid centre's.
+---@param i integer
+---@param j integer
+---@return Position
+local function coverPosFill(i, j)
+	local p = aai_c_coverPos[i][j]
+	p.x = aai_c_cellX[i]
+	p.z = aai_c_cellZ[j]
+	if aai_c_coverInBounds[i][j] then
+		local x, y = i - coverStepsExt - 1, j - coverStepsExt - 1
+		if x * x + y * y < coverSteps * coverSteps + eps then
+			p.y = aai_c_coverHeight[i][j]
+		else
+			p.y = aai_c_coverDataCenter.y
+		end
+	end
+	return p
+end
+
+---@return Position[][]
+function GetCoverPosData()
+	if not coverPosFilled then
+		for i = 1, 2 * coverStepsExt + 1 do
+			for j = 1, 2 * coverStepsExt + 1 do coverPosFill(i, j) end
+		end
+		coverPosFilled = true
+	end
+	return aai_c_coverPos
+end
+
+---One cell of the last search's grid as a Position (GetCoverDataCoordinates' indices).
+---@param i integer
+---@param j integer
+---@return Position
+function GetCoverCellPos(i, j) return coverPosFill(i, j) end
+
+---@return Position[][]
+function GetCoverDirectionData()
+	if not coverDirFilled then
+		for i = 1, 2 * coverStepsExt + 1 do
+			local dI, xI, zI = aai_c_coverDirection[i], aai_c_coverDirX[i], aai_c_coverDirZ[i]
+			for j = 1, 2 * coverStepsExt + 1 do
+				local d = dI[j]
+				d.x, d.z = xI[j], zI[j]
+			end
+		end
+		coverDirFilled = true
+	end
+	return aai_c_coverDirection
+end
+
+-- Generations of per-cell world answers: a generation is started every max age, and the one before
+-- the last is dropped whole, since everything in it is older than the freshness allows. A slot map
+-- gives each key its index into the answer arrays.
+---@param now number
+---@return table
+local function coverCacheGens(now)
+	local function gen()
+		return { slot = {}, n = 0, time = {}, height = {}, terrain = {},
+			count = {}, total = {}, max = {}, impass = {}, los = {} }
+	end
+	return { cur = gen(), old = gen(), since = now }
+end
+
+---@param gens table
+---@param maxAge number
+---@param now number
+local function coverCacheRoll(gens, maxAge, now)
+	if now - gens.since >= maxAge then
+		local spare = gens.old
+		spare.slot, spare.n = {}, 0
+		gens.old, gens.cur, gens.since = gens.cur, spare, now
+	end
+end
+
+-- lattice cell key: cover positions sit exactly on the precision lattice, so floor(pos/precision + 0.5) is their index
+local coverCacheKeyStride = 4096        -- larger than any lattice index on a COH3 map at the finest precision
+local coverCaches = {}
+---@param precision number
+---@param now number
+---@return table the per-key caches for this precision
+local function coverCacheFor(precision, now)
+	local c = coverCaches[precision]
+	if not c then
+		c = { inBounds = {}, terrain = coverCacheGens(now), objects = coverCacheGens(now), boxObjects = coverCacheGens(now) }
+		coverCaches[precision] = c
+	else
+		coverCacheRoll(c.terrain, coverGridMaxAge, now)
+		coverCacheRoll(c.objects, coverObjectMaxAge, now)
+		coverCacheRoll(c.boxObjects, coverObjectMaxAge, now)
+	end
+	return c
+end
+
+-- coarse in-bounds grid: one flat table, key = cellX * cellsZ + cellZ, sized to the world box
+-- (world centred on the origin, the same model TEUtils.GetWorldInteractableCoordBounds uses)
+-- a 20m cell whose 9 probe points (centre, corners, edge midpoints) are all in or all out takes a
+-- verdict: a convex playable area (the paintable border's near-circular maps) cannot split all 9
+-- probes, so only a painted inlet narrower than ~6 m can hide from a verdict
+local coverCoarseStep = 20.0
+local coverCoarseInvStep = 1.0 / coverCoarseStep
+local coverCoarse = {}
+local coverCoarseGrid = nil             -- { nx, nz, ox, oz }, lazily derived from World_GetWidth/Length
+
+---@return table the coarse grid geometry, sized to the world box (centred on the origin, as TEUtils samples it)
+local function coverCoarseGridFor()
+	if not coverCoarseGrid then
+		local w = World_GetWidth()
+		local l = World_GetLength()
+		coverCoarseGrid = {
+			nx = max(1, ceil(w * coverCoarseInvStep)),
+			nz = max(1, ceil(l * coverCoarseInvStep)),
+			ox = -w * 0.5, oz = -l * 0.5,
+		}
+	end
+	return coverCoarseGrid
+end
+
+---@param ix integer
+---@param iz integer
+---@return integer 1 when all 9 probe points are in bounds, -1 when none are, 0 when mixed
+local function coverCoarseClassify(ix, iz)
+	local g = coverCoarseGridFor()
+	local x0 = g.ox + ix * coverCoarseStep
+	local z0 = g.oz + iz * coverCoarseStep
+	local h = coverCoarseStep * 0.5
+	local nIn = 0
+	for a = -1, 1 do
+		for b = -1, 1 do
+			if World_PosInBounds(World_Pos(x0 + a * h, 0.0, z0 + b * h)) then
+				nIn = nIn + 1
+			end
+		end
+	end
+	if nIn == 9 then return 1 end
+	if nIn == 0 then return -1 end
+	return 0
+end
+
+-- per-blueprint cover/impass/LOS aggregates, computed once per blueprint name (static TE tables)
+local coverBpStatic = {}
+
+-- The neutral-entity query is asked of a block of coverBlockCells x coverBlockCells cells at once
+-- first: a disc round the whole block that holds nothing answers every cell in it.
+local coverBlockCells = 3
+local coverBlockState = {}
+
+-- What the engine is handed where it takes a Position.
+local coverProbe = World_Pos(0.0, 0.0, 0.0)
+
+-- Nearby squads flattened out of the SGroups once per refresh, reused across calls. Only indices
+-- 1..count are ever read, so stale tails are harmless -- except the sparse enemy_hmg_* ones,
+-- which RefreshCoverData clears per slot.
+local friendly_x, friendly_z, friendly_vehicle, friendly_distSq = {}, {}, {}, {}
+local enemy_x, enemy_z, enemy_vehicle = {}, {}, {}
+-- Per enemy: inside the search's own enemy reach (the rest are read for exposure only), and the
+-- reach of its weapons.
+local enemy_near, enemy_range = {}, {}
+local enemy_hmg_x, enemy_hmg_z, enemy_hmg_hx, enemy_hmg_hz, enemy_hmg_r = {}, {}, {}, {}, {}
+-- The enemy machine-gun arcs the last refresh scored against: the team's remembered set-up guns
+-- and any seen standing near the grid. Kept for CoverArcShareAt, which reads the same sources.
+local arc_x, arc_z, arc_hx, arc_hz, arc_r = {}, {}, {}, {}, {}
+local arcCount = 0
+local arcCosMin, arcCosMax, arcMinDeg, arcSpanDeg = 1.0, 1.0, 0.0, 1.0
+-- The guns the team's plan says to keep clear of, and at GunPlan_WantCoverMult (avoid_w) the ones
+-- it is asking a company for. Their whole reach is scored down, not just the arc: a squad that is
+-- not going in has no reason to stand anywhere the gun can shoot.
+local avoid_x, avoid_z, avoid_r, avoid_w = {}, {}, {}, {}
+local avoidCount = 0
+-- Live barrages the team reacted to (AAI_Tasking.BarragesNear): no cell inside one is taken.
+local bar_x, bar_z, bar_r = {}, {}, {}
+local barCount = 0
+local avoidTaperShare = 0.4
+
+---A gun's reach from its weapon range, from the one place it is defined.
+---@param range number?
+---@return number
+local function gunReach(range)
+	if AAI_Tasking and AAI_Tasking.GunReach then return AAI_Tasking.GunReach(range) end
+	return AAI_Personality.Danger_HMGRange
+end
+
+---How deep a point lies inside the reach of the worst avoided gun: 1 well inside, tapering to 0
+---at the edge of the range, 0 outside.
+---@param px number
+---@param pz number
+---@return number
+local function avoidShareAt(px, pz)
+	local worst = 0.0
+	for a = 1, avoidCount do
+		local dx, dz = px - avoid_x[a], pz - avoid_z[a]
+		local d2 = dx * dx + dz * dz
+		local r = avoid_r[a]
+		if d2 < r * r then
+			local share = min(1.0, (r - sqrt(d2)) / max(eps, r * avoidTaperShare)) * avoid_w[a]
+			if share >= 1.0 then return 1.0 end
+			if share > worst then worst = share end
+		end
+	end
+	return worst
+end
+
+---How far a point lies inside the worst of the refresh's gun arcs: 1 inside `mgarc_min` of a
+---heading and in range, falling to 0 at `mgarc`.
+---@param px number
+---@param pz number
+---@return number
+local function arcShareAt(px, pz)
+	local worst = 0.0
+	for a = 1, arcCount do
+		local dx, dz = px - arc_x[a], pz - arc_z[a]
+		local d2 = dx * dx + dz * dz
+		if d2 < arc_r[a] * arc_r[a] then
+			if d2 < 1.0 then return 1.0 end
+			local c = (dx * arc_hx[a] + dz * arc_hz[a]) / sqrt(d2)
+			if c >= arcCosMin then return 1.0 end
+			if c > arcCosMax then
+				local share = 1.0 - (acos(c) * toDeg - arcMinDeg) / arcSpanDeg
+				if share > worst then worst = share end
+			end
+		end
+	end
+	return worst
+end
+
+---The arc share of a point against the sources of the last cover refresh.
+---@param pos Position
+---@return number
+function CoverArcShareAt(pos)
+	return arcShareAt(pos.x, pos.z)
+end
+
+-- Nearer than this the enemy stands on the cell, and the grid's own bearing stands in.
+local facingMinDist = 1.0
+
+---How squarely a cell's cover faces the enemy, read from the cell itself: 1 with the cover
+---straight between them, negative where the cell stands on the enemy's side of it.
+---@param cx number
+---@param cz number
+---@param dx number the cell's cover direction, unit
+---@param dz number
+---@param ex number
+---@param ez number
+---@param gridDir Position the grid centre's bearing to the enemy, unit
+---@return number
+local function coverFacing(cx, cz, dx, dz, ex, ez, gridDir)
+	local ox, oz = ex - cx, ez - cz
+	local d = sqrt(ox * ox + oz * oz)
+	if d < facingMinDist then return gridDir.x * dx + gridDir.z * dz end
+	return (ox * dx + oz * dz) / d
+end
+
+---The share of its cover a spot keeps for how squarely the cover faces the enemy: all of it dead
+---on, falling to a floor side-on or from behind. The baked map's wide pass reads it too, so both
+---searches judge a side alike.
+---@param facing number 1 with the cover straight between the spot and the enemy, negative behind
+---@param params AAI_C_CoverDataRefreshParams
+---@return number
+function CoverFacingMult(facing, params)
+	return TEUtils.ExpScale(max(0.0, facing) * params.directionTowardsEnemyMult
+		+ (1.0 - params.directionTowardsEnemyMult), params.directionTowardsEnemyExponent)
+end
+
+-- The sight-blocker grid as the line-of-sight rays walk it (TE_Raycast's cells: index c covers
+-- [c, c+1) in grid units, data cell c+1), and a summed-area table over it, so a ray whose cells
+-- cannot hold a blocker is answered without walking.
+local rayGX, rayGZ, raySize, raySizeDiv, rayDims = 0.0, 0.0, 1.0, 1.0, 0
+local rayBlocked = {}
+local raySum = {}
+local rayAny = false
+
+---Whether TE_Raycast over the cover grid's sight blockers would stop between the two points, for
+---an end inside the scored circle: its walk, read from flat tables and without its edge checks,
+---which an end at least a cell inside the grid never reaches. Every other case goes to TE_Raycast.
+---@param start_x number
+---@param start_y number
+---@param end_x number
+---@param end_y number
+---@return boolean
+local function coverRayBlocked(start_x, start_y, end_x, end_y)
+	local dimensions = rayDims
+	local sizeDiv = raySizeDiv
+	local direction_x = end_x - start_x
+	local direction_y = end_y - start_y
+	if direction_x == 0.0 or direction_y == 0.0 then
+		return TE_Raycast(aai_c_coverLOS, rayGX, rayGZ, raySize, start_x, start_y, end_x, end_y, dimensions) ~= nil
+	end
+	local end_x_normalized = (end_x - rayGX) * sizeDiv
+	local end_y_normalized = (end_y - rayGZ) * sizeDiv
+	local ex, ey = floor(end_x_normalized), floor(end_y_normalized)
+	if ex < 1 or ex > dimensions - 2 or ey < 1 or ey > dimensions - 2 then
+		return TE_Raycast(aai_c_coverLOS, rayGX, rayGZ, raySize, start_x, start_y, end_x, end_y, dimensions) ~= nil
+	end
+	if not rayAny then return false end
+	local start_x_normalized = (start_x - rayGX) * sizeDiv
+	local start_y_normalized = (start_y - rayGZ) * sizeDiv
+	local cx = max(0, min(dimensions-1, floor(start_x_normalized)))
+	local cy = max(0, min(dimensions-1, floor(start_y_normalized)))
+	-- The cells the walk can enter lie between its first cell and the end's, one either side for
+	-- the end's rounding.
+	local x0, x1, y0, y1
+	if cx < ex then x0, x1 = cx - 1, ex + 1 else x0, x1 = ex - 1, cx + 1 end
+	if cy < ey then y0, y1 = cy - 1, ey + 1 else y0, y1 = ey - 1, cy + 1 end
+	if x0 < 0 then x0 = 0 end
+	if y0 < 0 then y0 = 0 end
+	if x1 > dimensions - 1 then x1 = dimensions - 1 end
+	if y1 > dimensions - 1 then y1 = dimensions - 1 end
+	local w = dimensions + 1
+	if raySum[(x1 + 1) * w + y1 + 1] - raySum[x0 * w + y1 + 1] - raySum[(x1 + 1) * w + y0] + raySum[x0 * w + y0] == 0 then
+		return false
+	end
+
+	local len = max(0.001, sqrt(direction_x * direction_x + direction_y * direction_y))
+	local directionLenDiv = 1.0 / len
+	direction_x = direction_x * directionLenDiv
+	direction_y = direction_y * directionLenDiv
+	local spanX, spanY = end_x_normalized - start_x_normalized, end_y_normalized - start_y_normalized
+	local maxDistance = sqrt(spanX * spanX + spanY * spanY)
+	local slopeX, slopeY = direction_y / direction_x, direction_x / direction_y
+	local unitStepSize_x = sqrt(1.0 + slopeX * slopeX)
+	local unitStepSize_y = sqrt(1.0 + slopeY * slopeY)
+	local rayLength_x, rayLength_y, step_x, step_y
+	if direction_x < 0.0 then
+		step_x = -dimensions
+		rayLength_x = (start_x_normalized - cx) * unitStepSize_x
+	else
+		step_x = dimensions
+		rayLength_x = (cx + 1.0 - start_x_normalized) * unitStepSize_x
+	end
+	if direction_y < 0.0 then
+		step_y = -1
+		rayLength_y = (start_y_normalized - cy) * unitStepSize_y
+	else
+		step_y = 1
+		rayLength_y = (cy + 1.0 - start_y_normalized) * unitStepSize_y
+	end
+	local blocked = rayBlocked
+	local k = cx * dimensions + cy
+	while true do
+		local distance
+		if rayLength_x < rayLength_y then
+			k = k + step_x
+			distance = rayLength_x
+			rayLength_x = rayLength_x + unitStepSize_x
+		else
+			k = k + step_y
+			distance = rayLength_y
+			rayLength_y = rayLength_y + unitStepSize_y
+		end
+		if distance > maxDistance then return false end
+		if blocked[k] then return true end
+	end
+end
+
+---@param newMaxSteps integer
+---@return nil
+function ExpandCoverDataTablesIfNeeded(newMaxSteps)
+	local newMaxCount = 1 + newMaxSteps*2
+	if newMaxCount <= coverMaxCount then return end
+	for i=1,coverMaxCount do
+		local coverPos = aai_c_coverPos[i]
+		local coverDirection = aai_c_coverDirection[i]
+		local coverDirX, coverDirZ, coverHasDir = aai_c_coverDirX[i], aai_c_coverDirZ[i], aai_c_coverHasDir[i]
+		local coverHeight = aai_c_coverHeight[i]
+		local coverDirectionSimilarity = aai_c_coverDirectionSimilarity[i]
+		local coverDirectionBreakMod = aai_c_coverDirectionBreakMod[i]
+		local coverEntityMax = aai_c_coverEntityMax[i]
+		local coverValue = aai_c_coverValue[i]
+		local coverTerrainValue = aai_c_coverTerrainValue[i]
+		local coverValueSmooth = aai_c_coverValueSmooth[i]
+		local coverFinalValue = aai_c_coverFinalValue[i]
+		local coverInBounds = aai_c_coverInBounds[i]
+		for j=coverMaxCount,newMaxCount do
+			coverPos[j] = World_Pos(0.0, 0.0, 0.0)
+			coverDirection[j] = World_Pos(0.0, 0.0, 0.0)
+			coverDirX[j], coverDirZ[j], coverHasDir[j] = 0.0, 0.0, true
+			coverHeight[j] = 0.0
+			coverDirectionSimilarity[j] = 0.0
+			coverDirectionBreakMod[j] = 0.0
+			coverEntityMax[j] = 0.0
+			coverValue[j] = 0.0
+			coverTerrainValue[j] = 0.0
+			coverValueSmooth[j] = 0.0
+			coverFinalValue[j] = 0.0
+			coverInBounds[j] = false
+		end
+	end
+	for i=max(1, coverMaxCount+1),newMaxCount do
+		aai_c_coverPos[i] = {}
+		aai_c_coverDirection[i] = {}
+		aai_c_coverDirX[i], aai_c_coverDirZ[i], aai_c_coverHasDir[i] = {}, {}, {}
+		aai_c_coverHeight[i] = {}
+		aai_c_coverDirectionSimilarity[i] = {}
+		aai_c_coverDirectionBreakMod[i] = {}
+		aai_c_coverEntityMax[i] = {}
+		aai_c_coverValue[i] = {}
+		aai_c_coverTerrainValue[i] = {}
+		aai_c_coverValueSmooth[i] = {}
+		aai_c_coverFinalValue[i] = {}
+		aai_c_coverPathfindingWeight[i] = {}
+		aai_c_coverImpass[i] = {}
+		aai_c_coverExposure[i] = {}
+		aai_c_coverLOS[i] = {}
+		aai_c_coverInBounds[i] = {}
+		local coverPos = aai_c_coverPos[i]
+		local coverDirection = aai_c_coverDirection[i]
+		local coverDirX, coverDirZ, coverHasDir = aai_c_coverDirX[i], aai_c_coverDirZ[i], aai_c_coverHasDir[i]
+		local coverHeight = aai_c_coverHeight[i]
+		local coverDirectionSimilarity = aai_c_coverDirectionSimilarity[i]
+		local coverDirectionBreakMod = aai_c_coverDirectionBreakMod[i]
+		local coverEntityMax = aai_c_coverEntityMax[i]
+		local coverValue = aai_c_coverValue[i]
+		local coverTerrainValue = aai_c_coverTerrainValue[i]
+		local coverValueSmooth = aai_c_coverValueSmooth[i]
+		local coverFinalValue = aai_c_coverFinalValue[i]
+		local coverPathfindingWeight = aai_c_coverPathfindingWeight[i]
+		local coverImpass = aai_c_coverImpass[i]
+		local coverExposure = aai_c_coverExposure[i]
+		local coverLOS = aai_c_coverLOS[i]
+		local coverInBounds = aai_c_coverInBounds[i]
+		for j=1,newMaxCount do
+			coverPos[j] = World_Pos(0.0, 0.0, 0.0)
+			coverDirection[j] = World_Pos(0.0, 0.0, 0.0)
+			coverDirX[j], coverDirZ[j], coverHasDir[j] = 0.0, 0.0, true
+			coverHeight[j] = 0.0
+			coverDirectionSimilarity[j] = 0.0
+			coverDirectionBreakMod[j] = 0.0
+			coverEntityMax[j] = 0.0
+			coverValue[j] = 0.0
+			coverTerrainValue[j] = 0.0
+			coverValueSmooth[j] = 0.0
+			coverFinalValue[j] = 0.0
+			coverPathfindingWeight[j] = 0.0
+			coverImpass[j] = true
+			coverExposure[j] = 0.0
+			coverLOS[j] = true
+			coverInBounds[j] = false
+		end
+	end
+	coverMaxCount = newMaxCount
+end
+---@param pos Position
+---@param precision number
+---@return integer?
+---@return integer?
+function GetCoverDataCoordinates(pos, precision)
+	if coverGridState and coverGridState.spots then return end
+	local x = 1 + coverStepsExt + floor((pos.x - aai_c_coverDataCenter.x) / precision + 0.5)
+	if x < 1 or x > coverMaxCount then return end
+	local y = 1 + coverStepsExt + floor((pos.z - aai_c_coverDataCenter.z) / precision + 0.5)
+	if y < 1 or y > coverMaxCount then return end
+	return x, y
+end
+
+---The scored value of the cell under a position in the last search, nil outside its circle.
+---@param pos Position
+---@return number?
+function GetCoverValueAt(pos)
+	local gs = coverGridState
+	if not gs then return nil end
+	if gs.spots then return sp.valueAt(pos.x, pos.z) end
+	local x, y = GetCoverDataCoordinates(pos, gs.params.precision)
+	if not x then return nil end
+	local cx, cy = x - coverStepsExt - 1, y - coverStepsExt - 1
+	if cx * cx + cy * cy >= coverSteps * coverSteps + eps or not aai_c_coverInBounds[x][y] then return nil end
+	return aai_c_coverFinalValue[x][y]
+end
+
+---How squarely the cover under a position faces the enemy the last search was made against, as
+---that search scored it. Nil outside its circle, without an enemy, or on a cell with no cover
+---direction.
+---@param pos Position
+---@return number?
+function GetCoverFacingAt(pos)
+	local gs = coverGridState
+	if not gs or not gs.enemyPos then return nil end
+	if gs.spots then return (AAI_CoverMap.BoxFacing(pos.x, pos.z, gs.enemyPos.x, gs.enemyPos.z)) end
+	local x, y = GetCoverDataCoordinates(pos, gs.params.precision)
+	if not x then return nil end
+	local cx, cy = x - coverStepsExt - 1, y - coverStepsExt - 1
+	if cx * cx + cy * cy >= coverSteps * coverSteps + eps or not aai_c_coverInBounds[x][y] then return nil end
+	if AAI_Personality.CoverBox_SearchFacing and AAI_CoverMap then
+		local f = AAI_CoverMap.BoxFacing(aai_c_cellX[x], aai_c_cellZ[y], gs.enemyPos.x, gs.enemyPos.z)
+		if f then return f end
+	end
+	if not aai_c_coverHasDir[x][y] then return nil end
+	return coverFacing(aai_c_cellX[x], aai_c_cellZ[y], aai_c_coverDirX[x][y], aai_c_coverDirZ[x][y],
+		gs.enemyPos.x, gs.enemyPos.z, gs.enemyDir)
+end
+
+---How the object cover beside a position faces the enemy the last search was made against, read on the
+---object boxes (AAI_CoverMap.BoxFacing) whatever CoverBox_SearchFacing says. Nil without a search
+---enemy or a cover box beside the position.
+---@param pos Position
+---@return number?
+function GetCoverBoxFacingAt(pos)
+	local gs = coverGridState
+	if not gs or not gs.enemyPos or not AAI_CoverMap then return nil end
+	return (AAI_CoverMap.BoxFacing(pos.x, pos.z, gs.enemyPos.x, gs.enemyPos.z))
+end
+
+---The raw cover at a position in the last search, on TEUtils.GetCoverValue's scale: the cell's
+---terrain, the strongest cover object over it or a neighbouring cell (a squad's members stand a
+---stride either side of its centre), and the direction that cover faces as the search read it
+---(nil on a ridge or open ground). Nil outside the search's circle.
+---@param pos Position
+---@return number? terrain
+---@return number? object
+---@return number? dirX
+---@return number? dirZ
+function GetCoverRawAt(pos)
+	local gs = coverGridState
+	if not gs then return nil end
+	if gs.spots then return sp.rawAt(pos.x, pos.z) end
+	local x, y = GetCoverDataCoordinates(pos, gs.params.precision)
+	if not x then return nil end
+	local cx, cy = x - coverStepsExt - 1, y - coverStepsExt - 1
+	if cx * cx + cy * cy >= coverSteps * coverSteps + eps or not aai_c_coverInBounds[x][y] then return nil end
+	local object = 0.0
+	local best, bx, by = -1.0, x, y
+	for i = x - 1, x + 1 do
+		local entityI, inI = aai_c_coverEntityMax[i], aai_c_coverInBounds[i]
+		for j = y - 1, y + 1 do
+			local v = inI[j] and entityI[j] or 0.0
+			if v > object then object = v end
+			-- The facing comes from the cell itself when it has one, else the strongest neighbour's.
+			if v > best + eps or (i == x and j == y and v >= best - eps) then best, bx, by = v, i, j end
+		end
+	end
+	local dx, dy = x, y
+	if not aai_c_coverHasDir[dx][dy] then dx, dy = bx, by end
+	if not aai_c_coverHasDir[dx][dy] then return aai_c_coverTerrainValue[x][y], object, nil, nil end
+	return aai_c_coverTerrainValue[x][y], object, aai_c_coverDirX[dx][dy], aai_c_coverDirZ[dx][dy]
+end
+
+---The `n` best cells of the last search, each at least `minSep` metres from every one picked before
+---it, best first, into `xs` / `zs`; the count. Cells scoring nothing are left out.
+---@param n integer
+---@param minSep number
+---@param xs number[]
+---@param zs number[]
+---@return integer
+function GetCoverTopCells(n, minSep, xs, zs)
+	local gs = coverGridState
+	if not gs then return 0 end
+	if gs.spots then return sp.top(n, minSep, xs, zs) end
+	local steps, stepsExt = coverSteps, coverStepsExt
+	local maxSq = steps * steps + eps
+	local sepSq = minSep * minSep
+	local cellX, cellZ = aai_c_cellX, aai_c_cellZ
+	local count = 0
+	for _ = 1, n do
+		local best, bx, bz = 0.0, nil, nil
+		for x = -steps, steps do
+			local i = x + stepsExt + 1
+			local finalI, inI, px = aai_c_coverFinalValue[i], aai_c_coverInBounds[i], cellX[i]
+			for y = -steps, steps do
+				local j = y + stepsExt + 1
+				local v = finalI[j]
+				if v > best and inI[j] and x * x + y * y < maxSq then
+					local pz = cellZ[j]
+					local clear = true
+					for k = 1, count do
+						local dx, dz = px - xs[k], pz - zs[k]
+						if dx * dx + dz * dz < sepSq then clear = false break end
+					end
+					if clear then best, bx, bz = v, px, pz end
+				end
+			end
+		end
+		if not bx then break end
+		count = count + 1
+		xs[count], zs[count] = bx, bz
+	end
+	return count
+end
+
+---The exposure the last search read at a position (aai_c_coverExposure), nil outside its circle.
+---@param pos Position
+---@return number?
+function GetCoverExposureAt(pos)
+	local gs = coverGridState
+	if not gs or gs.spots then return nil end
+	local x, y = GetCoverDataCoordinates(pos, gs.params.precision)
+	if not x then return nil end
+	local cx, cy = x - coverStepsExt - 1, y - coverStepsExt - 1
+	if cx * cx + cy * cy >= coverSteps * coverSteps + eps or not aai_c_coverInBounds[x][y] then return nil end
+	return aai_c_coverExposure[x][y]
+end
+
+---The best raw cover in the last search's circle -- the greater of the cell's terrain value and
+---its strongest neutral entity, on TEUtils.GetCoverValue's scale -- with its distance from the
+---grid centre and its scored value. Says whether a search that chose open ground had real cover
+---in reach. Nil before any search.
+---@return number? raw
+---@return number? metres
+---@return number? scored
+function GetCoverRawBest()
+	local gs = coverGridState
+	if not gs then return nil end
+	if gs.spots then return sp.rawBest() end
+	local steps, stepsExt, precision = coverSteps, coverStepsExt, gs.params.precision
+	local maxSq = steps * steps + eps
+	local best, bestSq, bestScore = 0.0, 0.0, 0.0
+	for x = -steps, steps do
+		local i = x + stepsExt + 1
+		local terrainI, entityI, finalI, inI = aai_c_coverTerrainValue[i], aai_c_coverEntityMax[i],
+			aai_c_coverFinalValue[i], aai_c_coverInBounds[i]
+		for y = -steps, steps do
+			local j = y + stepsExt + 1
+			local dSq = x * x + y * y
+			if dSq < maxSq and inI[j] then
+				local raw = max(terrainI[j] or 0.0, entityI[j] or 0.0)
+				if raw > best + eps or (raw > best - eps and dSq < bestSq) then
+					best, bestSq, bestScore = raw, dSq, finalI[j] or 0.0
+				end
+			end
+		end
+	end
+	return best, sqrt(bestSq) * precision, bestScore
+end
+
+-- per refresh scratch for the grid build: the cells the caches could not answer, and per block of
+-- cells, how many of its object answers are missing (> 1: asked as a block when first reached),
+-- then -1 once the block was found empty, -2 once found not to be
+local coverKeyZ, coverCoarseZ = {}, {}
+local objI, objJ, objKey = {}, {}, {}
+local terI, terJ, terKey = {}, {}, {}
+local blockMiss = {}
+
+---The per-cell answers the build keeps, from the caches when fresh and the engine when not, and
+---the lowest height over the scored circle.
+---@param gx number
+---@param gy number the height an object query takes outside the scored circle, where no cell height is read
+---@param gz number
+---@param steps integer
+---@param stepsExt integer
+---@param params AAI_C_CoverDataRefreshParams
+---@param precDiv number
+---@param eg EGroup
+---@param egCircleRadius number
+---@return number minHeight
+local function coverBuildGrid(gx, gy, gz, steps, stepsExt, params, precDiv, eg, egCircleRadius)
+	local precision = params.precision--[[@as number]]
+	local n = 2 * stepsExt + 1
+	local cellX, cellZ = aai_c_cellX, aai_c_cellZ
+	local g = coverCoarseGridFor()
+	local coarseNZ, coarseOX, coarseOZ, coarseNX = g.nz, g.ox, g.oz, g.nx
+	for x = -stepsExt, stepsExt do
+		local k = x + stepsExt + 1
+		cellX[k] = gx + x*precision
+		local pz = gz + x*precision
+		cellZ[k] = pz
+		coverKeyZ[k] = floor(pz * precDiv + 0.5)
+		local iz = floor((pz - coarseOZ) * coverCoarseInvStep)
+		if iz < 0 then iz = 0 elseif iz >= coarseNZ then iz = coarseNZ - 1 end
+		coverCoarseZ[k] = iz
+	end
+
+	local now = World_GetGameTime()
+	local cache = coverCacheFor(precision, now)
+	local cacheInBounds = cache.inBounds
+	-- CoverBox_SearchObjects: the object read from the box index, cached apart so a team that reads the
+	-- engine's answers never takes the boxes' and the other way round.
+	local boxObjects = AAI_Personality.CoverBox_SearchObjects and AAI_CoverMap ~= nil and AAI_CoverMap_Var.box ~= nil
+	local objReach = AAI_Personality.CoverBox_ObjectReach
+	local objectGens = boxObjects and cache.boxObjects or cache.objects
+	local oCur, oOld = objectGens.cur, objectGens.old
+	local tCur, tOld = cache.terrain.cur, cache.terrain.old
+	local oCurSlot, oOldSlot, tCurSlot, tOldSlot = oCur.slot, oOld.slot, tCur.slot, tOld.slot
+	local totalCoverMult, maxCoverMult = params.totalCoverMult, params.maxCoverMult
+	local circleSq = steps * steps + eps
+	local probe = coverProbe
+	local B = coverBlockCells
+	local nb = floor((n - 1) / B) + 1
+	for b = 0, nb * 64 do blockMiss[b] = 0 end
+
+	-- Cells answered from the caches now, the rest listed for the engine.
+	local minHeight = 99999.0
+	local objMisses, terMisses = 0, 0
+	for x=-stepsExt,stepsExt do
+		local i = x + stepsExt + 1
+		local px = cellX[i]
+		local keyX = floor(px * precDiv + 0.5) * coverCacheKeyStride
+		local cix = floor((px - coarseOX) * coverCoarseInvStep)
+		if cix < 0 then cix = 0 elseif cix >= coarseNX then cix = coarseNX - 1 end
+		local ckeyX = cix * coarseNZ
+		local bi = floor((i - 1) / B) * 64
+		local coverValueI = aai_c_coverValue[i]
+		local coverTerrainValueI = aai_c_coverTerrainValue[i]
+		local coverEntityMaxI = aai_c_coverEntityMax[i]
+		local coverImpassI = aai_c_coverImpass[i]
+		local coverLOSI = aai_c_coverLOS[i]
+		local coverInBoundsI = aai_c_coverInBounds[i]
+		local coverHeightI = aai_c_coverHeight[i]
+		for y=-stepsExt,stepsExt do
+			local j = y + stepsExt + 1
+			local key = keyX + coverKeyZ[j]
+			local inBounds = cacheInBounds[key]
+			if inBounds == nil then
+				local ciz = coverCoarseZ[j]
+				local ckey = ckeyX + ciz
+				local verdict = coverCoarse[ckey]
+				if verdict == nil then
+					verdict = coverCoarseClassify(cix, ciz)
+					coverCoarse[ckey] = verdict
+				end
+				if verdict == 1 then
+					inBounds = true
+				elseif verdict == -1 then
+					inBounds = false
+				else
+					-- mixed cell: the exact per-cell answer, a falsy one stored as false, never a nil that would re-miss the cache
+					probe.x, probe.z = px, cellZ[j]
+					inBounds = World_PosInBounds(probe) or false
+					cacheInBounds[key] = inBounds
+				end
+			end
+			coverInBoundsI[j] = inBounds
+
+			if inBounds then
+				local s, gen = oCurSlot[key], oCur
+				if not s then s, gen = oOldSlot[key], oOld end
+				if s and now - gen.time[s] <= coverObjectMaxAge then
+					local maxEntityCover = gen.max[s]
+					coverEntityMaxI[j] = maxEntityCover
+					coverImpassI[j] = not gen.impass[s]
+					coverLOSI[j] = not gen.los[s]
+					coverValueI[j] = gen.total[s] / max(1, gen.count[s]) * totalCoverMult + maxEntityCover * maxCoverMult
+				else
+					objMisses = objMisses + 1
+					objI[objMisses], objJ[objMisses], objKey[objMisses] = i, j, key
+					local bk = bi + floor((j - 1) / B)
+					blockMiss[bk] = blockMiss[bk] + 1
+				end
+				-- Height and terrain are read only where the circle is scored.
+				if x * x + y * y < circleSq then
+					local t, tgen = tCurSlot[key], tCur
+					if not t then t, tgen = tOldSlot[key], tOld end
+					if t and now - tgen.time[t] <= coverGridMaxAge then
+						local height = tgen.height[t]
+						coverHeightI[j] = height
+						if height < minHeight then minHeight = height end
+						coverTerrainValueI[j] = tgen.terrain[t]
+					else
+						terMisses = terMisses + 1
+						terI[terMisses], terJ[terMisses], terKey[terMisses] = i, j, key
+					end
+				end
+			else
+				coverValueI[j] = 0.0
+			end
+		end
+	end
+
+	-- The engine for the rest: height and terrain first, so an object query inside the circle
+	-- stands at the cell's own height.
+	for m = 1, terMisses do
+		local i, j, key = terI[m], terJ[m], terKey[m]
+		local px, pz = cellX[i], cellZ[j]
+		local height = World_GetHeightAt(px, pz)
+		if height < minHeight then minHeight = height end
+		probe.x, probe.y, probe.z = px, height, pz
+		local terrain = TEUtils.GetCoverValue(Terrain_GetCoverType_AsString(probe))
+		local s = tCurSlot[key]
+		if not s then
+			s = tCur.n + 1
+			tCur.n = s
+			tCurSlot[key] = s
+		end
+		tCur.time[s], tCur.height[s], tCur.terrain[s] = now, height, terrain
+		aai_c_coverHeight[i][j] = height
+		aai_c_coverTerrainValue[i][j] = terrain
+	end
+
+	-- A block with more than one cell to ask is asked once first: a disc round all of it that holds
+	-- nothing answers every cell in it.
+	local egBlock = nil
+	local entityCover = nil
+	for m = 1, objMisses do
+		local i, j, key = objI[m], objJ[m], objKey[m]
+		local px, pz = cellX[i], cellZ[j]
+		local x, y = i - stepsExt - 1, j - stepsExt - 1
+		local py = x * x + y * y < circleSq and aai_c_coverHeight[i][j] or gy
+
+		local totalEntityCover = 0.0
+		local maxEntityCover = 0.0
+		local impass = false
+		local blockedLOS = false
+		local entityCount = 0
+		local bk = floor((i - 1) / B) * 64 + floor((j - 1) / B)
+		local st = blockMiss[bk]
+		if boxObjects then
+			-- Every box over the cell is in hand: the engine is not asked, as for a block found empty.
+			local c
+			c, totalEntityCover, maxEntityCover, impass, blockedLOS = AAI_CoverMap.BoxCell(px, pz, objReach)
+			entityCount, st = c or 0, -1
+		elseif st > 1 then
+			local i0, j0 = floor((i - 1) / B) * B + 1, floor((j - 1) / B) * B + 1
+			local i1, j1 = min(n, i0 + B - 1), min(n, j0 + B - 1)
+			local hx, hz = (cellX[i1] - cellX[i0]) * 0.5, (cellZ[j1] - cellZ[j0]) * 0.5
+			probe.x, probe.y, probe.z = cellX[i0] + hx, py, cellZ[j0] + hz
+			if not egBlock then egBlock = EGroup_CreateIfNotFound("aai_c_coverblock") end
+			EGroup_Clear(egBlock)
+			World_GetNeutralEntitiesNearPoint(egBlock, probe, sqrt(hx * hx + hz * hz) + egCircleRadius + 0.01)
+			st = EGroup_CountSpawned(egBlock) == 0 and -1 or -2
+			blockMiss[bk] = st
+		end
+		if st ~= -1 then
+			probe.x, probe.y, probe.z = px, py, pz
+			World_GetNeutralEntitiesNearPoint(eg, probe, egCircleRadius)
+			entityCount = EGroup_CountSpawned(eg)
+			for egI=1,entityCount do
+				local e = EGroup_GetSpawnedEntityAt(eg, egI)
+				local bpStatic = entityCover and entityCover[e]
+				if not bpStatic then
+					local bpName = BP_GetName(Entity_GetBlueprint(e))
+					bpStatic = coverBpStatic[bpName]
+					if not bpStatic then
+						bpStatic = {
+							coverValue = TEUtils.GetCoverValue(TE_BPCoverType[bpName]--[[@as string]] or 'tp_defcover'),
+							impass = TE_BPImpass.vaulting_infantry[bpName],
+							los = TE_BPLOS[bpName],
+						}
+						coverBpStatic[bpName] = bpStatic
+					end
+					if not entityCover then entityCover = {} end
+					entityCover[e] = bpStatic
+				end
+				local entityCoverValue = bpStatic.coverValue
+				impass = impass or bpStatic.impass
+				blockedLOS = blockedLOS or bpStatic.los
+				totalEntityCover = totalEntityCover + entityCoverValue
+				if maxEntityCover < entityCoverValue then
+					maxEntityCover = entityCoverValue
+				end
+			end
+		end
+
+		local s = oCurSlot[key]
+		if not s then
+			s = oCur.n + 1
+			oCur.n = s
+			oCurSlot[key] = s
+		end
+		oCur.time[s] = now
+		oCur.count[s] = entityCount
+		oCur.total[s] = totalEntityCover
+		oCur.max[s] = maxEntityCover
+		oCur.impass[s] = impass
+		oCur.los[s] = blockedLOS
+
+		aai_c_coverEntityMax[i][j] = maxEntityCover
+		aai_c_coverImpass[i][j] = not impass
+		aai_c_coverLOS[i][j] = not blockedLOS
+		aai_c_coverValue[i][j] = totalEntityCover / max(1, entityCount) * totalCoverMult + maxEntityCover * maxCoverMult
+	end
+	return minHeight
+end
+
+---The 5x5 smoothing of the cells' object cover, over the scored square.
+---@param steps integer
+---@param stepsExt integer
+local function coverSmooth(steps, stepsExt)
+	for x=-steps,steps do
+		local i = x + stepsExt + 1
+		local coverValue_c = aai_c_coverValue[i]
+		local coverValue_l = aai_c_coverValue[i-1]
+		local coverValue_ll = aai_c_coverValue[i-2]
+		local coverValue_r = aai_c_coverValue[i+1]
+		local coverValue_rr = aai_c_coverValue[i+2]
+		local coverValueSmoothI = aai_c_coverValueSmooth[i]
+		local coverInBoundsI = aai_c_coverInBounds[i]
+		for y=-steps,steps do
+			local j = y + stepsExt + 1
+
+			if coverInBoundsI[j] then
+				-- 0.003 0.013 0.022 0.013 0.003
+				-- 0.013 0.059 0.100 0.059 0.013
+				-- 0.022 0.100 0.160 0.100 0.022
+				-- 0.013 0.059 0.100 0.059 0.013
+				-- 0.003 0.013 0.022 0.013 0.003
+				coverValueSmoothI[j] = coverValue_c[j] * 0.16
+					+ (coverValue_c [j-1] + coverValue_c [j+1] + coverValue_l [j  ] + coverValue_r [j  ]) * 0.1
+					+ (coverValue_l [j-1] + coverValue_l [j+1] + coverValue_r [j-1] + coverValue_r [j+1]) * 0.059
+					+ (coverValue_ll[j  ] + coverValue_c [j+2] + coverValue_rr[j  ] + coverValue_c [j-2]) * 0.022
+					+ (coverValue_ll[j-1] + coverValue_ll[j+1] + coverValue_l [j-2] + coverValue_l [j+2] + coverValue_r [j-2] + coverValue_r [j+2] + coverValue_rr[j-1] + coverValue_rr[j+1]) * 0.013
+					+ (coverValue_ll[j-2] + coverValue_ll[j+2] + coverValue_rr[j-2] + coverValue_rr[j+2]) * 0.003
+			end
+		end
+	end
+end
+
+---The cells' own object cover, unsmoothed, where the box read made it exact already (CoverBox_SearchExact).
+---@param steps integer
+---@param stepsExt integer
+local function coverCopyRaw(steps, stepsExt)
+	for x=-steps,steps do
+		local i = x + stepsExt + 1
+		local raw, smooth, inBounds = aai_c_coverValue[i], aai_c_coverValueSmooth[i], aai_c_coverInBounds[i]
+		for y=-steps,steps do
+			local j = y + stepsExt + 1
+			if inBounds[j] then smooth[j] = raw[j] end
+		end
+	end
+end
+
+---Each cell's cover direction, the smoothed cover's gradient, unit; none where it is flat.
+---@param steps integer
+---@param stepsExt integer
+local function coverDirections(steps, stepsExt)
+	for x=-steps,steps do
+		local i = x + stepsExt + 1
+		local dirXI, dirZI, hasDirI = aai_c_coverDirX[i], aai_c_coverDirZ[i], aai_c_coverHasDir[i]
+		local coverValueSmoothI = aai_c_coverValueSmooth[i]
+		local coverValueSmoothsI_l = aai_c_coverValueSmooth[i-1]
+		local coverValueSmoothsI_r = aai_c_coverValueSmooth[i+1]
+		local coverInBoundsI = aai_c_coverInBounds[i]
+		for y=-steps,steps do
+			local j = y + stepsExt + 1
+			if coverInBoundsI[j] then
+				local dx = coverValueSmoothsI_r[j]-coverValueSmoothsI_l[j]
+				local dz = coverValueSmoothI[j+1]-coverValueSmoothI[j-1]
+				local lenSq = dx * dx + dz * dz
+				if lenSq > eps then
+					local m = 1.0/sqrt(lenSq)
+					dirXI[j], dirZI[j], hasDirI[j] = dx * m, dz * m, true
+				else
+					dirXI[j], dirZI[j], hasDirI[j] = 0.0, 0.0, false
+				end
+			end
+		end
+	end
+end
+
+---The sight-blocker cells the rays walk, and their summed-area table.
+---@param gridPos Position
+---@param stepsExt integer
+---@param precision number
+local function coverRayGrid(gridPos, stepsExt, precision)
+	raySize = stepsExt * precision * 2.0
+	rayGX = gridPos.x + (-raySize*0.5)
+	rayGZ = gridPos.z + (-raySize*0.5)
+	local dims = stepsExt*2
+	rayDims = dims
+	raySizeDiv = 1.0 / raySize * dims
+	local w = dims + 1
+	local sum, blocked = raySum, rayBlocked
+	for b = 0, dims do sum[b] = 0 end
+	local total = 0
+	for a = 1, dims do
+		local losI = aai_c_coverLOS[a]
+		local rowAcc = 0
+		local base, prev, cell = a * w, (a - 1) * w, (a - 1) * dims
+		sum[base] = 0
+		for b = 1, dims do
+			local bl = losI[b] == false
+			blocked[cell + b - 1] = bl
+			if bl then rowAcc = rowAcc + 1 end
+			sum[base + b] = sum[prev + b] + rowAcc
+		end
+		total = total + rowAcc
+	end
+	rayAny = total > 0
+end
+
+-- The scoring pass's inputs, set by RefreshCoverData.
+local sc = {}
+
+---Every scored cell's final value and exposure.
+-- The fighting value of the baked map's cells a search covers, read once per cell per search.
+local fightGen, fightSeen, fightVal = 0, {}, {}
+
+local function coverScore()
+	local params = sc.params
+	local steps, stepsExt = sc.steps, sc.stepsExt
+	local precision = params.precision
+	local baseValue, heightMod = params.baseValue, params.heightMod
+	local minHeight = sc.minHeight
+	local enemyDir = sc.enemyDir
+	local edx, edz = 0.0, 0.0
+	if enemyDir then edx, edz = enemyDir.x, enemyDir.z end
+	local target = sc.target
+	local tx, tz = 0.0, 0.0
+	if target then tx, tz = target.x, target.z end
+	local sqx, sqz = sc.squadX, sc.squadZ
+	local rampSpan = max(eps, params.movementDirectionRamp or 3.0)
+	local moveMod = params.movementDirectionMod
+	local simThr, simMod = params.directionSimilarityThreshold, params.directionSimilarityMod
+	local breakThr, breakMod = params.directionBreakThreshold, params.directionBreakMod
+	local breakOn = breakThr > -1.0
+	local breakDiv = -1.0 - breakThr
+	local towardsMult, towardsExp = params.directionTowardsEnemyMult, params.directionTowardsEnemyExponent
+	local towardsRest = 1.0 - towardsMult
+	local simMult, simExp = params.directionSimilarityMult, params.directionSimilarityExponent
+	local simRest = 1.0 - simMult
+	local noDirMult = params.coverNoDirectionMult
+	local terrainExponent, terrainMult = params.terrainExponent, params.terrainMult
+	local stayTime = sc.stayTime
+	local walkCost = sc.walkCost
+	local stayAnchored = stayTime and params.stayAnchored
+	local centreX, centreZ = aai_c_cellX[stepsExt + 1], aai_c_cellZ[stepsExt + 1]
+	local originMult = params.distanceFromOriginMult--[[@as number]]
+	local originOn = not stayTime and abs(originMult) > eps
+	local originPos = sc.originPos
+	local diameterDiv = sc.diameterDiv
+	local distanceMult, distanceExponent = params.distanceMult, params.distanceExponent
+	local friendlyCount, friendlyCrowdMod, gunCrowdMod = sc.friendlyCount, sc.friendlyCrowdMod, sc.gunCrowdMod
+	local friendlyCrowdFloor, friendlyCrowdMax = sc.friendlyCrowdFloor, sc.friendlyCrowdMax
+	local spreadOn, spreadWide, spreadTight = sc.spreadOn, sc.spreadWide, sc.spreadTight
+	local spreadWideMod, spreadGunMod = sc.spreadWideMod, sc.spreadGunMod
+	local friendlyAvoidSq, friendlyAvoidDiv = sc.friendlyAvoidSq, sc.friendlyAvoidDiv
+	local friendlyAvoidMod, friendlyAvoidModVehicle = params.friendlyAvoidMod, params.friendlyAvoidMod_Vehicle
+	local gunTeam, gunBonus, gunRadiusSq, gunCosArc = sc.gunTeam, sc.gunBonus, sc.gunRadiusSq, sc.gunCosArc
+	local friendlyGuns = nil
+	local enemyCount, nearCount = sc.enemyCount, sc.nearCount
+	local exposureReach, shotLattice = sc.exposureReach, sc.shotLattice
+	local takenHeavy, takenLight, facingMin = sc.takenHeavy, sc.takenLight, sc.facingMin
+	local boxFacing, objectFacing, exact = sc.boxFacing, sc.objectFacing, sc.exact
+	local enemyAvoidSq, enemyAvoidDiv = sc.enemyAvoidSq, sc.enemyAvoidDiv
+	local enemyAvoidMod, enemyAvoidModVehicle = params.enemyAvoidMod, params.enemyAvoidMod_Vehicle
+	local preferCloseRange = sc.preferCloseRange
+	local cqcMod = params.preferCQC_enemyPreferenceMod
+	local losMult = preferCloseRange and params.preferCQC_inLOS or params.inLOS
+	local noLosMult = preferCloseRange and params.preferCQC_noLOS or params.noLOS
+	-- With a line of sight worth no less than none, one clear line settles the cell's sight.
+	local losCountNeeded = losMult ~= 1.0
+	local anyLOSOnly = not losCountNeeded and not exposureReach and not shotLattice
+	local lastClear = 0
+	local mgarcLoss, gunAvoidLoss = sc.mgarcLoss, sc.gunAvoidLoss
+	local holdCtx, holdW, holdClumpSq, holdHere = sc.holdCtx, sc.holdW, sc.holdClumpSq, sc.holdHere
+	local keepInfo = sc.keepInfo
+	local fightW = sc.fightW
+	local fg = fightW and AAI_CoverMap_Var.grid
+	local fox, foz, fcell, fnx, fnz = 0.0, 0.0, 1.0, 0, 0
+	if fg then fox, foz, fcell, fnx, fnz = fg.ox, fg.oz, fg.cell, fg.nx, fg.nz else fightW = nil end
+	local impassMult = params.impass
+	local coverMaxDistSq = steps * steps + eps
+	local coverMaxDistDiv = 1/steps
+	local cellX, cellZ = aai_c_cellX, aai_c_cellZ
+	local probe = coverProbe
+	local CoverMapLine = shotLattice and AAI_CoverMap.Line
+
+	for x=-steps,steps do
+		local i = x + stepsExt + 1
+		local cx = cellX[i]
+		local coverHeightI = aai_c_coverHeight[i]
+		local coverTerrainValueI = aai_c_coverTerrainValue[i]
+		local dirXI, dirZI, hasDirI = aai_c_coverDirX[i], aai_c_coverDirZ[i], aai_c_coverHasDir[i]
+		local dirXI_l, dirZI_l = aai_c_coverDirX[i-1], aai_c_coverDirZ[i-1]
+		local dirXI_r, dirZI_r = aai_c_coverDirX[i+1], aai_c_coverDirZ[i+1]
+		local coverValueSmoothI = aai_c_coverValueSmooth[i]
+		local coverFinalValueI = aai_c_coverFinalValue[i]
+		local coverDirectionSimilarityI = aai_c_coverDirectionSimilarity[i]
+		local coverDirectionBreakModI = aai_c_coverDirectionBreakMod[i]
+		local coverImpassI = aai_c_coverImpass[i]
+		local coverInBoundsI = aai_c_coverInBounds[i]
+		local coverExposureI = aai_c_coverExposure[i]
+		local coverEntityMaxI = aai_c_coverEntityMax[i]
+		for y=-steps,steps do
+			local j = y + stepsExt + 1
+			if coverInBoundsI[j] then
+				local distSq = x * x + y * y
+				if distSq < coverMaxDistSq then
+					local cz = cellZ[j]
+					local cy = coverHeightI[j]
+
+					local objectCover = coverValueSmoothI[j]
+					local finalCoverValue = objectCover
+						+ baseValue
+						+ (cy - minHeight) * heightMod
+
+					if enemyDir then
+						-- Grown from nothing past the first cell: read at full strength on the squad's own
+						-- cell, its bearing came from where in that cell the members' average fell, and the
+						-- same spot scored anywhere from 0.46 to 1.04.
+						local mx, mz = cx - sqx, cz - sqz
+						local walked = sqrt(mx * mx + mz * mz)
+						local ramp = min(1.0, max(0.0, walked - precision) / rampSpan)
+						if ramp > 0.0 then
+							local directionSimilarity = min(0.6, (edx * mx + edz * mz) / walked) * 1.667
+							finalCoverValue = finalCoverValue + directionSimilarity * moveMod * ramp
+						end
+					end
+
+					local hasDir = hasDirI[j]
+					local dx, dz = dirXI[j], dirZI[j]
+					-- Read on the object boxes beside the cell where there are any (CoverBox_SearchFacing): the
+					-- engine's spots shelter on the object's far side from the threat, which the smoothed
+					-- field's gradient only approximates.
+					local bf = boxFacing and target and boxFacing(cx, cz, tx, tz)
+					if hasDir then
+						local skipSim = exact and bf
+						local similarity, breakVal = 1.0, 0.0
+						if not skipSim then
+							local s_l  = dx * dirXI_l[j  ] + dz * dirZI_l[j  ]
+							local s_tl = dx * dirXI_l[j-1] + dz * dirZI_l[j-1]
+							local s_t  = dx * dirXI  [j-1] + dz * dirZI  [j-1]
+							local s_tr = dx * dirXI_r[j-1] + dz * dirZI_r[j-1]
+							local s_r  = dx * dirXI_r[j  ] + dz * dirZI_r[j  ]
+							local s_br = dx * dirXI_r[j+1] + dz * dirZI_r[j+1]
+							local s_b  = dx * dirXI  [j+1] + dz * dirZI  [j+1]
+							local s_bl = dx * dirXI_l[j+1] + dz * dirZI_l[j+1]
+
+							similarity = min(1.0, max(0.0,
+								s_l * 0.15 +
+								s_t * 0.15 +
+								s_r * 0.15 +
+								s_b * 0.15 +
+								s_tl * 0.1 +
+								s_tr * 0.1 +
+								s_br * 0.1 +
+								s_bl * 0.1
+								-simThr) / (1.0 - simThr) * simMod)
+
+							if breakOn then
+								breakVal = min(1.0, (
+										min(0.0, s_l  - breakThr) / breakDiv * 0.15 +
+										min(0.0, s_t  - breakThr) / breakDiv * 0.15 +
+										min(0.0, s_r  - breakThr) / breakDiv * 0.15 +
+										min(0.0, s_b  - breakThr) / breakDiv * 0.15 +
+										min(0.0, s_tl - breakThr) / breakDiv * 0.1 +
+										min(0.0, s_tr - breakThr) / breakDiv * 0.1 +
+										min(0.0, s_br - breakThr) / breakDiv * 0.1 +
+										min(0.0, s_bl - breakThr) / breakDiv * 0.1
+									) * breakMod)
+							end
+						end
+						coverDirectionSimilarityI[j] = similarity
+						coverDirectionBreakModI[j] = breakVal
+
+						if objectFacing and bf then
+							local s = bf > 0.0 and bf ^ towardsExp or 0.0
+							finalCoverValue = (finalCoverValue - objectCover) * (noDirMult + (1.0 - noDirMult) * s)
+								+ objectCover * s
+						elseif enemyDir then
+							-- From the cell, not the grid centre: across a wide circle the two bearings
+							-- differ enough to put the two sides of a wall the wrong way round.
+							local facing = bf
+							if facing == nil then
+								local fx, fz = tx - cx, tz - cz
+								local d = sqrt(fx * fx + fz * fz)
+								if d < facingMinDist then facing = edx * dx + edz * dz else facing = (fx * dx + fz * dz) / d end
+							end
+							local f = max(0.0, facing) * towardsMult + towardsRest
+							if f < 0.0 then f = -abs(f)^towardsExp else f = f^towardsExp end
+							finalCoverValue = finalCoverValue * f
+						end
+
+						if not skipSim then
+							local directionSimilarity = min(1.0, similarity + breakVal)
+							local sm = directionSimilarity * simMult + simRest
+							if simExp ~= 1.0 then
+								if sm < 0.0 then sm = -abs(sm)^simExp else sm = sm^simExp end
+							end
+							finalCoverValue = finalCoverValue * sm
+						end
+					elseif enemyDir then
+						if bf and objectFacing then
+							local s = bf > 0.0 and bf ^ towardsExp or 0.0
+							finalCoverValue = (finalCoverValue - objectCover) * (noDirMult + (1.0 - noDirMult) * s)
+								+ objectCover * s
+						elseif bf then
+							local f = max(0.0, bf) * towardsMult + towardsRest
+							if f < 0.0 then f = -abs(f)^towardsExp else f = f^towardsExp end
+							finalCoverValue = finalCoverValue * f
+						else
+							finalCoverValue = finalCoverValue * noDirMult
+						end
+					end
+
+					-- Terrain cover is worth heavy 2.5 against light 1.5, so a linear term prefers green
+					-- by only 1.7x. An exponent widens that for callers that care; absent, nothing
+					-- changes.
+					local terrainValue = coverTerrainValueI[j]
+					if terrainExponent then terrainValue = terrainValue ^ terrainExponent end
+					finalCoverValue = finalCoverValue + terrainValue * terrainMult
+
+					if originOn then
+						probe.x, probe.y, probe.z = cx, cy, cz
+						local distFromOrigin = World_DistancePointToPoint(originPos, probe)
+						finalCoverValue = finalCoverValue * max(0.0, 1.0 - distFromOrigin * diameterDiv * originMult)
+					end
+
+					local crowd = 0.0
+					local spread = 0.0
+					local crowdMod = friendlyCrowdMod
+					if gunCrowdMod and friendlyCrowdMod > 0.0 and gunCrowdMod > friendlyCrowdMod and arcCount > 0
+							and friendlyCount > 0 then
+						crowdMod = friendlyCrowdMod + (gunCrowdMod - friendlyCrowdMod) * arcShareAt(cx, cz)
+					end
+					for k=1,friendlyCount do
+						local fx, fz = cx - friendly_x[k], cz - friendly_z[k]
+						local nearbySquadDistSq = fx * fx + fz * fz
+						if spreadOn and not friendly_vehicle[k] and nearbySquadDistSq < spreadWide * spreadWide then
+							local dist = sqrt(nearbySquadDistSq)
+							spread = spread + spreadWideMod * (1.0 - dist / spreadWide)
+							if arcCount > 0 and dist < spreadTight then spread = spread + spreadGunMod * (1.0 - dist / spreadTight) end
+						end
+						if nearbySquadDistSq < friendlyAvoidSq then
+							local dist = sqrt(nearbySquadDistSq)
+							local distMult = 1 - dist * friendlyAvoidDiv
+							if friendly_vehicle[k] then
+								finalCoverValue = finalCoverValue - friendlyAvoidModVehicle * distMult
+							else
+								finalCoverValue = finalCoverValue - friendlyAvoidMod * distMult
+								-- Flat inside a squad's own footprint: a friend on the cell and one
+								-- a stride away are the same crowd.
+								crowd = crowd + crowdMod * (1 - max(dist, friendlyCrowdFloor) * friendlyAvoidDiv)
+							end
+						end
+					end
+					-- Divided, not subtracted: a subtracted penalty large enough to matter clamps
+					-- crowded cells to zero, and they all tie there. Capped, so a crowded piece of
+					-- real cover still beats the open ground beside it.
+					if crowd > 0.0 then
+						finalCoverValue = finalCoverValue / (1.0 + min(crowd, friendlyCrowdMax))
+					end
+					-- The fight's spread on top: room to flank and to leave an arc, and out of a gun's splash.
+					if spread > 0.0 then finalCoverValue = finalCoverValue / (1.0 + spread) end
+					if gunTeam then
+						if not friendlyGuns then friendlyGuns = AAI_C.TeamAnchors(gunTeam).guns end
+						if AAI_C.GunListCovers(friendlyGuns, cx, cz, nil, nil, gunRadiusSq, gunCosArc) then
+							finalCoverValue = finalCoverValue + gunBonus
+						end
+					end
+
+					local inLOS = false
+					local exposure = 0.0
+					if enemyCount > 0 then
+						local losCount = 0
+						-- What the cell's cover lets through: terrain from any side, an object from the
+						-- side it faces, as AAI_C.CoverExchangeAt prices it.
+						local terrainTaken, objectTaken = 1.0, 1.0
+						if exposureReach then
+							local t, o = coverTerrainValueI[j], coverEntityMaxI[j]
+							terrainTaken = t >= 2.5 - eps and takenHeavy or t >= 1.5 - eps and takenLight or 1.0
+							objectTaken = o >= 2.5 - eps and takenHeavy or o >= 1.5 - eps and takenLight or 1.0
+						end
+						-- Only whether any near enemy sees the cell is read: the one that saw the last cell
+						-- is asked first, the rest in turn until one does.
+						if anyLOSOnly and nearCount > 0 then
+							local k0 = lastClear
+							if k0 > 0 and not coverRayBlocked(enemy_x[k0], enemy_z[k0], cx, cz) then
+								inLOS = true
+							else
+								for k=1,enemyCount do
+									if k ~= k0 and enemy_near[k] and not coverRayBlocked(enemy_x[k], enemy_z[k], cx, cz) then
+										inLOS = true
+										lastClear = k
+										break
+									end
+								end
+							end
+							if inLOS then losCount = 1 end
+						end
+						for k=1,enemyCount do
+							local nearbySquad_x, nearbySquad_z = enemy_x[k], enemy_z[k]
+							local ox, oz = cx - nearbySquad_x, cz - nearbySquad_z
+							local nearbySquadDistSq = ox * ox + oz * oz
+							local near = enemy_near[k]
+							local inReach = exposureReach and nearbySquadDistSq <= enemy_range[k] * enemy_range[k]
+							-- A line is walked only where its answer is read.
+							if not anyLOSOnly and (inReach or near and (losCountNeeded or not inLOS)) then
+								local clear = not coverRayBlocked(nearbySquad_x, nearbySquad_z, cx, cz)
+								if clear and CoverMapLine then
+									clear = CoverMapLine(nearbySquad_x, nearbySquad_z, cx, cz, false) ~= false
+								end
+								if clear and inReach then
+									local taken = terrainTaken
+									if objectTaken < taken then
+										local f = bf ~= nil and boxFacing and boxFacing(cx, cz, nearbySquad_x, nearbySquad_z) or nil
+										if f ~= nil then
+											if f >= facingMin then taken = objectTaken end
+										elseif hasDir then
+											local d = sqrt(nearbySquadDistSq)
+											if d > eps and ((nearbySquad_x - cx) * dx + (nearbySquad_z - cz) * dz) / d >= facingMin then
+												taken = objectTaken
+											end
+										end
+									end
+									exposure = exposure + taken
+								end
+								if clear and near then
+									inLOS = true
+									losCount = losCount + 1
+								end
+							end
+							if near and nearbySquadDistSq < enemyAvoidSq then
+								local distMult = 1 - sqrt(nearbySquadDistSq) * enemyAvoidDiv
+								if enemy_vehicle[k] then
+									finalCoverValue = finalCoverValue - enemyAvoidModVehicle * distMult
+								elseif preferCloseRange then
+									finalCoverValue = finalCoverValue + cqcMod
+								else
+									finalCoverValue = finalCoverValue - enemyAvoidMod * distMult
+								end
+							end
+						end
+						exposure = exposure / enemyCount
+						if inLOS then
+							local losModPercent = losCount / nearCount
+							finalCoverValue = finalCoverValue * (losMult + (1.0 - losMult) * (1.0 - losModPercent))
+						end
+					end
+					-- In a gun's arc, or crossing one to get there: the walk is sampled at its quarter
+					-- points from the squad, so a squad already under the arc prefers the nearest way out.
+					if arcCount > 0 then
+						local share = arcShareAt(cx, cz)
+						if share < 1.0 then
+							local wx, wz = cx - sqx, cz - sqz
+							local walk = (arcShareAt(sqx + wx * 0.25, sqz + wz * 0.25)
+								+ arcShareAt(sqx + wx * 0.5, sqz + wz * 0.5)
+								+ arcShareAt(sqx + wx * 0.75, sqz + wz * 0.75)) / 3.0
+							if walk > share then share = walk end
+						end
+						if holdCtx and share > 0.0 then
+							local cv = max(coverTerrainValueI[j], coverEntityMaxI[j])
+							local level = cv >= 2.5 - eps and 2 or cv >= 1.5 - eps and 1 or 0
+							local crowdN = 0
+							for k = 1, friendlyCount do
+								if not friendly_vehicle[k]
+										and (cx - friendly_x[k]) * (cx - friendly_x[k]) + (cz - friendly_z[k]) * (cz - friendly_z[k]) < holdClumpSq then
+									crowdN = crowdN + 1
+								end
+							end
+							local hold = holdCtx + AAI_C.ArcHoldCover(level) - crowdN * holdW.crowd
+							-- Held as far as the squad already stands in the arc: one outside is not walked
+							-- into the ground the gun is suppressing, however good the cover there.
+							share = share * (1.0 - max(0.0, min(1.0, hold / holdW.soft)) * holdHere)
+						end
+						finalCoverValue = finalCoverValue * (1.0 - mgarcLoss * share)
+					end
+					-- Inside a gun the team is keeping clear of, or crossing its reach to get there.
+					if avoidCount > 0 then
+						local share = avoidShareAt(cx, cz)
+						if share < 1.0 then
+							local wx, wz = cx - sqx, cz - sqz
+							local walk = (avoidShareAt(sqx + wx * 0.25, sqz + wz * 0.25)
+								+ avoidShareAt(sqx + wx * 0.5, sqz + wz * 0.5)
+								+ avoidShareAt(sqx + wx * 0.75, sqz + wz * 0.75)) / 3.0
+							if walk > share then share = walk end
+						end
+						finalCoverValue = finalCoverValue * (1.0 - gunAvoidLoss * share)
+					end
+					if keepInfo then
+						finalCoverValue = finalCoverValue * AAI_Backoff.KeepWalk(keepInfo, sqx, sqz, cx, cz)
+					end
+					if fightW then
+						local fx, fz = floor((cx - fox) / fcell), floor((cz - foz) / fcell)
+						if fx >= 0 and fz >= 0 and fx < fnx and fz < fnz then
+							local k = fx * fnz + fz
+							local f
+							if fightSeen[k] == fightGen then
+								f = fightVal[k]
+							else
+								f = AAI_CoverMap.FightFactor(k, cx, cz, tx, tz, fightW)
+								fightSeen[k], fightVal[k] = fightGen, f
+							end
+							finalCoverValue = finalCoverValue * f
+						end
+					end
+					coverExposureI[j] = exposure
+					if not inLOS then
+						finalCoverValue = finalCoverValue * noLosMult
+					end
+
+					if not coverImpassI[j] then
+						finalCoverValue = finalCoverValue * impassMult
+					end
+
+					if stayTime then
+						-- The share of the stay spent in cover once the walk there is paid for.
+						local wx, wz = cx - sqx, cz - sqz
+						if stayAnchored then wx, wz = cx - centreX, cz - centreZ end
+						local walked = sqrt(wx * wx + wz * wz)
+						coverFinalValueI[j] = max(0.0, finalCoverValue * stayTime / (stayTime + walked * walkCost))
+					else
+						local dm = 1.0 - sqrt(distSq)*coverMaxDistDiv * distanceMult
+						if distanceExponent ~= 1.0 then
+							if dm < 0.0 then dm = -abs(dm)^distanceExponent else dm = dm^distanceExponent end
+						end
+						coverFinalValueI[j] = max(0.0, finalCoverValue * dm)
+					end
+					for b = 1, barCount do
+						if (cx - bar_x[b]) ^ 2 + (cz - bar_z[b]) ^ 2 < bar_r[b] * bar_r[b] then
+							coverFinalValueI[j] = -1.0
+							break
+						end
+					end
+				else
+					coverExposureI[j] = 0.0
+				end
+			end
+		end
+	end
+end
+
+--#region Spot search
+
+-- CoverSearch_Spots: the search scores the places a squad can stand rather than a grid -- the cover spots of the
+-- objects in reach (AAI_CoverMap.Spots), the baked map's terrain cover cells, its centre, the squad's own spot and
+-- two rings of open ground -- on a cell's terms, each read exactly: its object cover on the boxes, its side of that
+-- cover against every shooter by the threat each is, its sight on the sight boxes. The rays are walked only for the
+-- candidates whose score without them could still win (sp.best).
+
+---Whether a search on these params reads spots: CoverSearch_Spots, a set that does not need the grid itself (the
+---approach's route, the wire and sandbag placements), and a box pass in.
+---@param params AAI_C_CoverDataRefreshParams
+---@return boolean
+function sp.wanted(params)
+	return AAI_Personality.CoverSearch_Spots == true and not params.grid and AAI_CoverMap ~= nil
+		and AAI_CoverMap_Var.box ~= nil and AAI_CoverMap_Var.grid ~= nil
+end
+
+---In bounds, terrain cover and height at a point. A static one (a spot, a lattice cell) is cached: whether it is in
+---bounds for the match, its terrain and height for coverGridMaxAge, as the grid's cells are.
+---@param x number
+---@param z number
+---@param static boolean
+---@param now number
+---@return boolean inBounds
+---@return number terrain
+---@return number height
+function sp.ground(x, z, static, now)
+	local probe = coverProbe
+	if not static then
+		probe.x, probe.y, probe.z = x, 0.0, z
+		if not World_PosInBounds(probe) then return false, 0.0, 0.0 end
+		local h = World_GetHeightAt(x, z)
+		probe.y = h
+		return true, TEUtils.GetCoverValue(Terrain_GetCoverType_AsString(probe)), h
+	end
+	local key = floor(x * 10.0 + 0.5) * 100003 + floor(z * 10.0 + 0.5)
+	local inb = sp.inb[key]
+	if inb == nil then
+		probe.x, probe.y, probe.z = x, 0.0, z
+		inb = World_PosInBounds(probe) or false
+		sp.inb[key] = inb
+	end
+	if not inb then return false, 0.0, 0.0 end
+	local t = sp.t[key]
+	if not t or now - t > coverGridMaxAge then
+		local h = World_GetHeightAt(x, z)
+		probe.x, probe.y, probe.z = x, h, z
+		sp.tv[key], sp.hv[key], sp.t[key] = TEUtils.GetCoverValue(Terrain_GetCoverType_AsString(probe)), h, now
+	end
+	return true, sp.tv[key], sp.hv[key]
+end
+
+---The shooters a candidate's side is read against: enemies within CoverMove_ShooterReach of the centre that the
+---player sees or that hit the squad inside Cover_ThreatWindow, nearest first, at most CoverMove_MaxShooters, each
+---weighted by the damage it deals the squad from where it stands (AAI_DPS, CoverMove_RangeFloor on top; alike
+---without a trusted table); and the search's threat, at their mean weight -- or, with `share`, at that share of the
+---whole weight (a line's slot is read against the body the line is formed against, not whoever stands near it).
+---@param squad Squad
+---@param player Player
+---@param centre Position
+---@param target Position?
+---@param share number? the threat's share of the side read, 0..1
+function sp.shooters(squad, player, centre, target, share)
+	local P = AAI_Personality
+	local sg = SGroup_CreateIfNotFound("aai_c_spot_shooters")
+	local hit = SGroup_CreateIfNotFound("aai_c_spot_hit")
+	SGroup_Clear(sg)
+	SGroup_Clear(hit)
+	World_GetSquadsNearPoint(player, sg, centre, P.CoverMove_ShooterReach, OT_Enemy)
+	Squad_GetLastAttackers(squad, hit, P.Cover_ThreatWindow)
+	local sx, sz, sd, sq, sw = sp.sx, sp.sz, sp.sd, sp.sq, sp.sw
+	local n, maxN = 0, P.CoverMove_MaxShooters
+	for i = 1, SGroup_CountSpawned(sg) do
+		local e = SGroup_GetSpawnedSquadAt(sg, i)
+		if not Squad_IsRetreating(e) and (SGroup_ContainsSquad(hit, Squad_GetID(e), false) or Player_CanSeeSquad(player, e, false)) then
+			local p = Squad_GetPosition(e)
+			local d = (p.x - centre.x) ^ 2 + (p.z - centre.z) ^ 2
+			-- Insertion into the nearest maxN, in the group's own order on ties, as AAI_C.CoverShooters.
+			local at = n + 1
+			while at > 1 and sd[at - 1] > d do at = at - 1 end
+			if at <= maxN then
+				for k = min(n, maxN - 1), at, -1 do
+					sx[k + 1], sz[k + 1], sd[k + 1], sq[k + 1] = sx[k], sz[k], sd[k], sq[k]
+				end
+				sx[at], sz[at], sd[at], sq[at] = p.x, p.z, d, e
+				if n < maxN then n = n + 1 end
+			end
+		end
+	end
+	local me = nil
+	if n > 0 and AAI_DPS and AAI_DPS.Trusted() then
+		me = AAI_DPS.Side(squad, BP_GetName(Squad_GetBlueprint(squad)))
+		if me then me.cover, me.moving = 0, false end
+	end
+	local sum, known = 0.0, 0
+	for k = 1, n do
+		local w = nil
+		if me then
+			local e = sq[k]
+			local them = AAI_DPS.Side(e, BP_GetName(Squad_GetBlueprint(e)))
+			if them then
+				them.cover, them.moving = 0, false
+				w = AAI_DPS.Damage(them, me, sqrt(sd[k])) + P.CoverMove_RangeFloor
+				sum, known = sum + w, known + 1
+			end
+		end
+		sw[k] = w or false
+		sq[k] = nil
+	end
+	local mean = known > 0 and sum / known or 1.0
+	sum = 0.0
+	for k = 1, n do
+		if not sw[k] then sw[k] = mean end
+		sum = sum + sw[k]
+	end
+	if target then
+		local w = mean
+		if share and share > 0.0 then
+			w = n > 0 and sum * min(share, 0.95) / (1.0 - min(share, 0.95)) or mean
+		end
+		n = n + 1
+		sx[n], sz[n], sw[n] = target.x, target.z, w
+		sum = sum + w
+	end
+	sp.sn, sp.swSum = n, max(eps, sum)
+end
+
+---The side of the object cover at a point against the shooters: AAI_CoverMap.BoxFacing against each, by its
+---weight (AAI_CoverMap.BoxFacingMean). Nil with no cover box beside the point, or no shooter.
+---@param x number
+---@param z number
+---@return number?
+function sp.facing(x, z)
+	if sp.sn == 0 then return nil end
+	return AAI_CoverMap.BoxFacingMean(x, z, sp.sx, sp.sz, sp.sw, sp.sn, sp.swSum)
+end
+
+---A candidate's score short of its sight lines and its walk's exposure (sp.final adds those): coverScore's terms at
+---one point. sp.stat holds it at the most those two could make it, the bound sp.best walks down; -1 in a barrage.
+---@param c integer
+function sp.score(c)
+	local params = sc.params
+	local P = AAI_Personality
+	local x, z, h = sp.x[c], sp.z[c], sp.h[c]
+	local cnt, total, best, impass = AAI_CoverMap.BoxCell(x, z, P.CoverBox_ObjectReach)
+	cnt = cnt or 0
+	sp.obj[c] = best
+	local layer = sp.layer
+	local objectCover = not layer and cnt > 0 and total / cnt * params.totalCoverMult + best * params.maxCoverMult or 0.0
+	-- The frontage term (or the layer's cover, with CoverBox_Layer) is read later and only where it can matter
+	-- (sp.front): every step below is affine in it, so its worth at the end is `slope` times its share, the slope
+	-- carried through each factor.
+	local slope = 0.0
+	if not layer and cnt > 0 and sp.sn > 0 then slope = best * P.CoverBox_FrontageMult end
+	local final = objectCover + params.baseValue + (h - sc.minHeight) * params.heightMod
+	local sqx, sqz = sc.squadX, sc.squadZ
+	local enemyDir = sc.enemyDir
+	if enemyDir then
+		local mx, mz = x - sqx, z - sqz
+		local walked = sqrt(mx * mx + mz * mz)
+		local ramp = min(1.0, max(0.0, walked - params.precision) / max(eps, params.movementDirectionRamp or 3.0))
+		if ramp > 0.0 then
+			local similarity = min(0.6, (enemyDir.x * mx + enemyDir.z * mz) / walked) * 1.667
+			final = final + similarity * params.movementDirectionMod * ramp
+		end
+	end
+	local noDirMult = params.coverNoDirectionMult
+	local s = not layer and sp.facing(x, z) or nil
+	if layer then
+		-- Open ground plus the layer's share of full cover: the rest of the place's worth scales from
+		-- coverNoDirectionMult up by the share, as CoverBox_ObjectFacing scales it by the facing. A place no cover box
+		-- reaches (spots always stand at one) is open ground, its share 0, and needs no read.
+		if sp.kind[c] == 1 or AAI_CoverMap.LayerNear(x, z) then slope = final * (1.0 - noDirMult) + sp.layerFull end
+		final = final * noDirMult
+	elseif s ~= nil then
+		local towardsExp = params.directionTowardsEnemyExponent
+		if P.CoverBox_ObjectFacing then
+			local sv = s > 0.0 and s ^ towardsExp or 0.0
+			final = (final - objectCover) * (noDirMult + (1.0 - noDirMult) * sv) + objectCover * sv
+			slope = slope * sv
+		else
+			local towardsMult = params.directionTowardsEnemyMult
+			local f = max(0.0, s) * towardsMult + 1.0 - towardsMult
+			if f < 0.0 then f = -abs(f) ^ towardsExp else f = f ^ towardsExp end
+			final, slope = final * f, slope * f
+		end
+	elseif enemyDir then
+		final, slope = final * noDirMult, slope * noDirMult
+	end
+	local terrainValue = sp.ter[c]
+	if params.terrainExponent then terrainValue = terrainValue ^ params.terrainExponent end
+	final = final + terrainValue * params.terrainMult
+	if sc.originOn then
+		local o = sc.originPos
+		local d = sqrt((x - o.x) ^ 2 + (h - o.y) ^ 2 + (z - o.z) ^ 2)
+		local k = max(0.0, 1.0 - d * sc.diameterDiv * params.distanceFromOriginMult)
+		final, slope = final * k, slope * k
+	end
+	local friendlyCount = sc.friendlyCount
+	local friendlyCrowdMod, gunCrowdMod = sc.friendlyCrowdMod, sc.gunCrowdMod
+	local crowdMod = friendlyCrowdMod
+	if gunCrowdMod and friendlyCrowdMod > 0.0 and gunCrowdMod > friendlyCrowdMod and arcCount > 0 and friendlyCount > 0 then
+		crowdMod = friendlyCrowdMod + (gunCrowdMod - friendlyCrowdMod) * arcShareAt(x, z)
+	end
+	local spreadOn, spreadWide, spreadTight = sc.spreadOn, sc.spreadWide, sc.spreadTight
+	local crowd, spread = 0.0, 0.0
+	for k = 1, friendlyCount do
+		local fx, fz = x - friendly_x[k], z - friendly_z[k]
+		local dSq = fx * fx + fz * fz
+		if spreadOn and not friendly_vehicle[k] and dSq < spreadWide * spreadWide then
+			local dist = sqrt(dSq)
+			spread = spread + sc.spreadWideMod * (1.0 - dist / spreadWide)
+			if arcCount > 0 and dist < spreadTight then spread = spread + sc.spreadGunMod * (1.0 - dist / spreadTight) end
+		end
+		if dSq < sc.friendlyAvoidSq then
+			local dist = sqrt(dSq)
+			local distMult = 1 - dist * sc.friendlyAvoidDiv
+			if friendly_vehicle[k] then
+				final = final - params.friendlyAvoidMod_Vehicle * distMult
+			else
+				final = final - params.friendlyAvoidMod * distMult
+				crowd = crowd + crowdMod * (1 - max(dist, sc.friendlyCrowdFloor) * sc.friendlyAvoidDiv)
+			end
+		end
+	end
+	if crowd > 0.0 then
+		local k = 1.0 + min(crowd, sc.friendlyCrowdMax)
+		final, slope = final / k, slope / k
+	end
+	if spread > 0.0 then final, slope = final / (1.0 + spread), slope / (1.0 + spread) end
+	if sc.gunTeam then
+		if not sp.guns then sp.guns = AAI_C.TeamAnchors(sc.gunTeam).guns end
+		if AAI_C.GunListCovers(sp.guns, x, z, nil, nil, sc.gunRadiusSq, sc.gunCosArc) then final = final + sc.gunBonus end
+	end
+	local enemyAvoidSq = sc.enemyAvoidSq
+	for k = 1, sc.enemyCount do
+		if enemy_near[k] then
+			local ox, oz = x - enemy_x[k], z - enemy_z[k]
+			local dSq = ox * ox + oz * oz
+			if dSq < enemyAvoidSq then
+				local distMult = 1 - sqrt(dSq) * sc.enemyAvoidDiv
+				if enemy_vehicle[k] then
+					final = final - params.enemyAvoidMod_Vehicle * distMult
+				elseif sc.preferCloseRange then
+					final = final + params.preferCQC_enemyPreferenceMod
+				else
+					final = final - params.enemyAvoidMod * distMult
+				end
+			end
+		end
+	end
+	if arcCount > 0 then
+		local share = arcShareAt(x, z)
+		if share < 1.0 then
+			local wx, wz = x - sqx, z - sqz
+			local walk = (arcShareAt(sqx + wx * 0.25, sqz + wz * 0.25)
+				+ arcShareAt(sqx + wx * 0.5, sqz + wz * 0.5)
+				+ arcShareAt(sqx + wx * 0.75, sqz + wz * 0.75)) / 3.0
+			if walk > share then share = walk end
+		end
+		local holdCtx = sc.holdCtx
+		if holdCtx and share > 0.0 then
+			local cv = max(sp.ter[c], best)
+			local level = cv >= 2.5 - eps and 2 or cv >= 1.5 - eps and 1 or 0
+			local crowdN = 0
+			for k = 1, friendlyCount do
+				if not friendly_vehicle[k] and (x - friendly_x[k]) ^ 2 + (z - friendly_z[k]) ^ 2 < sc.holdClumpSq then
+					crowdN = crowdN + 1
+				end
+			end
+			local hold = holdCtx + AAI_C.ArcHoldCover(level) - crowdN * sc.holdW.crowd
+			share = share * (1.0 - max(0.0, min(1.0, hold / sc.holdW.soft)) * sc.holdHere)
+		end
+		final, slope = final * (1.0 - sc.mgarcLoss * share), slope * (1.0 - sc.mgarcLoss * share)
+	end
+	if avoidCount > 0 then
+		local share = avoidShareAt(x, z)
+		if share < 1.0 then
+			local wx, wz = x - sqx, z - sqz
+			local walk = (avoidShareAt(sqx + wx * 0.25, sqz + wz * 0.25)
+				+ avoidShareAt(sqx + wx * 0.5, sqz + wz * 0.5)
+				+ avoidShareAt(sqx + wx * 0.75, sqz + wz * 0.75)) / 3.0
+			if walk > share then share = walk end
+		end
+		final, slope = final * (1.0 - sc.gunAvoidLoss * share), slope * (1.0 - sc.gunAvoidLoss * share)
+	end
+	if sc.keepInfo then
+		local k = AAI_Backoff.KeepWalk(sc.keepInfo, sqx, sqz, x, z)
+		final, slope = final * k, slope * k
+	end
+	local fightW = sc.fightW
+	if fightW and P.Strongpoint_Spots then
+		local k = sp.fight(x, z, fightW) or 1.0
+		final, slope = final * k, slope * k
+	elseif fightW then
+		local fg = AAI_CoverMap_Var.grid--[[@as table]]
+		local fx, fz = floor((x - fg.ox) / fg.cell), floor((z - fg.oz) / fg.cell)
+		if fx >= 0 and fz >= 0 and fx < fg.nx and fz < fg.nz then
+			local k = fx * fg.nz + fz
+			local f
+			if fightSeen[k] == fightGen then
+				f = fightVal[k]
+			else
+				f = AAI_CoverMap.FightFactor(k, x, z, sc.target.x, sc.target.z, fightW)
+				fightSeen[k], fightVal[k] = fightGen, f
+			end
+			final, slope = final * f, slope * f
+		end
+	end
+	if impass then final, slope = final * params.impass, slope * params.impass end
+	-- A line member: what its lanes open of the approach fan that the line's other members' leave shut.
+	if sp.setOn then
+		local lanes = sp.lanes
+		if AAI_CoverMap.LaneShares(x, z, lanes) then
+			local setW, setL, gain = sp.setW, sp.setL, 0.0
+			for b = 1, 16 do
+				local w = setW[b]
+				if w > 0.0 then
+					local open = lanes[b] - setL[b]
+					if open > 0.0 then gain = gain + w * open end
+				end
+			end
+			local k = math.exp(P.Strongpoint_SetWeight * gain / sp.setWSum)
+			final, slope = final * k, slope * k
+		end
+	end
+	if sp.range then
+		local probe = coverProbe
+		probe.x, probe.y, probe.z = x, h, z
+		local k = AAI_C.CoverRangeCharge(sp.range, probe)
+		final, slope = final * k, slope * k
+	end
+	sp.base[c], sp.slope[c] = final, slope
+	local dist
+	if sc.stayTime then
+		-- With the order slid along the face the walk is to where the squad is sent, not to the spot.
+		local tx, tz = x, z
+		if sp.box[c] > 0 and P.CoverSearch_SpotFitSpacing > 0.0 then tx, tz = sp.settleXZ(c) end
+		local wx, wz = tx - sc.walkFromX, tz - sc.walkFromZ
+		local walked = sqrt(wx * wx + wz * wz)
+		sp.walk[c] = walked
+		dist = sc.stayTime / (sc.stayTime + walked * min(sc.walkCost0, sc.walkCost1))
+		-- The bound takes the whole walk in sight, where it fires the most and loses the least.
+		if sc.fireT > 0.0 and walked >= 1.0 then
+			dist = dist * math.exp(-(walked * sc.walkCost0 * (1.0 - sc.walkFire) + sc.settle) / sc.fireT)
+		end
+	else
+		local dm = 1.0 - sqrt((x - sc.centreX) ^ 2 + (z - sc.centreZ) ^ 2) / sc.radius * params.distanceMult
+		local distanceExponent = params.distanceExponent
+		if distanceExponent ~= 1.0 then
+			if dm < 0.0 then dm = -abs(dm) ^ distanceExponent else dm = dm ^ distanceExponent end
+		end
+		dist = dm
+	end
+	sp.dist[c] = dist
+	-- Bounded with the frontage at either end of its range (it lies in [0, 1]).
+	local stat = max(0.0, max(final * dist, (final + slope) * dist) * sp.losBound)
+	for b = 1, barCount do
+		if (x - bar_x[b]) ^ 2 + (z - bar_z[b]) ^ 2 < bar_r[b] * bar_r[b] then
+			stat = -1.0
+			break
+		end
+	end
+	sp.stat[c] = stat
+	sp.val[c], sp.sight[c] = nil, nil
+end
+
+---What fighting from a point is worth against the shooters (Strongpoint_Spots): AAI_CoverMap.FightU against each, by
+---its weight, held within Strongpoint_Cap and exponentiated as AAI_CoverMap.FightFactor is. Nil where nothing is
+---baked for the point.
+---@param x number
+---@param z number
+---@param w { lane: number, shut: number, approach: number, cover: number }
+---@return number?
+function sp.fight(x, z, w)
+	local sum, wSum = 0.0, 0.0
+	local sx, sz, sw = sp.sx, sp.sz, sp.sw
+	for k = 1, sp.sn do
+		local u = AAI_CoverMap.FightU(x, z, sx[k], sz[k], w)
+		if u then sum, wSum = sum + sw[k] * u, wSum + sw[k] end
+	end
+	if wSum <= 0.0 then return nil end
+	local cap = AAI_Personality.Strongpoint_Cap
+	return math.exp(max(-cap, min(cap, sum / wSum)))
+end
+
+---What a candidate's sight does to its score, on the sight boxes (AAI_CoverMap.Line): inLOS by the share of the
+---near enemies that see it, noLOS where none does, as coverScore reads it on the grid's sight cells.
+---@param c integer
+---@return number
+function sp.sightOf(c)
+	local f = sp.sight[c]
+	if not f then
+		f = sp.readSight(c)
+		sp.sight[c] = f
+	end
+	return f
+end
+
+---sp.sightOf's read.
+---@param c integer
+---@return number
+function sp.readSight(c)
+	local params = sc.params
+	local pcr = sc.preferCloseRange
+	local losMult = (pcr and params.preferCQC_inLOS or params.inLOS)--[[@as number]]
+	local noLosMult = (pcr and params.preferCQC_noLOS or params.noLOS)--[[@as number]]
+	local nearCount, enemyCount = sc.nearCount, sc.enemyCount
+	-- The share of the squad that can fire from the spot (sp.final's stay): the most of its line a near enemy has a
+	-- shot to, read where shots are; 1 with no near enemy or without shot lines.
+	sp.reach[c] = 1.0
+	if nearCount == 0 then return noLosMult end
+	local x, z = sp.x[c], sp.z[c]
+	local Line = AAI_CoverMap.Line
+	local shot = sc.shotLattice
+	local anyOnly = losMult == 1.0 and not shot
+	local k0 = sp.lastClear
+	if anyOnly and k0 > 0 and k0 <= enemyCount and enemy_near[k0] and Line(enemy_x[k0], enemy_z[k0], x, z, true) ~= false then
+		return 1.0
+	end
+	local count, reach = 0, 0.0
+	for k = 1, enemyCount do
+		if enemy_near[k] and (not anyOnly or k ~= k0) then
+			local clear = Line(enemy_x[k], enemy_z[k], x, z, true) ~= false
+			if clear and shot then
+				local los = AAI_CoverMap.ShotShare(enemy_x[k], enemy_z[k], x, z, AAI_Personality.CoverMove_ShotHalfWidth)
+				if los > reach then reach = los end
+				clear = los > 0.0
+			end
+			if clear then
+				if anyOnly then
+					sp.lastClear = k
+					return 1.0
+				end
+				count = count + 1
+			end
+		end
+	end
+	if shot then sp.reach[c] = reach end
+	if count == 0 then return noLosMult end
+	return losMult + (1.0 - losMult) * (1.0 - count / nearCount)
+end
+
+---The walk to a candidate round what infantry cannot vault (AAI_CoverMap.WalkPath), its length replacing the straight
+---line's in sp.walk: the share of it the shooters see, by their weights -- the sight lines to its quarter points by
+---length, 1 with no shooter to read, as the stay's walk was priced before, 0 under a metre -- and the more fire it takes
+---for passing nearer the enemy than either end (AAI_C.CoverWalkDanger, on the search's range read).
+---@param c integer
+---@return number seen
+---@return number danger
+function sp.walkSeen(c)
+	if sp.walk[c] < 1.0 then return 0.0, 1.0 end
+	local ax, az = sc.walkFromX, sc.walkFromZ
+	local tx, tz = sp.x[c], sp.z[c]
+	if sp.box[c] > 0 and AAI_Personality.CoverSearch_SpotFitSpacing > 0.0 then tx, tz = sp.settleXZ(c) end
+	local xs, zs = sp.wx, sp.wz
+	local m, len = AAI_CoverMap.WalkPath(ax, az, tx, tz, xs, zs)
+	sp.walk[c] = len
+	local r = sp.range
+	local danger = 1.0
+	if r then
+		local near = nil
+		for q = 2, m do
+			local dx, dz = xs[q] - xs[q - 1], zs[q] - zs[q - 1]
+			local ll = dx * dx + dz * dz
+			local t = ll > 1e-9 and max(0.0, min(1.0, ((r.x - xs[q - 1]) * dx + (r.z - zs[q - 1]) * dz) / ll)) or 0.0
+			local d = sqrt((xs[q - 1] + dx * t - r.x) ^ 2 + (zs[q - 1] + dz * t - r.z) ^ 2)
+			if not near or d < near then near = d end
+		end
+		danger = AAI_C.CoverWalkDanger(r, ax, az, tx, tz, near)
+	end
+	local n = sp.sn
+	if n == 0 then return 1.0, danger end
+	local Line = AAI_CoverMap.Line
+	local sx, sz, sw = sp.sx, sp.sz, sp.sw
+	local seen = 0.0
+	local q, acc = 2, 0.0
+	local leg = sqrt((xs[2] - xs[1]) ^ 2 + (zs[2] - zs[1]) ^ 2)
+	for k = 1, 3 do
+		local at = len * k * 0.25
+		while q < m and acc + leg < at do
+			acc, q = acc + leg, q + 1
+			leg = sqrt((xs[q] - xs[q - 1]) ^ 2 + (zs[q] - zs[q - 1]) ^ 2)
+		end
+		local t = leg > 1e-9 and (at - acc) / leg or 0.0
+		local px, pz = xs[q - 1] + (xs[q] - xs[q - 1]) * t, zs[q - 1] + (zs[q] - zs[q - 1]) * t
+		for j = 1, n do
+			if Line(sx[j], sz[j], px, pz, true) ~= false then seen = seen + sw[j] end
+		end
+	end
+	return seen / (3.0 * sp.swSum), danger
+end
+
+---A candidate's whole score: sp.score's with its sight and, under a stay, the walk round what infantry cannot vault
+---(sp.walkSeen) priced by how much of it the shooters see and how near it comes to the enemy -- a second walking in
+---their sight costs walkExposure seconds of the stay, one out of it one -- and, with shooters, by the fire it gives
+---up walking, settling and staying where less of the squad can shoot or its range leaves it less (CoverMove_FireTime,
+---as AAI_C.CoverMoveGain).
+---@param c integer
+---@return number
+function sp.final(c)
+	local v = sp.val[c]
+	if v then return v end
+	sp.front(c)
+	if sp.stat[c] < 0.0 then
+		v = -1.0
+	elseif sp.base[c] <= 0.0 then
+		v = 0.0
+	else
+		local f = sp.base[c] * sp.sightOf(c)
+		if sc.stayTime then
+			local seen, danger = sp.walkSeen(c)
+			local walked = sp.walk[c]
+			f = f * sc.stayTime / (sc.stayTime + walked * (sc.walkCost0 + (sc.walkCost1 - sc.walkCost0) * seen * danger))
+			-- The fire given up: the walk fires only where the shooters see it, the settle not at all, and the stay only
+			-- with the share of the squad that has a shot from the spot, at the share of its fire the range there leaves.
+			if sc.fireT > 0.0 then
+				local keep = AAI_C.CoverRangeFire(sp.range, sc.walkFromX, sc.walkFromZ, sp.x[c], sp.z[c])
+				local lost = sc.stayTime * (1.0 - (sp.reach[c] or 1.0) * keep)
+				if walked >= 1.0 then lost = lost + walked * sc.walkCost0 * (1.0 - sc.walkFire * seen) + sc.settle end
+				f = f * math.exp(-lost / sc.fireT)
+			end
+		else
+			f = f * sp.dist[c]
+		end
+		v = max(0.0, f)
+	end
+	sp.val[c] = v
+	return v
+end
+
+---Adds candidate c's frontage term to its score, once (sp.score left its slope): the share of the squad's line at
+---the place it is sent (sp.settleXZ) that the object cover shelters (AAI_CoverMap.BoxFrontageMean), against the
+---search's target or, without one, the way the squad walks.
+---@param c integer
+function sp.front(c)
+	local slope = sp.slope[c]
+	if slope == 0.0 then return end
+	sp.slope[c] = 0.0
+	local ox, oz = sp.settleXZ(c)
+	if sp.layer then
+		-- The layer's share of full cover for the squad sent there: the damage it takes against the shooters, as a
+		-- share of what full heavy cover saves. A shooter counts by the share of the squad's line it has a shot to
+		-- (AAI_CoverMap.ShotShare): the cover is read against the rest (none, or all in full, read as before).
+		local sx, sz, sw, sn, swSum, reweighed = sp.sx, sp.sz, sp.sw, sp.sn, sp.swSum, false
+		if AAI_Personality.CoverMove_ShotLines and sn > 1 then
+			local vw = sp.vw
+			local half = AAI_Personality.CoverMove_ShotHalfWidth
+			local m, wSum, full = 0, 0.0, true
+			for k = 1, sn do
+				local los = AAI_CoverMap.ShotShare(sx[k], sz[k], ox, oz, half)
+				vw[k] = 0.0
+				if los > 0.0 then
+					m = m + 1
+					vw[k] = sw[k] * los
+					wSum = wSum + sw[k] * los
+				end
+				if los < 1.0 then full = false end
+			end
+			if m > 0 and not full then sw, swSum, reweighed = vw, wSum, true end
+		end
+		local t = AAI_CoverMap.LayerTaken(ox, oz, sx, sz, sw, sn, swSum, sp.men, true, reweighed)
+		if t then
+			local heavy = AAI_Personality.CoverMove_TakenHeavy
+			sp.base[c] = sp.base[c] + slope * max(0.0, min(1.0, (1.0 - t) / max(eps, 1.0 - heavy)))
+		end
+		return
+	end
+	local fx, fz = sp.faceX, sp.faceZ
+	if not fx then fx, fz = ox + (ox - sc.squadX), oz + (oz - sc.squadZ) end
+	local f = AAI_CoverMap.BoxFrontageMean(ox, oz, fx--[[@as number]], fz--[[@as number]], sp.sx, sp.sz, sp.sw, sp.sn,
+		sp.swSum, sp.men)
+	if f then sp.base[c] = sp.base[c] + f * slope end
+end
+
+---Bound first, then the earlier gathered.
+---@param a integer
+---@param b integer
+---@return boolean
+function sp.byStat(a, b)
+	local sa, sb = sp.stat[a], sp.stat[b]
+	if sa ~= sb then return sa > sb end
+	return a < b
+end
+
+---Gathers the candidates round the centre and scores each short of its rays (sp.score), ordered by bound.
+---@param cx number
+---@param cz number
+---@param radius number
+---@param now number
+function sp.search(cx, cz, radius, now)
+	local P = AAI_Personality
+	local xs, zs, bs, kind = sp.x, sp.z, sp.box, sp.kind
+	local n = AAI_CoverMap.Spots(cx, cz, radius, xs, zs, bs, 0)
+	for c = 1, n do kind[c] = 1 end
+	-- The baked map's terrain cover cells, at their centres.
+	local V = AAI_CoverMap_Var
+	local g = V.grid--[[@as table]]
+	local terrain = V.terrain
+	local cell, nz = g.cell, g.nz
+	local ix0, ix1 = max(0, floor((cx - radius - g.ox) / cell)), min(g.nx - 1, floor((cx + radius - g.ox) / cell))
+	local iz0, iz1 = max(0, floor((cz - radius - g.oz) / cell)), min(nz - 1, floor((cz + radius - g.oz) / cell))
+	local minCover, rSq = P.CoverMap_MinCover - 1e-6, radius * radius
+	for ix = ix0, ix1 do
+		local px = g.ox + (ix + 0.5) * cell
+		for iz = iz0, iz1 do
+			local t = terrain[ix * nz + iz]
+			if t and t >= minCover then
+				local pz = g.oz + (iz + 0.5) * cell
+				if (px - cx) ^ 2 + (pz - cz) ^ 2 <= rSq then
+					n = n + 1
+					xs[n], zs[n], bs[n], kind[n] = px, pz, 0, 2
+				end
+			end
+		end
+	end
+	-- Open ground: the centre, the squad's own spot and two rings, where no cover is the best there is.
+	local static = n
+	n = n + 1
+	xs[n], zs[n], bs[n], kind[n] = cx, cz, 0, 3
+	if (sc.squadX - cx) ^ 2 + (sc.squadZ - cz) ^ 2 <= rSq then
+		n = n + 1
+		xs[n], zs[n], bs[n], kind[n] = sc.squadX, sc.squadZ, 0, 3
+	end
+	for ring = 1, 2 do
+		local r = radius * (ring == 1 and 0.5 or 0.95)
+		for k = 0, 7 do
+			local a = k * pi * 0.25
+			n = n + 1
+			xs[n], zs[n], bs[n], kind[n] = cx + math.cos(a) * r, cz + math.sin(a) * r, 0, 3
+		end
+	end
+	-- Ground reads; what is out of bounds is dropped.
+	local m, minH = 0, math.huge
+	for c = 1, n do
+		local ok, ter, h = sp.ground(xs[c], zs[c], c <= static, now)
+		if ok then
+			m = m + 1
+			xs[m], zs[m], bs[m], kind[m], sp.ter[m], sp.h[m] = xs[c], zs[c], bs[c], kind[c], ter, h
+			if h < minH then minH = h end
+		end
+	end
+	sp.n = m
+	sc.minHeight = m > 0 and minH or 0.0
+	for c = 1, m do sp.score(c) end
+	local order = sp.order
+	for c = m + 1, #order do order[c] = nil end
+	for c = 1, m do order[c] = c end
+	table.sort(order, sp.byStat)
+end
+
+---The best candidate, walking down the bound order only while one could still beat the best found; among equals
+---the nearest the centre. 0 and 0 with none above nothing.
+---@return integer
+---@return number
+function sp.best(aw, ax, az)
+	local bi, bv, bd, braw = 0, 0.0, math.huge, 0.0
+	local order, stat = sp.order, sp.stat
+	local cx, cz = sc.centreX, sc.centreZ
+	-- The lean raises a candidate's bound by as much as it can raise its score.
+	local top = 1.0 + (aw or 0.0)
+	for r = 1, sp.n do
+		local c = order[r]
+		local st = stat[c] * top
+		if st <= 0.0 or st < bv - eps then break end
+		-- Its own sight first: the walk's lines only for one that can still win with them.
+		sp.front(c)
+		if sp.base[c] * sp.sightOf(c) * sp.dist[c] * top >= bv - eps then
+			local raw = sp.final(c)
+			local v = raw
+			if aw then v = v * (1.0 + aw * max(-1.0, min(1.0, (sp.x[c] - cx) * ax + (sp.z[c] - cz) * az))) end
+			local d = (sp.x[c] - cx) ^ 2 + (sp.z[c] - cz) ^ 2
+			if v > bv + eps or (v > 0.0 and abs(v - bv) <= eps and d < bd) then bi, bv, bd, braw = c, v, d, raw end
+		end
+	end
+	return bi, braw
+end
+
+---Where a squad is sent for candidate c: a cover spot's place carried out to CoverSearch_SpotStandOff from its
+---object's face, where the pathfinder lets a squad stand, and the men take the spots from there themselves; and
+---along the face far enough that the squad's line, CoverSearch_SpotFitSpacing a man, fits behind the object
+---(AAI_CoverMap.BoxFaceFit). An order to the spot itself, inside the object's impass, is dropped. Other candidates are
+---where they are.
+---@param c integer
+---@return Position
+function sp.settle(c)
+	local x, z, moved = sp.settleXZ(c)
+	if moved then return World_Pos(x, World_GetHeightAt(x, z), z) end
+	return World_Pos(x, sp.h[c], z)
+end
+
+---sp.settle's place for candidate c without its height, and whether it moved off the candidate.
+---@param c integer
+---@return number x
+---@return number z
+---@return boolean moved
+function sp.settleXZ(c)
+	local x, z = sp.x[c], sp.z[c]
+	local b = sp.box[c]
+	if b > 0 then
+		local P = AAI_Personality
+		local fit = P.CoverSearch_SpotFitSpacing
+		if fit > 0.0 and sp.men > 1 then
+			local ox, oz = AAI_CoverMap.BoxFaceFit(b, x, z, (sp.men - 1) * 0.5 * fit, P.CoverSearch_SpotStandOff)
+			if ox then return ox, oz, true end
+		end
+		local nx, nz = AAI_CoverMap.BoxNearest(b, x, z)
+		if nx then
+			local dx, dz = x - nx, z - nz
+			local l = sqrt(dx * dx + dz * dz)
+			if l > eps then
+				local off = AAI_Personality.CoverSearch_SpotStandOff / l
+				return nx + dx * off, nz + dz * off, true
+			end
+		end
+	end
+	return x, z, false
+end
+
+---GetCoverTopCells on the candidates: the best, then the best at least `minSep` from those picked, each found as
+---sp.best finds it, each at the place the game settles it (sp.settle).
+---@param n integer
+---@param minSep number
+---@param xs number[]
+---@param zs number[]
+---@return integer
+function sp.top(n, minSep, xs, zs)
+	local sepSq = minSep * minSep
+	local order, stat = sp.order, sp.stat
+	local count = 0
+	for _ = 1, n do
+		local bi, bv = 0, 0.0
+		for r = 1, sp.n do
+			local c = order[r]
+			local st = stat[c]
+			if st <= 0.0 or st <= bv then break end
+			local px, pz = sp.x[c], sp.z[c]
+			local clear = true
+			for k = 1, count do
+				local dx, dz = px - xs[k], pz - zs[k]
+				if dx * dx + dz * dz < sepSq then clear = false break end
+			end
+			if clear then sp.front(c) end
+			if clear and sp.base[c] * sp.sightOf(c) * sp.dist[c] > bv then
+				local v = sp.final(c)
+				if v > bv then bi, bv = c, v end
+			end
+		end
+		if bi == 0 then break end
+		count = count + 1
+		xs[count], zs[count] = sp.x[bi], sp.z[bi]
+	end
+	for k = 1, count do
+		local p = World_Pos(xs[k], 0.0, zs[k])
+		for c = 1, sp.n do
+			if sp.x[c] == xs[k] and sp.z[c] == zs[k] then p = sp.settle(c) break end
+		end
+		xs[k], zs[k] = p.x, p.z
+	end
+	return count
+end
+
+---The last spot search's score at a point: a candidate's own, else the point scored as one on the same inputs.
+---@param x number
+---@param z number
+---@return number?
+function sp.valueAt(x, z)
+	for c = 1, sp.n do
+		if abs(sp.x[c] - x) < 0.05 and abs(sp.z[c] - z) < 0.05 then return sp.final(c) end
+	end
+	local ok, ter, h = sp.ground(x, z, false, World_GetGameTime())
+	if not ok then return nil end
+	local c = sp.n + 1
+	sp.x[c], sp.z[c], sp.box[c], sp.kind[c], sp.ter[c], sp.h[c] = x, z, 0, 3, ter, h
+	sp.score(c)
+	return sp.final(c)
+end
+
+---GetCoverRawAt on the boxes: the terrain under a point, the strongest cover object whose spots it lies within
+---CoverBox_Reach of, and the direction to that object's nearest point.
+---@param x number
+---@param z number
+---@return number?
+---@return number?
+---@return number?
+---@return number?
+function sp.rawAt(x, z)
+	local ok, ter = sp.ground(x, z, false, World_GetGameTime())
+	if not ok then return nil end
+	local _, _, best, _, _, box = AAI_CoverMap.BoxCell(x, z, AAI_Personality.CoverBox_Reach)
+	if not box then return ter, best, nil, nil end
+	local nx, nz = AAI_CoverMap.BoxNearest(box, x, z)
+	if not nx then return ter, best, nil, nil end
+	local dx, dz = nx - x, nz - z
+	local l = sqrt(dx * dx + dz * dz)
+	if l < eps then return ter, best, nil, nil end
+	return ter, best, dx / l, dz / l
+end
+
+---GetCoverRawBest on the candidates.
+---@return number
+---@return number
+---@return number
+function sp.rawBest()
+	local best, bestSq, bestC = 0.0, 0.0, 0
+	local cx, cz = sc.centreX, sc.centreZ
+	for c = 1, sp.n do
+		local raw = max(sp.ter[c], sp.obj[c] or 0.0)
+		local dSq = (sp.x[c] - cx) ^ 2 + (sp.z[c] - cz) ^ 2
+		if raw > best + eps or (raw > best - eps and dSq < bestSq) then best, bestSq, bestC = raw, dSq, c end
+	end
+	return best, sqrt(bestSq), bestC > 0 and max(0.0, sp.final(bestC)) or 0.0
+end
+
+---The spot search's own inputs on top of sc's.
+---@param params AAI_C_CoverDataRefreshParams
+---@param squad Squad
+---@param player Player
+---@param centre Position
+---@param radius number
+---@param squadPos Position
+---@param target Position?
+function sp.prepare(params, squad, player, centre, radius, squadPos, target)
+	local P = AAI_Personality
+	sp.guns, sp.lastClear = nil, 0
+	sc.centreX, sc.centreZ, sc.radius = centre.x, centre.z, max(eps, radius)
+	sp.men = squad and max(1, Squad_Count(squad)) or 1
+	sp.faceX, sp.faceZ = target and target.x, target and target.z
+	sp.setOn = false
+	local line = sp.lineNow
+	if line and line.n > 0 and P.Strongpoint_SetWeight > 0.0 and (AAI_CoverMap.FightReady() or AAI_CoverMap.SpotFightReady()) then
+		-- The approach fan: the bins within Strongpoint_SetFan of the line's threat bearing, by the cosine.
+		local a0 = math.atan(line.bz, line.bx)
+		local fan, step = P.Strongpoint_SetFan, 2.0 * pi / 16
+		local setW, setL, wSum = sp.setW, sp.setL, 0.0
+		for b = 1, 16 do
+			local d = (b - 1) * step - a0
+			d = math.atan(math.sin(d), math.cos(d))
+			local w = abs(d) <= fan and math.cos(d) or 0.0
+			setW[b], setL[b] = w, 0.0
+			wSum = wSum + w
+		end
+		-- The most open lane any of the line's other members has on each bearing.
+		local lanes, any = sp.lanes, false
+		for k = 1, line.n do
+			if AAI_CoverMap.LaneShares(line.x[k], line.z[k], lanes) then
+				any = true
+				for b = 1, 16 do
+					if lanes[b] > setL[b] then setL[b] = lanes[b] end
+				end
+			end
+		end
+		sp.setWSum = max(eps, wSum)
+		sp.setOn = any and wSum > 0.0
+	end
+	local stay = params.stayTime
+	sc.originOn = not stay and abs(params.distanceFromOriginMult) > eps
+	sc.walkFromX, sc.walkFromZ = squadPos.x, squadPos.z
+	if stay and params.stayAnchored then sc.walkFromX, sc.walkFromZ = centre.x, centre.z end
+	local speed = P.DPS_InfantrySpeed
+	sc.walkCost0, sc.walkCost1 = 1.0 / speed, (params.walkExposure or 1.0) / speed
+	local pcr = sc.preferCloseRange
+	sp.losBound = max(1.0, pcr and params.preferCQC_inLOS or params.inLOS, pcr and params.preferCQC_noLOS or params.noLOS)
+	sp.shooters(squad, player, centre, target, params.lineThreat and AAI_Personality.CoverSearch_LineThreatShare or nil)
+	-- Under a stay, with shooters to fire at, a walk's lost fire costs its score as it costs a cover move's gain.
+	sc.fireT = stay and sp.sn > 0 and P.CoverMove_FireTime or 0.0
+	sc.settle, sc.walkFire = P.Exchange_Settle, P.CoverMove_MovingFire
+	-- The measured layer, against the shooters: what full heavy cover is worth, as the object read scores a heavy box.
+	sp.layer = P.CoverBox_Layer and sp.sn > 0 and AAI_CoverMap_Var.box ~= nil
+	if sp.layer then
+		sp.layerFull = 2.5 * (params.totalCoverMult + params.maxCoverMult)
+		AAI_CoverMap.LayerReset()
+	end
+end
+
+---The chosen spot and the lines to the shooters it was read against, for AAI_DebugDraw_Cover: a line marked
+---sheltered where the spot's object shelters at least half the squad from that shooter, and toward each the lane
+---cone's edges and middle (Strongpoint_LaneCone), each drawn to its first blocker or Strongpoint_LaneRange -- a
+---shut lane is a stub.
+---@param squad Squad
+---@param c integer
+function sp.draw(squad, c)
+	if not (AAI_DebugDraw and AAI_DebugDraw_Cover) or c == 0 or not DLine then return end
+	local P = AAI_Personality
+	local id = "aai_cs_" .. Squad_GetID(squad)
+	local x, z = sp.x[c], sp.z[c]
+	local h = sp.h[c] + 0.5
+	local p = World_Pos(x, h, z)
+	DCircle(id, p, 1.2, 3.0, 0.25, 0.6)
+	local cone, reach = P.Strongpoint_LaneCone, P.Strongpoint_LaneRange
+	local lane = BP_GetReticuleBlueprint('capture_point_reticule_neutral')
+	for k = 1, P.CoverMove_MaxShooters + 1 do
+		local lid = id .. "_" .. k
+		if k <= sp.sn then
+			local f = AAI_CoverMap.BoxFacing(x, z, sp.sx[k], sp.sz[k])
+			local reticule = f and f >= 0.5 and 'capture_point_reticule_neutral' or 'ability_reticule_recon'
+			DLine(lid, p, World_Pos(sp.sx[k], h, sp.sz[k]), 3.0, 0.12, 2.0, BP_GetReticuleBlueprint(reticule))
+			local a0 = math.atan(sp.sz[k] - z, sp.sx[k] - x)
+			for e = -1, 1 do
+				local a = a0 + e * cone
+				local dx, dz = math.cos(a), math.sin(a)
+				local len = AAI_CoverMap.LaneLength(x, z, dx, dz, reach)
+				DLine(lid .. "_l" .. e, p, World_Pos(x + dx * len, h, z + dz * len), 3.0, 0.08, 1.0, lane)
+			end
+		else
+			DLineClear(lid)
+			for e = -1, 1 do DLineClear(lid .. "_l" .. e) end
+		end
+	end
+end
+
+---What fighting from a point is worth against the last spot search's shooters (Strongpoint_Spots, sp.fight), on
+---the weights `w`; nil without a spot search or a baked read there.
+---@param pos Position
+---@param w { lane: number, shut: number, approach: number, cover: number }
+---@return number?
+function GetCoverFightAt(pos, w)
+	if not (coverGridState and coverGridState.spots) then return nil end
+	return sp.fight(pos.x, pos.z, w)
+end
+
+---The range read (AAI_C.CoverRangeRead) the next GetBestCoverPosition prices its spots by, AAI_C.CoverRangeCharge
+---on each; nil for none. That call consumes it.
+---@param r table?
+function SetCoverSearchRange(r) sp.rangeNext = r end
+
+---A lean toward the enemy for the next GetBestCoverPosition's pick, 0..1: a place counts 1 + `w` times how far toward
+---the enemy from the search's centre it stands, as a share of the radius -- 1 + w at the near edge, 1 - w at the far
+---one. The places are scored as ever and the value returned is the pick's own; only the choice leans. That call
+---consumes it.
+---@param w number?
+function SetCoverSearchAhead(w) sp.aheadNext = w end
+
+---The line the next GetBestCoverPosition places a member of: the unit bearing (bx, bz) from the member's slot to what the
+---line faces, and the places its other members already hold, whose lanes the member's spot is weighed against
+---(Strongpoint_SetWeight). That call consumes it.
+---@param bx number
+---@param bz number
+---@param xs number[]
+---@param zs number[]
+---@param n integer
+function SetCoverSearchLine(bx, bz, xs, zs, n) sp.lineNext = { bx = bx, bz = bz, x = xs, z = zs, n = n } end
+
+---Whether the last search read spots (CoverSearch_Spots) rather than the grid.
+---@return boolean
+function GetCoverSearchSpots() return coverGridState ~= nil and coverGridState.spots == true end
+
+---The side read's shooters of the last spot search: how many, and each one's weight, the search's threat last.
+---@return integer n
+---@return number[] weights a copy
+function GetCoverSearchShooters()
+	local w = {}
+	for k = 1, sp.sn or 0 do w[k] = sp.sw[k] end
+	return sp.sn or 0, w
+end
+
+--#endregion
+
+---@param pos Position
+---@param radius number
+---@param targetSquadPos? Position
+---@param player Player
+---@param squad Squad
+---@param originPos? Position
+---@param params? AAI_C_CoverDataRefreshParams
+---@param preferCloseRange? boolean default: false
+---@return nil
+function RefreshCoverData(pos, radius, targetSquadPos, player, squad, params, originPos, preferCloseRange)
+	if not params then params = AAI_CoverSearchParams end
+	if preferCloseRange == nil then preferCloseRange = false end
+
+	local directionTowardsEnemy = nil
+	if targetSquadPos then
+		directionTowardsEnemy = VNormalizeInPlaceSafe(World_Pos(targetSquadPos.x - pos.x, 0, targetSquadPos.z - pos.z))
+	end
+	local coverPrecisionDiv = 1.0/params.precision
+
+	-- Put position on the grid so that results are more consistent
+	local gridPos = World_Pos(floor(pos.x * coverPrecisionDiv + 0.5) * params.precision, pos.y, floor(pos.z * coverPrecisionDiv + 0.5) * params.precision)
+	aai_c_coverDataCenter = gridPos
+
+	local sgNearbyFriendlies = SGroup_CreateIfNotFound("aicontrol_cover_nearby_friendly")
+	local sgNearbyEnemies = SGroup_CreateIfNotFound("aicontrol_cover_nearby_enemy")
+	-- Crowding can be set per player for an A/B run, on the sets that crowd at all.
+	local friendlyAvoidRadius = params.friendlyAvoidRadius
+	local friendlyCrowdMod = params.friendlyCrowdMod or 0.0
+	-- Crowding where a known machine gun's arc covers the cell, rising to this from friendlyCrowdMod.
+	local gunCrowdMod = params.gunCrowdMod
+	local friendlyCrowdFloor = params.friendlyCrowdFloor or 0.0
+	local friendlyCrowdMax = params.friendlyCrowdMax or 1e9
+	if friendlyCrowdMod > 0.0 then
+		local mod, r = AAI_Personality.CoverSearch_CrowdMod, AAI_Personality.CoverSearch_CrowdRadius
+		if mod ~= nil then friendlyCrowdMod = mod end
+		if r ~= nil then friendlyAvoidRadius = r end
+	end
+	-- The sets that crowd also want the fight's spread (Spread_*, AAI_C.SpreadCrowd), which reaches further.
+	local spreadOn = friendlyCrowdMod > 0.0
+	local spreadWide, spreadTight = AAI_Personality.Spread_Wide, AAI_Personality.Spread_Tight
+	local spreadWideMod, spreadGunMod = AAI_Personality.Spread_WideMod, AAI_Personality.Spread_GunMod
+	World_GetSquadsNearPoint(player, sgNearbyFriendlies, gridPos,
+		radius + max(friendlyAvoidRadius or 0.0, spreadOn and spreadWide or 0.0), OT_Ally)
+	local enemyAvoidRadius
+	if preferCloseRange then
+		enemyAvoidRadius = params.preferCQC_enemyRadius
+	else
+		enemyAvoidRadius = params.enemyAvoidRadius
+	end
+	-- Exposure counts every enemy whose weapons could reach the circle, not only those near it.
+	local exposureReach = params.exposureReach
+	World_GetSquadsNearPoint(player, sgNearbyEnemies, gridPos,
+		radius + (exposureReach and max(enemyAvoidRadius, exposureReach) or enemyAvoidRadius), OT_Enemy)
+	SGroup_Remove(sgNearbyFriendlies, squad)
+
+	-- Read once here, not per cell: the loops below run over several hundred cells.
+	local friendlyCount = 0
+	for k=1,SGroup_CountSpawned(sgNearbyFriendlies) do
+		local nearbySquad = SGroup_GetSpawnedSquadAt(sgNearbyFriendlies, k)
+		local p = Squad_GetPosition(nearbySquad)
+		friendlyCount = friendlyCount + 1
+		friendly_x[friendlyCount] = p.x
+		friendly_z[friendlyCount] = p.z
+		friendly_vehicle[friendlyCount] = TEUtils.IsSquadVehicle(nearbySquad)
+		local dx, dz = p.x - gridPos.x, p.z - gridPos.z
+		friendly_distSq[friendlyCount] = dx * dx + dz * dz
+	end
+	-- Nearest few only, so a wider avoid radius does not cost what its area suggests.
+	local friendlyLimit = min(friendlyCount, AAI_Personality.CoverSearch_MaxFriendlies)
+	if friendlyLimit < friendlyCount then
+		for a=1,friendlyLimit do
+			local best = a
+			for b=a+1,friendlyCount do
+				if friendly_distSq[b] < friendly_distSq[best] then best = b end
+			end
+			if best ~= a then
+				friendly_x[a], friendly_x[best] = friendly_x[best], friendly_x[a]
+				friendly_z[a], friendly_z[best] = friendly_z[best], friendly_z[a]
+				friendly_vehicle[a], friendly_vehicle[best] = friendly_vehicle[best], friendly_vehicle[a]
+				friendly_distSq[a], friendly_distSq[best] = friendly_distSq[best], friendly_distSq[a]
+			end
+		end
+	end
+	friendlyCount = friendlyLimit
+
+	local enemyCount = SGroup_CountSpawned(sgNearbyEnemies)
+	for k=1,enemyCount do
+		local nearbySquad = SGroup_GetSpawnedSquadAt(sgNearbyEnemies, k)
+		local p = Squad_GetPosition(nearbySquad)
+		enemy_x[k] = p.x
+		enemy_z[k] = p.z
+		enemy_vehicle[k] = TEUtils.IsSquadVehicle(nearbySquad)
+		local dx, dz = p.x - gridPos.x, p.z - gridPos.z
+		enemy_near[k] = dx * dx + dz * dz <= (radius + enemyAvoidRadius) * (radius + enemyAvoidRadius)
+		enemy_range[k] = exposureReach and Squad_GetEffectiveMaxWeaponRange(nearbySquad) or 0.0
+		-- The tables outlive the call, so a slot left set would read as an HMG that is not there.
+		enemy_hmg_x[k] = nil
+		if enemy_near[k] and not Squad_IsMoving(nearbySquad) and AAI_Personality.HMGBlueprints[BP_GetName(Squad_GetBlueprint(nearbySquad))] then
+			for l=0,Squad_AliveCount(nearbySquad)-1 do
+				local e = Squad_EntityAt(nearbySquad, l)
+				if Entity_IsSyncWeapon(e) then
+					local ep = Entity_GetPosition(e)
+					local eh = Entity_GetHeading(e)
+					enemy_hmg_x[k] = ep.x
+					enemy_hmg_z[k] = ep.z
+					enemy_hmg_hx[k] = eh.x
+					enemy_hmg_hz[k] = eh.z
+					enemy_hmg_r[k] = gunReach(Squad_GetEffectiveMaxWeaponRange(nearbySquad))
+					break
+				end
+			end
+		end
+	end
+
+	local nearCount = 0
+	for k=1,enemyCount do
+		if enemy_near[k] then nearCount = nearCount + 1 end
+	end
+	-- The baked map's shot blockers, map-wide and owned buildings included, on top of the search's
+	-- own sight blockers, which reach only as far as its grid.
+	local shotLattice = params.shotBlockers and AAI_CoverMap and AAI_CoverMap.Ready() or false
+
+	-- CoverSearch_Spots: the places a squad can stand, scored on the boxes (sp.search), instead of the grid.
+	local spots = sp.wanted(params)
+	local steps, stepsExt, minHeight, exact = 0, 0, 0.0, false
+	if not spots then
+		steps = max(1, floor(radius*coverPrecisionDiv))
+		stepsExt = steps + 2
+		ExpandCoverDataTablesIfNeeded(stepsExt)
+
+		local eg = EGroup_CreateIfNotFound("aai_c_getbestcoverposition_"..Squad_GetID(squad))
+		local egCircleRadius = sqrt2 * params.precision * params.entitySearchRadiusMult
+
+		minHeight = coverBuildGrid(gridPos.x, gridPos.y, gridPos.z, steps, stepsExt, params, coverPrecisionDiv, eg, egCircleRadius)
+		exact = AAI_Personality.CoverBox_SearchExact and AAI_Personality.CoverBox_SearchObjects and AAI_CoverMap ~= nil
+			and AAI_CoverMap_Var.box ~= nil or false
+		if exact then coverCopyRaw(steps, stepsExt) else coverSmooth(steps, stepsExt) end
+		coverDirections(steps, stepsExt)
+	end
+
+	-- A cell a friendly set-up machine gun covers is worth more to infantry: the anchor as an
+	-- input to where a squad stands (TASKING.md 12). Not for the gun choosing its own cover.
+	local gunBonus = AAI_Personality.CoverSearch_GunBonus or 0.0
+	local gunTeam, gunRadiusSq, gunCosArc
+	if gunBonus > 0.0 and squad and not Squad_HasTeamWeapon(squad) then
+		gunTeam = TEUtils.TeamIndex(player)
+		local r = AAI_Personality.Tasking_GunAnchorRadius
+		gunRadiusSq = r * r
+		gunCosArc = math.cos(AAI_Personality.Danger_HMGHalfAngle)
+	end
+
+	local squadPos = Squad_GetPosition(squad)
+	originPos = originPos or VTowards(gridPos, squadPos, min(radius, World_DistancePointToPoint(gridPos, squadPos)))
+
+	-- Machine-gun arcs, from what the team remembers as well as what stands in the scan: a gun
+	-- 40 m off covers the grid as surely as one 20 m off, and the scan only reaches the latter.
+	arcCount = 0
+	local mgarcLoss = 1.0 - params.mgarcMod
+	if mgarcLoss > 0.0 then
+		arcMinDeg = params.mgarc_min
+		arcSpanDeg = max(eps, params.mgarc - params.mgarc_min)
+		arcCosMin = math.cos(params.mgarc_min / toDeg)
+		arcCosMax = math.cos(params.mgarc / toDeg)
+		if AAI_Tasking and AAI_Tasking.HMGArcs then
+			arcCount = AAI_Tasking.HMGArcs(TEUtils.TeamIndex(player), gridPos.x, gridPos.z,
+				radius + World_DistancePointToPoint(gridPos, squadPos), arc_x, arc_z, arc_hx, arc_hz, arc_r)
+		end
+		for k=1,enemyCount do
+			if enemy_hmg_x[k] then
+				arcCount = arcCount + 1
+				arc_x[arcCount], arc_z[arcCount] = enemy_hmg_x[k], enemy_hmg_z[k]
+				arc_hx[arcCount], arc_hz[arcCount] = enemy_hmg_hx[k], enemy_hmg_hz[k]
+				arc_r[arcCount] = enemy_hmg_r[k]
+			end
+		end
+	end
+
+	-- The guns the team decided to keep clear of rather than go in on, and at GunPlan_WantCoverMult
+	-- the ones it is asking a company for.
+	avoidCount = 0
+	local gunAvoidLoss = 1.0 - (params.gunAvoidMod or 1.0)
+	if gunAvoidLoss > 0.0 and AAI_Tasking and AAI_Tasking.AvoidedGuns then
+		avoidTaperShare = params.gunAvoidTaper or 0.4
+		avoidCount = AAI_Tasking.AvoidedGuns(TEUtils.TeamIndex(player), gridPos.x, gridPos.z,
+			radius + World_DistancePointToPoint(gridPos, squadPos), avoid_x, avoid_z, avoid_r,
+			true, avoid_w, AAI_Personality.GunPlan_WantCoverMult)
+	end
+	barCount = 0
+	if AAI_Tasking and AAI_Tasking.BarragesNear then
+		barCount = AAI_Tasking.BarragesNear(TEUtils.TeamIndex(player), gridPos.x, gridPos.z,
+			radius + World_DistancePointToPoint(gridPos, squadPos), bar_x, bar_z, bar_r)
+	end
+	-- The reach of a vehicle or a machine gun this squad backed out of: a cell in it, or walked to through
+	-- it, keeps what AAI_Backoff.KeepWalk says.
+	local keepInfo = AAI_Backoff and AAI_C and AAI_C.GetSquadInfo(Squad_GetID(squad))
+	-- Holding in a gun's arc (AAI_C.ArcHold): a cell there keeps its value by the squad's hold score with the
+	-- cell's own cover, so a squad that would trade with the gun from cover walks to that cover.
+	local holdCtx = nil ---@type number?
+	if arcCount > 0 and AAI_Personality.Arc_Hold.recheck > 0.0 and keepInfo and keepInfo.cucSetting
+			and not Squad_HasTeamWeapon(squad) and AAI_C.ArcHoldContext then
+		holdCtx = AAI_C.ArcHoldContext(keepInfo, squadPos, nil) or AAI_C.ArcHoldContext(keepInfo, gridPos, nil)
+	end
+	if not AAI_Backoff.Remembers(keepInfo) then keepInfo = nil end
+	local stayTime = params.stayTime
+
+	if enemyCount > 0 and not spots then coverRayGrid(gridPos, stepsExt, params.precision) end
+
+	sc.params, sc.steps, sc.stepsExt, sc.minHeight = params, steps, stepsExt, minHeight
+	sc.enemyDir, sc.target = directionTowardsEnemy, targetSquadPos
+	sc.squadX, sc.squadZ = squadPos.x, squadPos.z
+	sc.stayTime = stayTime
+	sc.walkCost = stayTime and (params.walkExposure or 1.0) / AAI_Personality.DPS_InfantrySpeed
+	sc.originPos, sc.diameterDiv = originPos, 0.5 / radius
+	sc.friendlyCount, sc.friendlyCrowdMod, sc.gunCrowdMod = friendlyCount, friendlyCrowdMod, gunCrowdMod
+	sc.friendlyCrowdFloor, sc.friendlyCrowdMax = friendlyCrowdFloor, friendlyCrowdMax
+	sc.spreadOn, sc.spreadWide, sc.spreadTight = spreadOn, spreadWide, spreadTight
+	sc.spreadWideMod, sc.spreadGunMod = spreadWideMod, spreadGunMod
+	sc.friendlyAvoidSq, sc.friendlyAvoidDiv = friendlyAvoidRadius * friendlyAvoidRadius, 1.0 / max(0.01, friendlyAvoidRadius)
+	sc.gunTeam, sc.gunBonus, sc.gunRadiusSq, sc.gunCosArc = gunTeam, gunBonus, gunRadiusSq, gunCosArc
+	sc.enemyCount, sc.nearCount = enemyCount, nearCount
+	sc.exposureReach, sc.shotLattice = exposureReach, shotLattice
+	sc.takenHeavy, sc.takenLight = AAI_Personality.CoverMove_TakenHeavy, AAI_Personality.CoverMove_TakenLight
+	sc.facingMin = AAI_Personality.CoverMove_FacingMin
+	sc.boxFacing = AAI_Personality.CoverBox_SearchFacing and AAI_CoverMap and AAI_CoverMap_Var.box
+		and AAI_CoverMap.BoxFacing or nil
+	sc.objectFacing = sc.boxFacing ~= nil and AAI_Personality.CoverBox_ObjectFacing == true
+	sc.exact = exact and sc.boxFacing ~= nil
+	sc.enemyAvoidSq, sc.enemyAvoidDiv = enemyAvoidRadius * enemyAvoidRadius, 1.0 / max(0.01, enemyAvoidRadius)
+	sc.preferCloseRange = preferCloseRange
+	sc.mgarcLoss, sc.gunAvoidLoss = mgarcLoss, gunAvoidLoss
+	sc.holdCtx, sc.holdW, sc.holdClumpSq = holdCtx, AAI_Personality.Arc_Hold, AAI_Personality.Assault_HMGClumpRadius * AAI_Personality.Assault_HMGClumpRadius
+	sc.holdHere = holdCtx and arcShareAt(squadPos.x, squadPos.z) or 0.0
+	sc.keepInfo = keepInfo
+	-- What fighting from each cell is worth against the target (*Strongpoints*), on the sets that ask.
+	local fightW = nil
+	if params.strongpoint and targetSquadPos and AAI_CoverMap and (AAI_CoverMap.FightReady()
+			or spots and AAI_Personality.Strongpoint_Spots and AAI_CoverMap.SpotFightReady()) then
+		fightW = params.strongpoint == "gun" and AAI_Personality.Strongpoint_TeamWeapon or AAI_Personality.Strongpoint_Infantry
+		fightGen = fightGen + 1
+	end
+	sc.fightW = fightW
+	-- The range read is the caller's own (SetCoverSearchRange), handed on by GetBestCoverPosition.
+	sp.range = spots and sp.rangeNow or nil
+	if spots then
+		-- Kept until the next search: a point the readers ask about is scored on the same inputs (sp.valueAt).
+		sp.prepare(params, squad, player, gridPos, radius, squadPos, targetSquadPos)
+		sp.search(gridPos.x, gridPos.z, radius, World_GetGameTime())
+	else
+		coverScore()
+		sc.originPos, sc.enemyDir, sc.target, sc.keepInfo, sc.params, sc.fightW = nil, nil, nil, nil, nil, nil
+		coverSteps = steps
+		coverStepsExt = stepsExt
+		coverPosFilled, coverDirFilled = false, false
+	end
+	local gs = coverGridState
+	if not gs then
+		gs = {}
+		coverGridState = gs
+	end
+	gs.time, gs.center, gs.radius = World_GetGameTime(), aai_c_coverDataCenter, radius
+	gs.enemyPos, gs.enemyDir, gs.params, gs.player = targetSquadPos, directionTowardsEnemy, params, player
+	gs.squadID, gs.preferCloseRange = Squad_GetID(squad), preferCloseRange
+	gs.spots, gs.range = spots, sp.range
+end
+
+function GetCurrentCoverValue()
+	if coverGridState and coverGridState.spots then return sp.valueAt(sc.centreX, sc.centreZ) or 0.0 end
+	return aai_c_coverFinalValue[coverStepsExt + 1][coverStepsExt + 1]
+end
+
+function RefreshPathfindingWeights(exposureCost)
+	local steps = coverSteps
+	local stepsExt = coverStepsExt
+	-- The cells the search scored and no others: one outside its circle has no exposure read and walked
+	-- as safe, so on open ground every route went out through the square's corners and round the circle.
+	local scoredSq = steps * steps + eps
+	for x=-stepsExt,stepsExt do
+		local i = x + stepsExt + 1
+		local coverTerrainValueI = aai_c_coverTerrainValue[i]
+		local coverValueSmoothI = aai_c_coverValueSmooth[i]
+		local coverFinalValueI = aai_c_coverFinalValue[i]
+		local coverPathfindingWeightI = aai_c_coverPathfindingWeight[i]
+		local coverImpassI = aai_c_coverImpass[i]
+		local coverInBoundsI = aai_c_coverInBounds[i]
+		local coverExposureI = aai_c_coverExposure[i]
+		for y=-stepsExt,stepsExt do
+			local j = y + stepsExt + 1
+			if x * x + y * y >= scoredSq or not coverInBoundsI[j] then
+				coverPathfindingWeightI[j] = false
+			else
+				local impassVal
+				if coverImpassI[j] then impassVal = 0.0 else impassVal = -1.0 end
+				coverPathfindingWeightI[j] = min(0.5, max(-0.5, -0.5 + coverValueSmoothI[j] * 0.4 + coverTerrainValueI[j] * 0.4 + coverFinalValueI[j] * 0.4 + impassVal))
+					- (exposureCost or 0.0) * coverExposureI[j]
+			end
+		end
+	end
+end
+
+---@param pos Position
+---@param radius number
+---@param targetSquadPos? Position
+---@param player Player
+---@param squad Squad
+---@param params? AAI_C_CoverDataRefreshParams
+---@param preferCloseRange? boolean default: false
+---@param useImpass? boolean default: true
+---@param refreshMovementData? boolean default: true
+---@return Position coverPos
+---@return number coverValue
+---@return Position? coverDirection
+---@return number bestCoverEntityMax
+---@return boolean hitImpass
+---@return integer bestLocation_i
+---@return integer bestLocation_j
+function GetBestCoverPosition(pos, radius, targetSquadPos, player, squad, params, originPos, preferCloseRange, useImpass, refreshMovementData)
+	if not params then params = AAI_CoverSearchParams end
+	if preferCloseRange == nil then preferCloseRange = false end
+	if useImpass == nil then useImpass = false end
+	local range = sp.rangeNext
+	sp.rangeNext = nil
+	local line = sp.lineNext
+	sp.lineNext = nil
+	-- The pick's lean (SetCoverSearchAhead): per metre along the unit bearing from the centre to the enemy, as a share of
+	-- the radius.
+	local aw, ax, az = nil, 0.0, 0.0
+	local ahead = sp.aheadNext
+	sp.aheadNext = nil
+	if ahead and ahead > 0.0 and targetSquadPos and radius > eps then
+		local dx, dz = targetSquadPos.x - pos.x, targetSquadPos.z - pos.z
+		local l = sqrt(dx * dx + dz * dz)
+		if l > eps then aw, ax, az = min(1.0, ahead), dx / (l * radius), dz / (l * radius) end
+	end
+
+	if refreshMovementData ~= false then
+		local gs = coverGridState
+		-- The scored grid embeds the requesting squad -- its own position, and its absence
+		-- from the friendly penalty -- so another squad cannot reuse it.
+		local gridValid = gs ~= nil
+			and gs.params == params
+			and gs.player == player
+			and gs.squadID == Squad_GetID(squad)
+			and gs.preferCloseRange == preferCloseRange
+			and World_GetGameTime() - gs.time <= coverGridMaxAge
+			and World_DistancePointToPoint(pos, gs.center) <= coverGridSquadMoveCells * params.precision
+			and abs(radius - gs.radius) <= params.precision
+			and (gs.enemyPos ~= nil) == (targetSquadPos ~= nil)
+			and (targetSquadPos == nil or World_DistancePointToPoint(targetSquadPos, gs.enemyPos) <= coverGridEnemyMoveTol)
+			and gs.spots == sp.wanted(params) and (not gs.spots or gs.range == range) and line == nil
+		if not gridValid then
+			sp.rangeNow, sp.lineNow = range, line
+			RefreshCoverData(pos, radius, targetSquadPos, player, squad, params, originPos, preferCloseRange)
+			sp.rangeNow, sp.lineNow = nil, nil
+		end
+	end
+
+	if coverGridState and coverGridState.spots then
+		local c, v = sp.best(aw, ax, az)
+		local best, dir, entityMax = pos, nil, 0.0
+		if c > 0 then
+			best = sp.settle(c)
+			entityMax = sp.obj[c] or 0.0
+			local b = sp.box[c]
+			if b > 0 then
+				local nx, nz = AAI_CoverMap.BoxNearest(b, sp.x[c], sp.z[c])
+				local dx, dz = (nx or sp.x[c]) - sp.x[c], (nx and nz or sp.z[c]) - sp.z[c]
+				local l = sqrt(dx * dx + dz * dz)
+				if l > eps then dir = World_Pos(dx / l, 0.0, dz / l) end
+			end
+			sp.draw(squad, c)
+		end
+		return World_GetNearestInteractablePoint(best), max(0.0, v), dir, entityMax, false, c, 0
+	end
+
+	local steps = coverSteps
+	local stepsExt = coverStepsExt
+
+	local coverMaxDistSq = steps * steps + eps
+
+	local bestCoverValue = 0.0
+	local bestLocation_i = 0
+	local bestLocation_j = 0
+	local minDistanceSq = 999999.0
+	local bestRaw = 0.0
+	for x=-steps,steps do
+		local i = x + stepsExt + 1
+		local coverFinalValueI = aai_c_coverFinalValue[i]
+		local coverInBoundsI = aai_c_coverInBounds[i]
+		for y=-steps,steps do
+			local j = y + stepsExt + 1
+			if coverInBoundsI[j] then
+				local distSq = x * x + y * y
+				if distSq < coverMaxDistSq then
+					local raw = coverFinalValueI[j]
+					local finalCoverValue = raw
+					if aw then
+						finalCoverValue = raw * (1.0 + aw * max(-1.0, min(1.0, (aai_c_cellX[i] - pos.x) * ax + (aai_c_cellZ[j] - pos.z) * az)))
+					end
+					if finalCoverValue > bestCoverValue then
+						minDistanceSq = distSq
+						bestCoverValue, bestRaw = finalCoverValue, raw
+						bestLocation_i = i
+						bestLocation_j = j
+					elseif abs(finalCoverValue - bestCoverValue) < eps and distSq < minDistanceSq then
+						minDistanceSq = distSq
+						bestRaw = raw
+						bestLocation_i = i
+						bestLocation_j = j
+					end
+				end
+			end
+		end
+	end
+	bestCoverValue = bestRaw
+
+	local bestLocation = pos
+	local bestCoverDirection = nil
+	local bestCoverEntityMax = 0.0
+	if bestLocation_i > 0 then
+		bestLocation = coverPosFill(bestLocation_i, bestLocation_j)
+		bestCoverEntityMax = aai_c_coverEntityMax[bestLocation_i][bestLocation_j]
+		if aai_c_coverHasDir[bestLocation_i][bestLocation_j] then
+			bestCoverDirection = World_Pos(aai_c_coverDirX[bestLocation_i][bestLocation_j], 0.0,
+				aai_c_coverDirZ[bestLocation_i][bestLocation_j])
+		end
+	end
+
+	-- Short of a whole cell, so the engine settles the spot the chosen cell was scored for rather
+	-- than one in a neighbouring cell the search scored differently.
+	local snapRadius = params.precision * params.snapShare
+	local hitImpass = false
+	if targetSquadPos and bestCoverDirection and useImpass then
+		local initialBestLocation = World_Pos(bestLocation.x, bestLocation.y, bestLocation.z)
+		local distStep = AAI_Personality.CoverSearch_ImpassStep
+		for dist=-AAI_Personality.CoverSearch_ImpassMoveBackDist,AAI_Personality.CoverSearch_ImpassDist,distStep do
+			bestLocation = VAddMult(initialBestLocation, bestCoverDirection, dist)
+			if not TEUtils.CanConstructOnPosition(player, bestLocation) then
+				hitImpass = true
+				break
+			end
+		end
+		if not hitImpass then
+			bestLocation = Squad_FindCover(squad, initialBestLocation, snapRadius)
+		end
+	else
+		bestLocation = Squad_FindCover(squad, bestLocation, snapRadius)
+	end
+
+	return World_GetNearestInteractablePoint(bestLocation), max(0.0, bestCoverValue), bestCoverDirection, bestCoverEntityMax, hitImpass, bestLocation_i, bestLocation_j
+end

@@ -1,0 +1,33 @@
+---@diagnostic disable: missing-fields
+
+AAI_PersonalityBuilders[AAI_PersonalityIndex.Passive] = function()
+	return {
+		PurchaseLean = {
+			[AAI_C_PurchaseTag.Aggressive] = 0.55,
+			[AAI_C_PurchaseTag.Defensive] = 1.15,
+			[AAI_C_PurchaseTag.Emplacement] = 1.45,
+			[AAI_C_PurchaseTag.Economy] = 1.3,
+			[AAI_C_PurchaseTag.Tech] = 1.1,
+			[AAI_C_PurchaseTag.Sniper] = 0.9,
+		},
+
+		BGPlan_LaneScale = AAI_C_Settings.BGPlan_LaneScale * 1.25,
+
+		Assault_SafetyScale = 1.5,
+
+		VictoryPoint_RaceHalf = AAI_C_Settings.VictoryPoint_RaceHalf * 0.8,
+
+		RetreatTactic_BaseSafety = AAI_C_Settings.RetreatTactic_BaseSafety * 0.95,
+		RetreatTactic_VehicleBaseSafety = AAI_C_Settings.RetreatTactic_VehicleBaseSafety * 0.9,
+
+		EmplacementEarlyGameTimer = AAI_C_Settings.EmplacementEarlyGameTimer * 0.25,
+		EmplacementRelaxedRules = true,
+		Economy_FrontEmplacementCountScale = AAI_C_Settings.Economy_FrontEmplacementCountScale * 0.4,
+		Economy_FrontSiteWant = AAI_C_Settings.Economy_FrontSiteWant * 2.0,
+
+		SandbagThreshold = AAI_C_Settings.SandbagThreshold * 0.6,
+		WireThreshold = AAI_C_Settings.WireThreshold * 0.9,
+
+		AggroModifier = AAI_C_Settings.AggroModifier - 0.115,
+	}
+end

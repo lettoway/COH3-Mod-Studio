@@ -1,0 +1,105 @@
+-- The Cheat Commands Mod as the match setup sees it: each human's own access to its menu, its menu
+-- kept out of the way while the setup screen is up, and what TE has CCM do when a match starts.
+--
+-- CCM is another author's mod, loaded per machine (AAI_CCMActive), so every call here checks for
+-- what it touches and does nothing without it. Access only decides whether this machine shows the
+-- cheat controls, which is all CCM itself goes by, so it never reaches the simulation.
+
+AAI_SetupCCM = {
+	__skipsave = true,
+}
+
+---@param id string
+---@return AAI_SetupValue?
+local function effective(id)
+	if AAI_Setup and AAI_Setup.Effective then return AAI_Setup.Effective(id) end
+	return nil
+end
+
+---CCM's own UI state on this machine, nil when CCM did not load here.
+---@return table?
+local function ccmUI()
+	if not AAI_CCMActive then return nil end
+	---@diagnostic disable-next-line: undefined-global
+	local state = CCM_LocalState
+	return state and state.UI
+end
+
+---Collapses CCM's menu while the setup screen is up, and brings it back after.
+---@param hold boolean
+function AAI_SetupCCM.Hold(hold)
+	if not AAI_CCMActive then return end
+	---@diagnostic disable-next-line: undefined-global
+	local config = CCM_Config and CCM_Config.UI
+	if not (config and config.Namespace) then return end
+	pcall(UI_SetPropertyValue, config.Namespace, '可见性', hold and '折叠' or '可见')
+end
+
+---Gives the local player CCM's cheat controls or takes them away, as their `ccm_access` says.
+---@param valueOf? fun(id: string): AAI_SetupValue? the setting's value; the setup's own by default
+function AAI_SetupCCM.Apply(valueOf)
+	local ui = ccmUI()
+	if not ui then return end
+	valueOf = valueOf or effective
+	local localIndex = World_GetPlayerIndex(Game_GetLocalPlayer())
+	local def = AAI_SetupDefs.ByKey.ccm_access
+	local value = valueOf(AAI_SetupDefs.Id(def, localIndex))
+	if value == nil then value = AAI_SetupDefs.Default(def, localIndex) end
+	ui.HasAccessToCheats = value == 'on'
+end
+
+---Tells everyone, on every machine alike, that the start was left alone and why.
+---@param missing integer[] player indices
+local function reportWithoutCCM(missing)
+	local names = {}
+	for k = 1, #missing do
+		local name = Loc_ToAnsi(Player_GetDisplayName(World_GetPlayerAt(missing[k])))
+		names[k] = name ~= '' and name or ('player '..missing[k])
+	end
+	local text = string.format('%s 未加载作弊指令模组（CCM），因此保留当前战争迷雾与 AI 状态；在本局使用作弊指令将导致联机不同步。',
+		table.concat(names, ', '))
+	print('[setup] '..text)
+	-- Declared with string texts and without ECV_Queue; the engine takes LocStrings and has the constant.
+	---@diagnostic disable-next-line: param-type-mismatch, undefined-global
+	UI_CreateEventCue(TEUtils.AnsiToLoc('已跳过开局作弊设置'), TEUtils.AnsiToLoc(text), 'high_priority', 'icons/objectives/threat_group', '', ECV_Queue, 60.0)
+end
+
+---What CCM does once the match is under way: fog of war off and every AI paused, each as
+---the setup's `ccm_fow` and `ccm_aipause` say. CCM runs both as commands that only a machine with
+---CCM acts on, so they run only when every person's machine has it.
+---@param valueOf? fun(id: string): AAI_SetupValue?
+function AAI_SetupCCM.Start(valueOf)
+	if not AAI_SetupDefs.CheatsKey() then return end
+	valueOf = valueOf or effective
+	local fow = valueOf('ccm_fow') or AAI_SetupDefs.Default(AAI_SetupDefs.ByKey.ccm_fow)
+	local pause = valueOf('ccm_aipause') or AAI_SetupDefs.Default(AAI_SetupDefs.ByKey.ccm_aipause)
+	if fow ~= 'on' and pause ~= 'on' then return end
+	local missing = AAI_Setup.WithoutCCM()
+	if #missing > 0 then
+		-- One machine's player already heard as the match loaded that it has no CCM.
+		if not AAI_SingleMachine() then reportWithoutCCM(missing) end
+		return
+	end
+	if not AAI_CCMActive then return end
+	local sender = World_GetPlayerAt(1)
+	if fow == 'on' then
+		---@diagnostic disable-next-line: undefined-global
+		CCM_RunCommand(sender, CCM_Command.ToggleFogOfWar, {}, CCMCommandExecutionType.Local)
+	end
+	if pause == 'on' then
+		---@diagnostic disable-next-line: undefined-global
+		CCM_RunCommand(sender, CCM_Command.SetAllAIsEnabled, { data = { value = false, useChangeProgress = false } }, CCMCommandExecutionType.Local)
+	end
+end
+
+---CCM resets its access on a load, after the setup's own restore has run, so the setup asks for
+---this one tick later.
+function AAI_SetupCCM_Reapply()
+	AAI_SetupCCM.Apply()
+end
+
+---Called from the setup's restore once the match is under way.
+function AAI_SetupCCM.Restore()
+	if not AAI_CCMActive then return end
+	Rule_AddOneShot(AAI_SetupCCM_Reapply, 0.0)
+end

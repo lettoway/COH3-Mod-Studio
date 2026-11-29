@@ -1,0 +1,328 @@
+-- The pounce: a team's units turning on an enemy vehicle they can kill. Each Tasking pass reads one enemy vehicle in
+-- reach with the trade read (AAI_Trade.Read) two ways -- a focus by the units already in reach, from where they stand,
+-- and a pounce that adds the vehicles that can drive into theirs within the horizon, all arriving together -- and the
+-- better goes when its trade -- the kill against the losses -- is positive. A vehicle's part is AAI_PounceAction;
+-- anything else joins by its fire, the target its focus pick's first answer (AAI_Pounce.Target) while its own control
+-- goes on.
+
+AAI_Pounce = { __skipsave = true }
+
+local tsort, tremove, tconcat = table.sort, table.remove, table.concat
+local max, min = math.max, math.min
+local eps = 1e-6
+-- What a pass is charged against the scheduler's budget, and gathering its target's read (the read itself is
+-- AAI_Trade.ReadCost).
+local PASS_COST = 0.005
+local READ_COST = 0.05
+-- A fault guard, not a rule: a plan whose members stopped reporting is closed this long after its horizon.
+local STALE = 10.0
+
+-- Empty again after a load, as the members' actions are: per team when each target was last read, and the plans under
+-- way, each with its members' outcomes.
+local readAt = { {}, {} }
+---@type table[]
+local plans = {}
+local planSeq = 0
+
+---The health share under which a squad leaves a pounce: its class's in-combat exit.
+---@param si AAI_SquadInfo
+---@return number
+function AAI_Pounce.Exit(si)
+	return si.vcSetting and si.vcSetting.lowHealthThresholdInCombat
+		or si.ucSetting and si.ucSetting.fullPullbackThreshold_inCombat or 0.0
+end
+
+---Whether a vehicle is a pounce's driven member now (AAI_PounceAction): it takes no dive or raid of its own meanwhile.
+---@param si AAI_SquadInfo
+---@param now number
+---@return boolean
+function AAI_Pounce.Holds(si, now)
+	return (si.pounceUntil or 0.0) > now
+end
+
+---Whether the pounce takes a squad over and may drive it in (AAI_PounceAction): a vehicle its class lets charge. Anything
+---else -- infantry, a team weapon, a vehicle that must not charge (`shouldntRush`) -- joins by its fire.
+---@param si AAI_SquadInfo
+---@return boolean
+function AAI_Pounce.Drives(si)
+	return TEUtils.IsSquadVehicle(si.squad) and si.vcSetting ~= nil and not si.vcSetting.shouldntRush
+end
+
+---Whether a squad is free to join a pounce: in none now, past its cooldown from the last, not riding, driven by the AI
+---(AAI_C.NotDriven) and not kept out of its control. One the pounce takes over (AAI_Pounce.Drives) also under its own
+---control or its task (no lock but VehicleMovement, OOCCustomPositioning, CUC or UnitControl), with no action, push,
+---dive, raid, carry or timed hold under way, and above its in-combat exit.
+---@param si AAI_SquadInfo
+---@param now number
+---@return boolean
+function AAI_Pounce.Free(si, now)
+	if (si.pounceUntil or 0.0) > now or (si.pounceFireUntil or 0.0) > now or (si.pounceCooldown or 0.0) > now
+			or (si.ridingID or 0) ~= 0 then
+		return false
+	end
+	if AAI_Personality.VehicleControl_ExcludeFromControl[si.bpName] then return false end
+	local squad = si.squad
+	if AAI_C.NotDriven(si.squadID, World_GetPlayerIndex(Squad_GetPlayerOwner(squad))) then return false end
+	if not AAI_Pounce.Drives(si) then return true end
+	local L, ls = AAI_LockStatus, si.lockStatus
+	if not (ls == L.None or ls == L.VehicleMovement or ls == L.OOCCustomPositioning or ls == L.CUC or ls == L.UnitControl) then
+		return false
+	end
+	-- A hold another system timed unlocks the squad when it runs out, which would end its part there.
+	if si.activeAction or si.breakthrough or si.diveTimer > now or (si.raidUntil or 0.0) > now or si.pullbackLockTimer > eps
+			or si.assaultLockTimer > eps or (si.tpN or 0) > 0 then
+		return false
+	end
+	return Squad_GetHealthPercentage(squad, true) >= AAI_Pounce.Exit(si)
+end
+
+---The target of the pounce a squad joins by its fire, for its focus pick: while its part holds, the team sees the
+---target and the squad reaches it from where it stands (a team weapon without a step, which would pack it up).
+---@param si AAI_SquadInfo
+---@param squad Squad
+---@return Squad?
+function AAI_Pounce.Target(si, squad)
+	local tid = si.pounceTid
+	if not tid then return nil end
+	if (si.pounceFireUntil or 0.0) <= World_GetGameTime() or not Squad_IsValid(tid) then
+		si.pounceTid, si.pounceFireUntil = nil, nil
+		return nil
+	end
+	local tgt = Squad_FromID(tid)
+	if Squad_Count(tgt) == 0 or not Squad_CanTargetSquad(squad, tgt, true) then return nil end
+	local p, q = Squad_GetPosition(squad), Squad_GetPosition(tgt)
+	local reach = Squad_GetEffectiveMaxWeaponRange(squad)
+		+ (Squad_HasTeamWeapon(squad) and 0.0 or AAI_Personality.Focus_RangeSlack)
+	if (q.x - p.x) ^ 2 + (q.z - p.z) ^ 2 > reach * reach then return nil end
+	return tgt
+end
+
+---A plan's end: a `pnco` row while the recorder runs, and its fire members' hint dropped.
+---@param j integer
+local function close(j)
+	local pl = plans[j]
+	tremove(plans, j)
+	for i = 1, #pl.members do
+		local m = pl.members[i]
+		if m.hint then
+			local si = AAI_C.GetSquadInfo(m.id)
+			if si and si.pounceTid == pl.tid then si.pounceTid, si.pounceFireUntil = nil, nil end
+		end
+	end
+	if not AAI_CombatLog then return end
+	local dead = not Squad_IsValid(pl.tid) or Squad_Count(Squad_FromID(pl.tid)) == 0
+	local md, lost, a0, a1 = 0, 0.0, nil, nil
+	local whys = {}
+	for i = 1, #pl.members do
+		local m = pl.members[i]
+		if Squad_IsValid(m.id) and Squad_Count(Squad_FromID(m.id)) > 0 then
+			lost = lost + max(0.0, m.hp0 - Squad_GetHealth(Squad_FromID(m.id)))
+		else
+			md, lost = md + 1, lost + m.hp0
+		end
+		if m.mover and m.arriveAt then
+			a0 = a0 and min(a0, m.arriveAt) or m.arriveAt
+			a1 = a1 and max(a1, m.arriveAt) or m.arriveAt
+		end
+		whys[#whys + 1] = m.why or "-"
+	end
+	AAI_CombatLog_Trade("pnco", "team", pl.team, "plan", pl.id, "pick", pl.kind, "tgt", pl.tid, "t0", pl.t0,
+		"why", dead and "kill" or pl.why or "-", "dur", World_GetGameTime() - pl.t0, "dead", dead and 1 or 0,
+		"n", #pl.members, "nh", pl.hints, "md", md, "mlost", lost, "spread", a0 and a1 - a0 or nil,
+		"whys", tconcat(whys, ","))
+end
+
+---A plan's members brought up to date -- a squad gone is "dead"; one joining by its fire ends with the target, the
+---horizon or the plan's last vehicle -- and the plan closed once none is left holding (or STALE after its horizon).
+---@param j integer
+---@param now number
+local function settle(j, now)
+	local pl = plans[j]
+	local dead = not Squad_IsValid(pl.tid) or Squad_Count(Squad_FromID(pl.tid)) == 0
+	local held = 0
+	for i = 1, #pl.members do
+		local m = pl.members[i]
+		if not m.why and not (Squad_IsValid(m.id) and Squad_Count(Squad_FromID(m.id)) > 0) then
+			m.why = "dead"
+			pl.why = "dead"
+		end
+		if not m.why and not m.hint then held = held + 1 end
+	end
+	local over = dead and "kill" or now >= pl.endTime and "time" or (pl.hints < #pl.members and held == 0) and "plan"
+		or nil
+	local stale = now >= pl.endTime + STALE
+	local open = 0
+	for i = 1, #pl.members do
+		local m = pl.members[i]
+		if not m.why then
+			if stale then m.why = "stale" elseif m.hint and over then m.why = over end
+		end
+		if not m.why then open = open + 1 end
+	end
+	if open == 0 then
+		pl.why = pl.why or over or "stale"
+		close(j)
+	end
+end
+
+---A member first seen firing after its order (AAI_PounceAction:Update): when, kept on its plan for the strike's
+---spread whatever ends its part.
+---@param planID integer
+---@param squadID SquadID
+---@param at number
+function AAI_Pounce.Arrived(planID, squadID, at)
+	for j = 1, #plans do
+		local pl = plans[j]
+		if pl.id == planID then
+			for i = 1, #pl.members do
+				local m = pl.members[i]
+				if m.id == squadID then m.arriveAt = m.arriveAt or at end
+			end
+			return
+		end
+	end
+end
+
+---A member's part ended (AAI_PounceAction:Deactivate): its outcome kept on its plan, and the plan settled.
+---@param planID integer
+---@param squadID SquadID
+---@param why string
+function AAI_Pounce.MemberEnded(planID, squadID, why)
+	for j = 1, #plans do
+		local pl = plans[j]
+		if pl.id == planID then
+			for i = 1, #pl.members do
+				local m = pl.members[i]
+				if m.id == squadID and not m.why then m.why, pl.why = why, why end
+			end
+			settle(j, World_GetGameTime())
+			return
+		end
+	end
+end
+
+---The target a team plans on next: the nearest enemy vehicle in reach (AAI_Trade.Targets) not read for Pounce_Reread
+---seconds and not under one of its plans.
+---@param teamIndex integer
+---@param player Player
+---@param now number
+---@return Squad?
+local function nextTarget(teamIndex, player, now)
+	local skip = {}
+	for j = 1, #plans do
+		if plans[j].team == teamIndex then skip[plans[j].tid] = true end
+	end
+	local ids = AAI_Trade.Targets(teamIndex, player, skip)
+	local seen = readAt[teamIndex]
+	for i = 1, #ids do
+		if now - (seen[ids[i]] or -1e9) >= AAI_Personality.Pounce_Reread then
+			seen[ids[i]] = now
+			return Squad_FromID(ids[i])
+		end
+	end
+	return nil
+end
+
+---Every Tasking pass of a team: its plans settled, then the next target's two plans (AAI_Trade.Read) -- a focus by the
+---free units already in its reach (AAI_Trade.Gather, AAI_Pounce.Free), and a pounce adding the vehicles that can drive
+---into theirs within the horizon, each waiting so that all arrive with the last of those within Pounce_MaxWait of the
+---first -- and the better one under way when its trade is positive: an AAI_PounceAction for each vehicle, the target
+---for the focus pick of the rest. A `pnc` row while the recorder runs.
+---@param teamIndex integer
+---@param now number
+---@return number cost
+function AAI_Pounce.Update(teamIndex, now)
+	local P = AAI_Personality
+	if not P.Pounce_Enabled then return 0.0 end
+	for j = #plans, 1, -1 do
+		if plans[j].team == teamIndex then settle(j, now) end
+	end
+	local player = AAI_FirstPlayers and AAI_FirstPlayers[teamIndex]
+	if not player then return PASS_COST end
+	local tgt = nextTarget(teamIndex, player, now)
+	if not tgt then return PASS_COST end
+	local op = AAI_Trade.Gather(teamIndex, player, tgt, now, AAI_Pounce.Free, AAI_Pounce.Drives)
+	local cost = PASS_COST + READ_COST
+	if not op then return cost end
+	local reach, movers = {}, {}
+	for i = 1, #op.members do
+		local m = op.members[i]
+		if (m.arrive or 0.0) > 0.0 then movers[#movers + 1] = m else reach[#reach + 1] = m end
+	end
+	tsort(movers, function(a, b) if a.arrive ~= b.arrive then return a.arrive < b.arrive end return a.id < b.id end)
+	local strike = {}
+	for i = 1, #movers do
+		if movers[i].arrive <= movers[1].arrive + P.Pounce_MaxWait then strike[#strike + 1] = movers[i] end
+	end
+	local at = #strike > 0 and strike[#strike].arrive or 0.0
+	for i = 1, #strike do
+		strike[i].wait = at - strike[i].arrive
+		strike[i].arrive = at
+	end
+	local focus, pounce = nil, nil
+	if #reach > 0 then
+		focus = AAI_Trade.Read({ target = op.target, members = reach, threats = op.threats })
+		cost = cost + AAI_Trade.ReadCost(focus)
+	end
+	local all = {}
+	if #strike > 0 then
+		for i = 1, #reach do all[#all + 1] = reach[i] end
+		for i = 1, #strike do all[#all + 1] = strike[i] end
+		pounce = AAI_Trade.Read({ target = op.target, members = all, threats = op.threats })
+		cost = cost + AAI_Trade.ReadCost(pounce)
+	end
+	-- Its whole trade, the kill and the damage short of it against our losses and the damage we take: damage pays where it
+	-- costs us less health, at its worth, than it takes from them.
+	local kind, r, members = nil, nil, nil
+	if pounce and pounce.ev > 0.0 and (not focus or pounce.ev >= focus.ev) then
+		kind, r, members = "pounce", pounce, all
+	elseif focus and focus.ev > 0.0 then
+		kind, r, members = "focus", focus, reach
+	end
+	local tid = Squad_GetID(tgt)
+	if not kind or not r or not members then
+		if AAI_CombatLog then
+			AAI_CombatLog_Trade("pnc", "team", teamIndex, "pick", "none", "tgt", tid, "tbp", op.target.name,
+				"nr", #reach, "nm", #strike, "evf", focus and focus.ev, "evp", pounce and pounce.ev,
+				"evfk", focus and focus.evk, "evpk", pounce and pounce.evk)
+		end
+		return cost
+	end
+	planSeq = planSeq + 1
+	local endTime = now + P.Trade_Horizon
+	local pl = { id = planSeq, team = teamIndex, tid = tid, t0 = now, endTime = endTime, kind = kind, members = {},
+		hints = 0 }
+	plans[#plans + 1] = pl
+	for i = 1, #members do
+		local m = members[i]
+		local si = AAI_C.GetSquadInfo(m.id)
+		if si and AAI_Pounce.Free(si, now) then
+			local rec = { id = m.id, hp0 = Squad_GetHealth(si.squad) }
+			pl.members[#pl.members + 1] = rec
+			if AAI_Pounce.Drives(si) then
+				rec.mover = kind == "pounce" and (m.arrive or 0.0) > 0.0
+				local here = Squad_GetPosition(si.squad)
+				AAI_PounceAction:newActive(tid, now + (rec.mover and m.wait or 0.0), endTime, rec.mover, here, pl.id,
+					World_Pos(m.x or here.x, here.y, m.z or here.z)):Do(si, false)
+			else
+				rec.hint = true
+				pl.hints = pl.hints + 1
+				si.pounceTid, si.pounceFireUntil = tid, endTime
+			end
+		end
+	end
+	if #pl.members == 0 then
+		plans[#plans] = nil
+		return cost
+	end
+	if AAI_CombatLog then
+		local pdsum = 0.0
+		for i = 1, #r.pd do pdsum = pdsum + r.pd[i] end
+		AAI_CombatLog_Trade("pnc", "team", teamIndex, "plan", pl.id, "pick", kind, "tgt", tid, "tbp", op.target.name,
+			"thp", op.target.side.hp, "n", #pl.members, "nh", pl.hints, "nr", #reach,
+			"nm", kind == "pounce" and #strike or 0, "at", at, "evf", focus and focus.ev, "evp", pounce and pounce.ev,
+			"evfk", focus and focus.evk, "evpk", pounce and pounce.evk,
+			"pk", r.pk, "ttk", r.ttk, "pdsum", pdsum)
+	end
+	return cost
+end

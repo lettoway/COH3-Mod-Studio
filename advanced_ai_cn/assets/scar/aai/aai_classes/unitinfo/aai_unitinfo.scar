@@ -1,0 +1,363 @@
+local max = math.max
+
+local eps = 0.001
+
+---@class AAI_LockStatus : integer
+---@class AAI_LockStatusTable : AAI_LockStatus[]
+AAI_LockStatus = {
+	__skipsave = true,
+
+	---@type AAI_LockStatus
+	None = 0,
+	---@type AAI_LockStatus
+	UnitControl = 1,
+	---@type AAI_LockStatus
+	VehicleMovement = 2,
+	---@type AAI_LockStatus
+	CUC = 3,
+	---@type AAI_LockStatus
+	UnitAction = 4,
+	---@type AAI_LockStatus
+	Retreat = 5,
+	---@type AAI_LockStatus
+	Pullback = 6,
+	---@type AAI_LockStatus
+	AvoidDanger = 7,
+	---@type AAI_LockStatus
+	EngineerControl = 8,
+	---@type AAI_LockStatus
+	OOCCustomPositioning = 9,
+	---@type AAI_LockStatus
+	Breakthrough = 10,
+	---Held in a defensive formation. Deliberately absent from the unit-control,
+	---vehicle-movement, combat-control and engineer gates: the formation owns where
+	---its members stand. Retreat and pullback still override it.
+	---@type AAI_LockStatus
+	Formation = 11,
+	---Owned by towing through pickup, delivery and standby; released by its state machine.
+	---@type AAI_LockStatus
+	Towing = 12,
+}
+
+---A line that holds ground against a concentration it cannot beat, and one that is
+---assembling to attack one it can. Same machinery, different shape and different licence:
+---only an offensive line is ever allowed to push.
+AAI_FormationKind = {
+	__skipsave = true,
+	Defensive = 1,
+	Offensive = 2,
+	---A line thrown up against a blob: close, in cover, facing it, and gone again shortly.
+	Screen = 3,
+}
+
+---@class AAI_UnitInfo
+---@field type ScarType
+---@field unit Squad | Entity
+---@field id SquadID | EntityID
+---@field bpName BPName
+---@field lockStatus AAI_LockStatus
+---@field firstSeenTime number
+---@field nearbyRadius number
+---@field nearbyInCombatRadius number
+---@field nearbyInCombatTime number
+---@field contactCoverAt number? the contact window (nearbyInCombatTime) a cover search was last made for
+---@field lastClosestEnemy SquadID | EntityID | nil
+---@field lastClosestEnemyType ScarType
+---@field lastClosestEnemyDistance number
+---@field prevClosestEnemyDistance number? the previous update's, kept for the closing read
+---@field prevClosestEnemy SquadID | EntityID | nil the previous update's, so a closing read compares one enemy
+---@field lastClosestSeenEnemyDistance number? the closest enemy actually in sight
+---@field lastAntiTank number? the enemy anti-tank read, last update
+---@field lastHardAT number? the enemy guns and tanks alone, last update
+---@field ucSetting AAI_UnitControlSetting? the unit-control profile of a team weapon or special unit
+---@field lastSafetyEval number
+---@field lastRetreatDemand number
+---@field priorityQueueValue_Base number
+---@field priorityQueueValue_Accumulated number
+---@field stressActivity number Attention demanded, set on the priority queue pass
+---@field hasChosenUpgrade boolean
+---@field chosenUpgrade AAI_C_PurchaseSetting | UpgradePBG | nil
+---@field healthDelta number
+---@field updateGap number seconds since the previous priority-queue update, so a
+---healthDelta can be read as a rate rather than as a step of unknown length
+---@field isBeingHealed boolean
+---@field lastUpdateHealth number
+---@field repairSquads SquadID[]
+---@field pqSetting AAI_PriorityQueueSetting
+---@field oocActions AAI_UnitAction[]?
+---@field guActions AAI_UnitAction[]?
+---@field bcSetting AAI_BarrageControlSetting?
+---@field fireNext number? when the fire mission reads the piece next (aai_fire.scar)
+---@field fireLogAt number? when the fire mission last recorded the piece leaving its gun to itself
+---@field activeAction AAI_UnitAction?
+---@field convertedBuilding boolean
+AAI_UnitInfo = {
+	__skipsave = true,
+}
+
+function AAI_UnitInfo:__tostring()
+	return "AAI_UnitInfo ("..scartype_tostring(self.type).." "..self.bpName.." lock: "..AAI_LockStatusToString(self.lockStatus)..")"
+end
+
+---@param unit Squad | Entity
+---@return AAI_UnitInfo
+function AAI_UnitInfo:new(unit)
+
+	local type = scartype(unit)
+	local id
+	local health
+	if type == ST_ENTITY then
+		---@cast unit Entity
+		id = Entity_GetID(unit)
+		health = Entity_GetHealthPercentage(unit)
+	else
+		---@cast unit Squad
+		id = Squad_GetID(unit)
+		health = Squad_GetHealthPercentage(unit, true)
+	end
+
+	local o = {
+		type = type,
+
+		unit = unit,
+		id = id,
+
+		bpName = "",
+
+		lockStatus = AAI_LockStatus.None,
+
+		firstSeenTime = World_GetGameTime(),
+
+		nearbyInCombatTime = 0.0,
+		nearbyRadius = AAI_Personality.NearbyRadius,
+		nearbyInCombatRadius = AAI_Personality.NearbyInCombatRadius,
+
+		lastClosestEnemy = nil,
+		lastClosestEnemyType = ST_NIL,
+		lastClosestEnemyDistance = 99999.0,
+		lastSafetyEval = 0.0,
+		lastRetreatDemand = 0.0,
+
+		priorityQueueValue_Accumulated = 0.0,
+		priorityQueueValue_Base = 0.0,
+		stressActivity = 0.0,
+
+		hasChosenUpgrade = false,
+		chosenUpgrade = nil,
+
+		healthDelta = 0.0,
+		updateGap = 0.0,
+		lastUpdateTime = 0.0,
+		isBeingHealed = false,
+		lastUpdateHealth = health,
+
+		repairSquads = {},
+		repairTargetID = 0,
+
+		pqSetting = AAI_Personality.PriorityQueue_EntitySetting,
+
+		convertedBuilding = false,
+
+		__index = self,
+
+	} --[[@as AAI_UnitInfo]]
+
+	setmetatable(o, o)
+	return o
+end
+
+---@param force? boolean
+function AAI_UnitInfo:UpdateBPNameReferences(force)
+	local bpName
+	local convertedBuildingChanged = false
+	if self.type == ST_ENTITY then
+		local isConvertedBuilding = Entity_IsConvertedBuilding(self.unit--[[@as Entity]])
+		if self.convertedBuilding ~= isConvertedBuilding then
+			self.convertedBuilding = isConvertedBuilding
+			convertedBuildingChanged = true
+		end
+		bpName = BP_GetName(Entity_GetBlueprint(self.unit--[[@as Entity]]))
+	else
+		bpName = BP_GetName(Squad_GetBlueprint(self.unit--[[@as Squad]]))
+	end
+	if force or self.bpName ~= bpName or convertedBuildingChanged then
+		self.bpName = bpName
+		if AAI_Personality.PriorityQueue_Settings[bpName] then
+			self.pqSetting = AAI_Personality.PriorityQueue_Settings[bpName]
+		else
+			self.pqSetting = AAI_Personality.PriorityQueue_EntitySetting
+		end
+		self.oocActions = AAI_Personality.OutOfCombatControl_Actions[bpName]
+		self.guActions = AAI_Personality.GeneralUseActions[bpName]
+		if not self.guActions and self.type == ST_ENTITY and self.convertedBuilding then
+			self.guActions = AAI_C_Settings.GeneralUseActions_ConvertedBuilding[BP_GetName(Player_GetRace(Entity_GetPlayerOwner(self.unit--[[@as Entity]])))]
+		end
+		self.bcSetting = AAI_Personality.BarrageControl[bpName]
+		self.priorityQueueValue_Base = self:GetBasePriorityQueueValue()
+	end
+end
+
+function AAI_UnitInfo:GetBasePriorityQueueValue()
+	return self.pqSetting.basePriority
+end
+
+---@return number
+function AAI_UnitInfo:GetExtraPriorityQueueValue()
+	local result = 0.0
+	if self.type == ST_ENTITY then
+		local entity = self.unit--[[@as Entity]]
+		local healthPercent = Entity_GetHealthPercentage(entity)
+
+		result = result + (1.0 - healthPercent) * self.pqSetting.healthPercent
+
+		if Entity_IsUnderAttack(entity, AAI_Personality.InCombatDuration) or Entity_IsAttacking(entity, AAI_Personality.InCombatDuration) then
+			result = result + self.pqSetting.inCombatValue
+			self.stressActivity = AAI_Personality.Stress_ActivityInCombat
+		else
+			self.stressActivity = AAI_Personality.Stress_ActivityCalm
+			if self.oocActions then
+				result = result + self.pqSetting.hasOOCActions
+			end
+		end
+	else
+		local squad = self.unit--[[@as Squad]]
+		local healthPercent = Squad_GetHealthPercentage(squad, true)
+
+		result = result + (1.0 - healthPercent) * self.pqSetting.healthPercent
+
+		if Squad_IsUnderAttack(squad, AAI_Personality.InCombatDuration) or Squad_IsAttacking(squad, AAI_Personality.InCombatDuration) then
+			result = result + self.pqSetting.inCombatValue
+			self.stressActivity = AAI_Personality.Stress_ActivityInCombat
+		else
+			self.stressActivity = AAI_Personality.Stress_ActivityCalm
+			if self.oocActions then
+				result = result + self.pqSetting.hasOOCActions
+			end
+		end
+	end
+	if self.lastClosestEnemyDistance < self.pqSetting.enemyProximity_Max*self.nearbyRadius then
+		result = result + self.pqSetting.enemyProximityValueBase
+			+ (1.0 - max(0.0, self.lastClosestEnemyDistance - self.pqSetting.enemyProximity_Start*self.nearbyRadius)
+				/ max(1.0, self.pqSetting.enemyProximity_Max*self.nearbyRadius - self.pqSetting.enemyProximity_Start*self.nearbyRadius))
+					^ self.pqSetting.enemyProximity_Exp
+				* self.pqSetting.enemyProximityValueExtra
+	end
+	return result
+end
+
+---@param newLockStatus AAI_LockStatus
+---@param taskAway? boolean
+function AAI_UnitInfo:Lock(newLockStatus, taskAway)
+	local lockStatus = self.lockStatus
+
+	if self.activeAction then
+		self.activeAction:Deactivate(self, false)
+		self.activeAction = nil
+	end
+
+	if newLockStatus ~= lockStatus then
+		-- The unit forgets its repairers; they keep their own assignment and decide from it.
+		self:DismissRepairSquads(false, false)
+		self.lockStatus = newLockStatus
+	end
+end
+
+function AAI_UnitInfo:Unlock()
+	if self.activeAction then
+		self.activeAction:Deactivate(self, false)
+		self.activeAction = nil
+	end
+
+	self.lockStatus = AAI_LockStatus.None
+end
+
+---Ends a trip to this unit that the repairer's own update would end too. Only a repairer sent
+---here is touched: a stale entry may be mending another vehicle by now, and one repairing through
+---a unit action is ended by that action's own deactivation. Its assignment is cleared; it is
+---unlocked and stopped only while EngineerControl holds it for the walk alone.
+---@param repairSquadID integer
+---@param stop? boolean Default: true
+function AAI_UnitInfo:ReleaseRepairer(repairSquadID, stop)
+	local info = AAI_C.GetSquadInfo(repairSquadID)
+	if not info or info.repairTargetID ~= self.id or not Squad_IsValid(repairSquadID) then return end
+	info.repairTargetID = 0
+	local repairSquad = Squad_FromID(repairSquadID)
+	-- A retreating engineer is held by EngineerControl as well; its retreat is not ours to end.
+	if info.lockStatus ~= AAI_LockStatus.EngineerControl or Squad_IsRetreating(repairSquad) then return end
+	-- One doing its repair is mending another vehicle (the second one queued with this trip), and
+	-- that repair is what keeps its lock.
+	local actions = info.repairActions
+	if actions then
+		for i=1,#actions do
+			if Squad_IsDoingAbility(repairSquad, actions[i].blueprint) then return end
+		end
+	end
+	info:Unlock()
+	if stop ~= false then
+		local sg = SGroup_CreateIfNotFound("aai_squadinfo_dismissrepairsquads")
+		SGroup_Single(sg, repairSquad)
+		Cmd_Stop(sg)
+	end
+end
+
+---@param stop? boolean Default: true
+---@param release? boolean Default: true. False forgets the repairers on this side only: they keep
+---their assignment, their lock and their order, and their own update decides whether the walk is
+---still worth it. True also releases each one through ReleaseRepairer.
+function AAI_UnitInfo:DismissRepairSquads(stop, release)
+	if release == nil then release = true end
+	for i=#self.repairSquads,1,-1 do
+		if release then self:ReleaseRepairer(self.repairSquads[i], stop) end
+	end
+	self.repairSquads = {}
+	self.isBeingHealed = false
+end
+
+function AAI_UnitInfo:OnPriorityQueueUpdate()
+	local healthPercent
+	if self.type == ST_ENTITY then
+		healthPercent = Entity_GetHealthPercentage(self.unit--[[@as Entity]])
+	else
+		healthPercent = Squad_GetHealthPercentage(self.unit--[[@as Squad]], true)
+	end
+	local hasRepairSquads = #self.repairSquads > 0
+	if healthPercent >= 1.0-eps and hasRepairSquads then
+		-- Done, not abandoned: a stop here would cut the second repair the engineer queued, and
+		-- its own RepairAssignment already drops a mended target.
+		self:DismissRepairSquads(false, false)
+	else
+		if hasRepairSquads then
+			AAI_C.VerifyRepairSquads(self)
+			hasRepairSquads = #self.repairSquads > 0
+		end
+		self.isBeingHealed = self.healthDelta > eps or hasRepairSquads
+	end
+	self.healthDelta = healthPercent - self.lastUpdateHealth
+	self.lastUpdateHealth = healthPercent
+	-- The queue's gap is not fixed, so a delta on its own says nothing about how fast
+	-- health is going. Recorded here because this is the only place that knows both ends.
+	local now = World_GetGameTime()
+	self.updateGap = max(0.0, now - (self.lastUpdateTime or now))
+	self.lastUpdateTime = now
+end
+
+function AAI_UnitInfo:Update()
+	self:UpdateBPNameReferences()
+	if self.activeAction then
+		self.activeAction:Update(self)
+	end
+end
+
+function AAI_UnitInfo:GetPlayerOwner()
+	if self.type == ST_ENTITY then
+		return Entity_GetPlayerOwner(self.unit--[[@as Entity]])
+	end
+	return Squad_GetPlayerOwner(self.unit--[[@as Squad]])
+end
+
+function AAI_UnitInfo:GetPosition()
+	if self.type == ST_ENTITY then
+		return Entity_GetPosition(self.unit--[[@as Entity]])
+	end
+	return Squad_GetPosition(self.unit--[[@as Squad]])
+end

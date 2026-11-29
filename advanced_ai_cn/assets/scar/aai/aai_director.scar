@@ -1,0 +1,806 @@
+-- The director: a team's read of where it stands and which points are its objectives, fed into
+-- the tasking that already exists as weights. docs/director-goals.md is the brief.
+--
+-- Every Director_Period seconds per team: each point's importance on one scale (its capture worth
+-- and what it cuts off), who holds it, and the believed enemy and own mass beside it; from those
+-- the team's lead -- held importance against the enemy's, the strength ratio and the ticket race --
+-- and each point's pull. A held point pulls squads by how surely it is attacked, more the further
+-- ahead the team is; a point the team does not hold pulls lone squads while it is unguarded, more
+-- the further behind, and a guarded one is left to groups. An important held point also gets an
+-- anchor: the strongest cover near it, ahead of it or a little behind, facing the threat.
+-- Readers: the task draw (AAI_Director.TaskPull), a defender's stand (AAI_Director.Anchor), the
+-- recruit price and the groups' capacity (AAI_Director.Stake, AAI_Director.FreeWeight), and a
+-- group's target (AAI_Director.ObjectiveNear).
+
+AAI_Director = {}
+
+---@class AAI_Director_Objective
+---@field id integer the point's entity id
+---@field i integer its index in AAI_C_MilitaryPoints
+---@field x number
+---@field z number
+---@field owner integer 0 neutral, else the holding team
+---@field imp number importance, the team's own scale
+---@field impN number importance over the map's largest
+---@field enemy number believed enemy mass beside it
+---@field own number own mass beside it
+---@field expect number the director's read of the expected attack, held points only (AAI_C.DefendExpect with Director_ExpectHomeCut)
+---@field xp number? AAI_C.DefendExpect as it reads, held points only
+---@field pressure number? how hard the enemy presses it, 0..1 (on a held point the approach read counted too)
+---@field pull number what it draws a free squad by, 0..
+---@field retake number what it draws a group by, for a guarded point the team does not hold
+---@field ax number? the anchor
+---@field az number?
+---@field tx number? the threat the anchor faces
+---@field tz number?
+---@field af number? the anchor's fighting factor
+---@field anchorAt number game time the anchor is read again
+---@field reach number? how much of the enemy's pressure counts by its walk to it, 0..1 (AAI_Director.ReachShare)
+---@field reachAt number? game time the reach is read again
+
+---@class AAI_Director_Team
+---@field next number
+---@field gap number -1 (held ground past what the team can hold: defend) .. 1 (short of it: expand), smoothed
+---@field raw number the gap before smoothing
+---@field cap number? the capability read, -1 .. 1
+---@field target number? the share of held ground the capability should hold
+---@field held number held importance over both teams' held, with the prior
+---@field ratio number the strength ratio read, with the AI efficiency discount
+---@field income number? the income ratio read (AAI_Tasking.IncomeRatio)
+---@field vp number the ticket race read
+---@field obj AAI_Director_Objective[]
+---@field byId table<integer, AAI_Director_Objective>
+---@field reads integer? reads so far, for the obj rows' throttle
+---@field effort table<integer, AAI_Director_Effort>? per AI player index, its main effort (Director_Effort*)
+
+---@class AAI_Director_Effort
+---@field id integer the objective's entity id
+---@field x number
+---@field z number
+---@field since number game time it became the effort
+
+-- Rebuilt on load rather than saved: every reading is seconds old.
+AAI_Director_Var = {
+	__skipsave = true,
+}
+
+local max = math.max
+local min = math.min
+local sqrt = math.sqrt
+local log = math.log
+local exp = math.exp
+local eps = 0.0001
+
+local scratchGroups = {}
+
+local function aai_dir_init()
+	AAI_Director_Var = {
+		__skipsave = true,
+		---@type AAI_Director_Team[]
+		team = {
+			{ next = 0.0, gap = 0.0, raw = 0.0, held = 0.5, ratio = 1.0, vp = 0.0, obj = {}, byId = {} },
+			{ next = 0.0, gap = 0.0, raw = 0.0, held = 0.5, ratio = 1.0, vp = 0.0, obj = {}, byId = {} },
+		},
+	}
+end
+
+---@param v number
+---@return number
+local function clamp(v, lo, hi)
+	if v < lo then return lo end
+	if v > hi then return hi end
+	return v
+end
+
+---@param teamIndex integer
+---@return AAI_Director_Team?
+local function aai_dir_team(teamIndex)
+	local v = AAI_Director_Var
+	if not v or not v.team then aai_dir_init() v = AAI_Director_Var end
+	return v.team[teamIndex]
+end
+
+---Whether the director is on for the player whose settings are current.
+---@return boolean
+function AAI_Director.On()
+	return AAI_Personality.Director_Enabled == true
+end
+
+---What the point is to the team: its capture worth (AAI_C.PointValue, which already carries fuel's want,
+---a victory point's ticket race and its early ramp) and the worth of the points it would cut off
+---(MilitaryPoint_DefendNeckWorth x neckWorth). Nothing for a destroyed point.
+---@param teamIndex integer
+---@param mp AAI_C_MilitaryPoint
+---@return number
+function AAI_Director.Importance(teamIndex, mp)
+	if TEUtils.GetScorchedEarthDamage(mp.entity) > 0.0 then return 0.0 end
+	local _, capture = AAI_C.PointValue(teamIndex, mp)
+	local neck = mp.neckWorth and mp.neckWorth[teamIndex] or 0.0
+	return max(0.0, capture) + AAI_Personality.MilitaryPoint_DefendNeckWorth * neck
+end
+
+---Where the threat to a point comes from: the nearest believed enemy body within Director_ThreatRange of
+---it, else the nearest enemy HQ.
+---@param enemy integer
+---@param x number
+---@param z number
+---@return number? tx
+---@return number? tz
+local function aai_dir_threat(enemy, x, z)
+	local P = AAI_Personality
+	local groups = AAI_POI.Near(scratchGroups, World_Pos(x, 0.0, z), P.Director_ThreatRange, nil, enemy, false)
+	local best, bx, bz = math.huge, nil, nil
+	for i = 1, #groups do
+		local g = groups[i]
+		if (g.believed or 0.0) > 0.0 then
+			local d = (g.x - x) ^ 2 + (g.z - z) ^ 2
+			if d < best then best, bx, bz = d, g.x, g.z end
+		end
+	end
+	if bx then return bx, bz end
+	for i = 1, World_GetPlayerCount() do
+		local hq = AAI_D_Var.HQPositions[i]
+		if hq and TEUtils.TeamIndex(World_GetPlayerAt(i)) == enemy then
+			local d = (hq.x - x) ^ 2 + (hq.z - z) ^ 2
+			if d < best then best, bx, bz = d, hq.x, hq.z end
+		end
+	end
+	return bx, bz
+end
+
+---How much of the enemy's pressure on a held point at (x, z) counts, by the walk from where it comes (tx, tz): the
+---straight line over the route between them (AAI_C.RouteWalk), each with Director_ReachSlack added, at most 1. A point
+---across a river from the enemy, reached only round by the one crossing, is pressed for a fraction. 1 without a route
+---read, and with the slack below 0.
+---@param x number
+---@param z number
+---@param tx number
+---@param tz number
+---@return number 0..1
+function AAI_Director.ReachShare(x, z, tx, tz)
+	local S = AAI_Personality.Director_ReachSlack
+	if S < 0.0 then return 1.0 end
+	local walk = AAI_C.RouteWalk(World_Pos(tx, 0.0, tz), World_Pos(x, 0.0, z))
+	if not walk then return 1.0 end
+	local d = sqrt((tx - x) ^ 2 + (tz - z) ^ 2)
+	return min(1.0, (d + S) / max(eps, walk + S))
+end
+
+---The anchor of a point: the cover cell within Director_AnchorRadius of it that is best to fight from
+---against (tx, tz) -- its cover value times its strongpoint factor (AAI_CoverMap.FightFactor), times how
+---near the flag it is, and times how far it stands on the threat's side: anywhere in front is as good,
+---and behind it fades out past Director_BehindFar. People hold a point from just behind it as often as
+---from in front; much further back hands the capture over.
+---@param o AAI_Director_Objective
+---@param teamIndex integer
+---@return integer cells looked at
+local function aai_dir_anchor(o, teamIndex)
+	local P = AAI_Personality
+	local tx, tz = aai_dir_threat(TEUtils.EnemyTeamIndex(teamIndex), o.x, o.z)
+	o.ax, o.az, o.af = nil, nil, nil
+	if not tx or not tz or not AAI_CoverMap.Ready() then return 0 end
+	local dx, dz = tx - o.x, tz - o.z
+	local dl = sqrt(dx * dx + dz * dz)
+	if dl < 1.0 then return 0 end
+	local ux, uz = dx / dl, dz / dl
+	local R = P.Director_AnchorRadius
+	local far, distW, w = P.Director_BehindFar, P.Director_AnchorDistWeight, P.Strongpoint_Infantry
+	local fightOn = AAI_CoverMap.FightReady()
+	local x, z, v, s, looked = AAI_CoverMap.Best(o.x, o.z, R, P.CoverMap_MinCover, function(cx, cz, value, dist, k)
+		local along = (cx - o.x) * ux + (cz - o.z) * uz
+		local side = 1.0
+		if along < 0.0 then side = 1.0 / (1.0 + (-along / far) ^ 4) end
+		local f = fightOn and AAI_CoverMap.FightFactor(k, cx, cz, tx, tz, w) or 1.0
+		return value * f * side * (1.0 - distW * dist / R)
+	end, teamIndex)
+	if x and z then
+		o.ax, o.az = x, z
+		o.af = s and v and v > eps and s / v or nil
+	end
+	o.tx, o.tz = tx, tz
+	return looked
+end
+
+---One of a player's AI cheats as it was applied (AAI_C.ApplyCheats reads the same): the difficulty's value or the
+---lobby's custom one, scaled by the team bonus; 1 where the match carries none.
+---@param key string
+---@param difficulty integer
+---@param scale number
+---@return number
+local function aai_dir_cheat(key, difficulty, scale)
+	local tbl = AAI_CheatTable(key)
+	return tbl and AAI_CheatValue(tbl, key, difficulty, scale) or 1.0
+end
+
+---The AI bonuses a player got, as one multiplier on what its army is worth: its income bonus -- manpower,
+---munitions and fuel, each weighted by the base income the resource brings it now times what the resource is
+---worth (manpower 1, Resource_MunitionsWorth, Resource_FuelWorth) -- over its upkeep multiplier, since an army's
+---lasting size goes as income over upkeep, and over its infantry's received accuracy, since fewer hits taken is
+---more health. 1 with no bonus.
+---@param playerIndex integer
+---@return number
+local function aai_dir_bonus(playerIndex)
+	local P = AAI_Personality
+	local player = World_GetPlayerAt(playerIndex)
+	local difficulty = AAI_Manager.CheatDifficulty(playerIndex) or AAI_C.GetDifficulty(playerIndex)
+	local scale = AAI_Setup.TeamBonusScale(TEUtils.TeamIndex(player))
+	local mp = aai_dir_cheat('manpower', difficulty, scale)
+	local mu = aai_dir_cheat('munitions', difficulty, scale)
+	local fu = aai_dir_cheat('fuel', difficulty, scale)
+	local wMp = max(0.0, Player_GetResourceRate(player, RT_Manpower)) / max(eps, mp)
+	local wMu = max(0.0, Player_GetResourceRate(player, RT_Munition)) / max(eps, mu) * P.Resource_MunitionsWorth
+	local wFu = max(0.0, Player_GetResourceRate(player, RT_Fuel)) / max(eps, fu) * P.Resource_FuelWorth
+	local w = wMp + wMu + wFu
+	local income = w > eps and (wMp * mp + wMu * mu + wFu * fu) / w or mp
+	return income / max(eps, aai_dir_cheat('upkeep', difficulty, scale))
+		/ max(eps, aai_dir_cheat('infantry_received_acc', difficulty, scale))
+end
+
+---What one player's army counts for in the strength ratio: 1 for a person, and for a player carrying the AI's
+---cheats (AAI_Manager.HasCheats, whichever AI) its bonuses (aai_dir_bonus) to the power of minus
+---Director_AIEfficiencyExp, within Director_AIEfficiencyMin..Max. An AI on Standard has no bonus and reads an even
+---army as even; Easy is penalised and reads its army as worth more; Hard and Expert less.
+---@param playerIndex integer
+---@return number
+local function aai_dir_playerEfficiency(playerIndex)
+	if not (AAI_Manager and AAI_Manager.HasCheats(playerIndex)) then return 1.0 end
+	local P = AAI_Personality
+	local bonus = aai_dir_bonus(playerIndex)
+	if bonus <= eps then return P.Director_AIEfficiencyMax end
+	return clamp(bonus ^ -P.Director_AIEfficiencyExp, P.Director_AIEfficiencyMin, P.Director_AIEfficiencyMax)
+end
+
+---The share of a team's army its players' efficiency leaves (aai_dir_playerEfficiency), averaged over the team.
+---@param teamIndex integer
+---@return number
+local function aai_dir_efficiency(teamIndex)
+	local sum, n = 0.0, 0
+	for i = 1, World_GetPlayerCount() do
+		if TEUtils.TeamIndex(World_GetPlayerAt(i)) == teamIndex then
+			n = n + 1
+			sum = sum + aai_dir_playerEfficiency(i)
+		end
+	end
+	return n > 0 and sum / n or 1.0
+end
+
+---Each AI player's main effort (Director_Effort*): the objective scoring best on what it asks of the army -- an
+---unheld one its importance times the expand scale, a held one its importance times its attack read and the
+---defend scale -- by nearness to the player's field infantry, its lane affinity and the effort it has now, which
+---counts as near whatever the army's centre reads: the army walking to it must not make another nearer. Not the
+---pulls: they fall as our own squads arrive, which turned the effort away the moment the army got there. Players
+---with no infantry out read from their HQ. A losing ticket race draws the players onto one objective: each reads
+---an objective at Director_EffortShareRace x the race lean of the team's mean score over it, the rest its own.
+---@param st AAI_Director_Team
+---@param teamIndex integer
+---@param now number
+---@param holdScale number the defend scale of the read (1 + Director_DefendHold x defend)
+---@param takeScale number the expand scale of the read, the opening's cut included
+---@return number cost
+local function aai_dir_efforts(st, teamIndex, now, holdScale, takeScale)
+	local P = AAI_Personality
+	local obj = st.obj
+	st.effort = st.effort or {}
+	local sx, sz, sn = {}, {}, {}
+	local read = 0
+	AAI_C.ForEachSquadInfo(function(si)
+		local squad = si.squad
+		if not squad or not Squad_IsValid(si.squadID) then return end
+		local player = Squad_GetPlayerOwner(squad)
+		if TEUtils.TeamIndex(player) ~= teamIndex then return end
+		read = read + 1
+		if TEUtils.IsSquadVehicle(squad) or Squad_HasTeamWeapon(squad) or Squad_IsRetreating(squad) then return end
+		local p = World_GetPlayerIndex(player)
+		local pos = Squad_GetPosition(squad)
+		local hq = AAI_D_Var.HQPositions[p]
+		if hq and (pos.x - hq.x) ^ 2 + (pos.z - hq.z) ^ 2 < P.Director_ObjectiveRadius ^ 2 then return end
+		sx[p], sz[p], sn[p] = (sx[p] or 0.0) + pos.x, (sz[p] or 0.0) + pos.z, (sn[p] or 0) + 1
+	end)
+	local reach = max(1.0, P.Director_EffortReach)
+	local nearShare = P.Director_EffortNearShare
+	local lean = AAI_Director.RaceLean(teamIndex)
+	local share = min(1.0, P.Director_EffortShareRace * lean)
+	local vpLift = 1.0 + P.Director_EffortRaceVP * lean
+	local players, scores, cxs, czs = {}, {}, {}, {}
+	for p = 1, World_GetPlayerCount() do
+		if AAI_Players[p] and TEUtils.TeamIndex(World_GetPlayerAt(p)) == teamIndex then
+			local cx, cz = nil, nil
+			if (sn[p] or 0) > 0 then
+				cx, cz = sx[p] / sn[p], sz[p] / sn[p]
+			else
+				local hq = AAI_D_Var.HQPositions[p]
+				if hq then cx, cz = hq.x, hq.z end
+			end
+			local cur = st.effort[p]
+			local sp = {}
+			if cx and cz then
+				for i = 1, #obj do
+					local o = obj[i]
+					local v
+					if o.owner == teamIndex then
+						v = o.impN * max(P.Director_ExpectShare * o.expect, o.pressure or 0.0) * holdScale
+					else
+						v = o.impN * takeScale
+					end
+					local s = 0.0
+					if v > 0.0 then
+						local isCur = cur ~= nil and cur.id == o.id
+						local near = isCur and 1.0 or max(0.0, 1.0 - sqrt((o.x - cx) ^ 2 + (o.z - cz) ^ 2) / reach)
+						s = v * (1.0 - nearShare + nearShare * near)
+							* max(0.0, 1.0 + P.Director_EffortLane * AAI_C.LaneAffinity(p, o.x, o.z))
+						if isCur then s = s * (1.0 + P.Director_EffortKeep) end
+						local mp = AAI_C_MilitaryPoints[o.i]
+						if mp and mp.isVP then s = s * vpLift end
+					end
+					sp[i] = s
+				end
+			end
+			players[#players + 1] = p
+			scores[p], cxs[p], czs[p] = sp, cx, cz
+		end
+	end
+	for k = 1, #players do
+		local p = players[k]
+		local sp, cx, cz = scores[p], cxs[p], czs[p]
+		local cur = st.effort[p]
+		local best, bestS, second, secondS = nil, 0.0, nil, 0.0
+		for i = 1, #obj do
+			local s = sp[i] or 0.0
+			if share > 0.0 then
+				local mean = 0.0
+				for q = 1, #players do mean = mean + (scores[players[q]][i] or 0.0) end
+				s = (1.0 - share) * s + share * mean / #players
+			end
+			if s > bestS then
+				second, secondS = best, bestS
+				best, bestS = obj[i], s
+			elseif s > secondS then
+				second, secondS = obj[i], s
+			end
+		end
+		do
+			if best then
+				if not cur or cur.id ~= best.id then
+					st.effort[p] = { id = best.id, x = best.x, z = best.z, since = now }
+				end
+			else
+				st.effort[p] = nil
+			end
+			if AAI_CombatLog then
+				local e = st.effort[p]
+				-- The pick's holder, how far it stands on our side, its expected attack before and after the home cut,
+				-- the take scale unheld ground read, its lane affinity, and the runner-up.
+				local held, alg, xp, xph, lat
+				if best then
+					held = best.owner == teamIndex and 1 or 0
+					alg = AAI_C.HomeShare(teamIndex, World_Pos(best.x, 0.0, best.z))
+					if held == 1 then xp, xph = best.xp, best.expect end
+					lat = AAI_C.LaneAffinity(p, best.x, best.z)
+				end
+				AAI_CombatLog_Director(teamIndex, "effort", "p", p, "pid", e and e.id, "x", e and e.x, "z", e and e.z,
+					"s", bestS, "n", sn[p] or 0, "cx", cx, "cz", cz, "since", e and e.since,
+					"held", held, "alg", alg, "xp", xp, "xph", xph, "tks", takeScale, "lat", lat,
+					"p2", second and second.id, "s2", second and secondS)
+			end
+		end
+	end
+	return read * P.Director_EffortSquadCost
+end
+
+---How far a losing ticket race leans the team to attack, 0..1: AAI_Tasking.VPRace above 0, nothing while it is
+---level or winning.
+---@param teamIndex integer
+---@return number
+function AAI_Director.RaceLean(teamIndex)
+	return max(0.0, min(1.0, AAI_Tasking.VPRace(teamIndex)))
+end
+
+---How much a place lies at a player's main effort, 0..1: 1 - its distance from the effort / Director_EffortRadius,
+---the radius widened by a losing race (Director_EffortRaceRadius); 0 with no effort or the director off.
+---@param playerIndex integer
+---@param x number
+---@param z number
+---@return number
+function AAI_Director.EffortAt(playerIndex, x, z)
+	if not AAI_Director.On() or AAI_Personality.Director_EffortPull <= 0.0 then return 0.0 end
+	local teamIndex = TEUtils.TeamIndex(World_GetPlayerAt(playerIndex))
+	local st = aai_dir_team(teamIndex)
+	local e = st and st.effort and st.effort[playerIndex]
+	if not e then return 0.0 end
+	local radius = AAI_Personality.Director_EffortRadius
+		* (1.0 + AAI_Personality.Director_EffortRaceRadius * AAI_Director.RaceLean(teamIndex))
+	return max(0.0, 1.0 - sqrt((e.x - x) ^ 2 + (e.z - z) ^ 2) / max(1.0, radius))
+end
+
+---Read the team: every point, the lead, and the pulls. Throttled to Director_Period.
+---@param teamIndex integer
+---@param now number
+---@return number cost
+function AAI_Director.Update(teamIndex, now)
+	local P = AAI_Personality
+	if not AAI_Director.On() then return 0.0 end
+	local st = aai_dir_team(teamIndex)
+	if not st or now < st.next then return 0.0 end
+	st.next = now + P.Director_Period
+	local pts = AAI_C_MilitaryPoints
+	if not pts or #pts == 0 then return 0.0 end
+	local enemy = TEUtils.EnemyTeamIndex(teamIndex)
+	local cost = P.Director_UpdateCost
+	local obj, byId = st.obj, st.byId
+
+	-- The points: importance, owner and the mass beside each.
+	local topImp, sumImp, ownImp, enemyImp, n = 0.0, 0.0, 0.0, 0.0, 0
+	local radius = P.Director_ObjectiveRadius
+	for i = 1, #pts do
+		local mp = pts[i]
+		local e = mp.entity
+		local o = obj[i]
+		local id = Entity_GetID(e)
+		if not o or o.id ~= id then
+			local p = Entity_GetPosition(e)
+			o = { id = id, i = i, x = p.x, z = p.z, owner = 0, imp = 0.0, impN = 0.0, enemy = 0.0, own = 0.0,
+				expect = 0.0, pull = 0.0, retake = 0.0, anchorAt = 0.0 }
+			obj[i] = o
+			byId[id] = o
+		end
+		o.owner = World_OwnsEntity(e) and 0 or TEUtils.TeamIndex(Entity_GetPlayerOwner(e))
+		o.imp = AAI_Director.Importance(teamIndex, mp)
+		o.enemy, o.own = AAI_POI.BalanceAt(World_Pos(o.x, 0.0, o.z), teamIndex, radius)
+		if o.imp > topImp then topImp = o.imp end
+		sumImp = sumImp + o.imp
+		n = n + 1
+		if o.owner == teamIndex then ownImp = ownImp + o.imp elseif o.owner == enemy then enemyImp = enemyImp + o.imp end
+	end
+	cost = cost + n * P.Director_PointUnitCost * ((AAI_POI_Var.UnitCount or 0) + (AAI_POI_Var.OwnUnitCount or 0))
+
+	-- Held importance against the enemy's held importance, with a prior of Director_HeldPrior average points
+	-- a side so two points to none in the opening is not a rout: 0.5 is even ground.
+	local k = P.Director_HeldPrior * sumImp / max(1, n)
+	st.held = (ownImp + k) / max(eps, ownImp + enemyImp + 2.0 * k)
+	local tstate = AAI_Tasking.Deliberateness(teamIndex)
+	-- The strength ratio with each player's efficiency (aai_dir_playerEfficiency): an AI with a bonus bought its
+	-- army cheaper than its weight says, so a team of people and AIs reads its strength right.
+	st.ratio = (tstate and tstate.tradeRatio or 1.0) * aai_dir_efficiency(teamIndex) / aai_dir_efficiency(enemy)
+	local full = log(P.Director_RatioFull)
+	local strength = clamp(log(max(eps, st.ratio)) / full, -1.0, 1.0)
+	-- Income, upkeep and the AI's bonuses all show in the resource rates: where the army is heading.
+	st.income = AAI_Tasking.IncomeRatio(teamIndex)
+	local income = clamp(log(max(eps, st.income)) / full, -1.0, 1.0)
+	st.cap = clamp(P.Director_CapStrength * strength + P.Director_CapIncome * income, -1.0, 1.0)
+	-- The ground that capability should hold, raised by a ticket race the team is losing (VPRace > 0), and how
+	-- far the held ground stands from it: short of it the team expands -- lone squads to unheld ground, more
+	-- groups -- and past it, it defends what it has. A stronger army on even ground pushes; ground taken
+	-- beyond what the army can hold is held from strong positions.
+	st.vp = AAI_Tasking.VPRace(teamIndex)
+	st.target = clamp(0.5 + P.Director_TargetSlope * st.cap + P.Director_TargetVP * st.vp,
+		P.Director_TargetMin, P.Director_TargetMax)
+	st.raw = clamp((st.target - st.held) / P.Director_GapFull, -1.0, 1.0)
+	st.gap = st.gap + (st.raw - st.gap) * P.Director_GapSmooth
+	local expand, defend = max(0.0, st.gap), max(0.0, -st.gap)
+
+	-- The pulls.
+	local supply = P.Director_SupplyMass
+	local holdScale = 1.0 + P.Director_DefendHold * defend
+	-- A team concentrating on one body (AAI_Tasking.Focus) still expects the ground it thinned to be
+	-- attacked: its held points away from the focus keep a pull, so a stall force stays on them.
+	local focus = AAI_Tasking.Focus(teamIndex)
+	local focusSpan = max(1.0, P.Director_FocusFar - P.Director_FocusNear)
+	-- The opening is tuned on its own (the fuel focus, captures, pairs): the pull to unheld ground comes
+	-- in as the fuel focus goes, Director_OpeningTakeCut of it held back while the focus is full.
+	local takeScale = (1.0 + P.Director_ExpandTake * expand)
+		* max(0.0, 1.0 - P.Director_OpeningTakeCut * AAI_C.FuelFocus())
+	local cells, anchors = 0, 0
+	for i = 1, #pts do
+		local o = obj[i]
+		o.impN = topImp > eps and o.imp / topImp or 0.0
+		local pressure = o.enemy > 0.0 and o.enemy / (o.enemy + o.own + supply) or 0.0
+		local fed = 1.0 / (1.0 + o.own / supply)
+		if o.owner == teamIndex then
+			-- An enemy walking up to a held point presses it before it stands on it: the wider read counts
+			-- at Director_ApproachShare. The race to a point is lost from further out than its circle.
+			if P.Director_ApproachShare > 0.0 then
+				local far, ownFar = AAI_POI.BalanceAt(World_Pos(o.x, 0.0, o.z), teamIndex, P.Director_ApproachRadius)
+				cost = cost + P.Director_PointUnitCost * ((AAI_POI_Var.UnitCount or 0) + (AAI_POI_Var.OwnUnitCount or 0))
+				if far > 0.0 then
+					pressure = max(pressure, P.Director_ApproachShare * far / (far + ownFar + supply))
+				end
+			end
+			local at = World_Pos(o.x, 0.0, o.z)
+			local raw, hangs, own = AAI_C.DefendExpect(teamIndex, pts[i], at)
+			o.xp = raw
+			-- What the ground hangs on a point is attacked wherever the point stands, but the team's own read of it
+			-- counts less the further the point stands on our side: a gate by the HQ is not the expected attack while
+			-- nobody is near it. An enemy beside it still counts in full, through the pressure.
+			local homeCut = P.Director_ExpectHomeCut
+			o.expect = homeCut > 0.0 and max(own, hangs * (1.0 - homeCut * AAI_C.HomeShare(teamIndex, at))) or raw
+			local expect = o.expect
+			if focus then
+				local away = clamp((sqrt((o.x - focus.x) ^ 2 + (o.z - focus.z) ^ 2) - P.Director_FocusNear) / focusSpan, 0.0, 1.0)
+				expect = max(expect, P.Director_FocusAwayExpect * away)
+			end
+			-- The enemy presses it, and is expected at it, only as hard as it can walk there (AAI_Director.ReachShare).
+			if now >= (o.reachAt or 0.0) then
+				local tx, tz = aai_dir_threat(enemy, o.x, o.z)
+				o.reach = tx and tz and AAI_Director.ReachShare(o.x, o.z, tx, tz) or 1.0
+				o.reachAt = now + P.Director_ReachRefresh
+				cost = cost + P.Director_ReachCost
+			end
+			local reach = o.reach or 1.0
+			pressure = pressure * reach
+			expect = expect * reach
+			o.pull = o.impN * max(P.Director_ExpectShare * expect, pressure) * holdScale * fed
+			o.retake = 0.0
+			o.pressure = pressure
+			if o.impN >= P.Director_AnchorMin and now >= o.anchorAt and anchors < P.Director_AnchorsPerRead then
+				anchors = anchors + 1
+				cells = cells + aai_dir_anchor(o, teamIndex)
+				o.anchorAt = now + P.Director_AnchorRefresh
+			end
+		else
+			o.expect, o.xp = 0.0, 0.0
+			-- Unguarded ground draws lone squads; guarded ground is left to groups (o.retake).
+			o.pull = o.impN * (1.0 - pressure) ^ P.Director_GuardExp * takeScale * fed
+			o.retake = o.impN * pressure * takeScale
+			o.pressure = pressure
+			o.ax, o.az = nil, nil
+		end
+	end
+	cost = cost + cells * P.Director_AnchorCellCost
+	if P.Director_EffortPull > 0.0 then cost = cost + aai_dir_efforts(st, teamIndex, now, holdScale, takeScale) end
+
+	if AAI_CombatLog then
+		local top1, top2, top3 = nil, nil, nil
+		for i = 1, #obj do
+			local o = obj[i]
+			if not top1 or o.pull > top1.pull then top1, top2, top3 = o, top1, top2
+			elseif not top2 or o.pull > top2.pull then top2, top3 = o, top2
+			elseif not top3 or o.pull > top3.pull then top3 = o end
+		end
+		AAI_CombatLog_Director(teamIndex, "read", "gap", st.gap, "raw", st.raw, "held", st.held,
+			"target", st.target, "cap", st.cap, "ratio", st.ratio, "inc", st.income, "vp", st.vp, "own", ownImp, "foe", enemyImp, "cells", cells,
+			"p1", top1 and top1.id, "v1", top1 and top1.pull, "p2", top2 and top2.id, "v2", top2 and top2.pull,
+			"p3", top3 and top3.id, "v3", top3 and top3.pull)
+		st.reads = (st.reads or 0) + 1
+		for i = 1, st.reads % P.Director_LogEvery == 0 and #obj or 0 do
+			local o = obj[i]
+			if o.impN > 0.0 then
+				AAI_CombatLog_Director(teamIndex, "obj", "pid", o.id, "x", o.x, "z", o.z, "own", o.owner,
+					"imp", o.impN, "em", o.enemy, "om", o.own, "exp", o.expect, "xp", o.xp, "pull", o.pull, "rtk", o.retake,
+					"ax", o.ax, "az", o.az, "af", o.af)
+			end
+		end
+	end
+	return cost
+end
+
+---How far the team's held ground stands from what its capability should hold: 1 short of it (expand), -1
+---past it (defend); 0 before the first read or with the director off.
+---@param teamIndex integer
+---@return number
+function AAI_Director.Gap(teamIndex)
+	if not AAI_Director.On() then return 0.0 end
+	local st = aai_dir_team(teamIndex)
+	return st and st.gap or 0.0
+end
+
+---@param teamIndex integer
+---@param mp AAI_C_MilitaryPoint
+---@return AAI_Director_Objective?
+local function aai_dir_obj(teamIndex, mp)
+	local st = aai_dir_team(teamIndex)
+	return st and st.byId[Entity_GetID(mp.entity)]
+end
+
+---What a point draws a free squad's task pick by, as `1 + Director_TaskPull x pull` on its weight.
+---@param teamIndex integer
+---@param mp AAI_C_MilitaryPoint
+---@return number
+function AAI_Director.TaskPull(teamIndex, mp)
+	if not AAI_Director.On() then return 0.0 end
+	local o = aai_dir_obj(teamIndex, mp)
+	return o and o.pull or 0.0
+end
+
+---A point's importance over the map's largest at the last read (impN); nil with the director off or before its
+---first read of the point.
+---@param teamIndex integer
+---@param mp AAI_C_MilitaryPoint
+---@return number?
+function AAI_Director.ImportanceN(teamIndex, mp)
+	if not AAI_Director.On() then return nil end
+	local o = aai_dir_obj(teamIndex, mp)
+	return o and o.impN or nil
+end
+
+---The believed enemy mass beside a point at the last read (AAI_POI.BalanceAt over Director_ObjectiveRadius); nil
+---with the director off or before its first read of the point.
+---@param teamIndex integer
+---@param mp AAI_C_MilitaryPoint
+---@return number?
+function AAI_Director.EnemyNear(teamIndex, mp)
+	if not AAI_Director.On() then return nil end
+	local o = aai_dir_obj(teamIndex, mp)
+	return o and o.enemy or nil
+end
+
+---How hard the enemy presses a point, 0..1: its believed mass beside the point over that and ours plus
+---Director_SupplyMass. 0 before the first read or with the director off.
+---@param teamIndex integer
+---@param mp AAI_C_MilitaryPoint
+---@return number
+function AAI_Director.Pressure(teamIndex, mp)
+	if not AAI_Director.On() then return 0.0 end
+	local o = aai_dir_obj(teamIndex, mp)
+	if not o or o.enemy <= 0.0 then return 0.0 end
+	return o.enemy / (o.enemy + o.own + AAI_Personality.Director_SupplyMass)
+end
+
+---What a held point draws a vehicle's or a team weapon's task pick by: its pull. A point the team does not hold
+---draws nothing unless `take` is given: neither takes ground; vehicles keep their own lanes and flank lean, guns
+---their company and sightlines, and this only brings them where held ground is pressed or expected to be. A
+---vehicle on a team losing the ticket race reads the rest too, at `take` x the larger of its pull and retake.
+---@param teamIndex integer
+---@param mp AAI_C_MilitaryPoint
+---@param take number? what unheld ground counts at
+---@return number
+function AAI_Director.HeldPull(teamIndex, mp, take)
+	if not AAI_Director.On() then return 0.0 end
+	local o = aai_dir_obj(teamIndex, mp)
+	if not o then return 0.0 end
+	if o.owner == teamIndex then return o.pull end
+	if take and take > 0.0 then return take * max(o.pull, o.retake) end
+	return 0.0
+end
+
+---A held point's anchor and the threat it faces, when it has one.
+---@param teamIndex integer
+---@param mp AAI_C_MilitaryPoint
+---@return number? ax
+---@return number? az
+---@return number? tx
+---@return number? tz
+function AAI_Director.Anchor(teamIndex, mp)
+	if not AAI_Director.On() then return nil end
+	local o = aai_dir_obj(teamIndex, mp)
+	if not o or o.owner ~= teamIndex or not o.ax then return nil end
+	return o.ax, o.az, o.tx, o.tz
+end
+
+---What a squad standing at (x, z) is holding for the team, 0..1: the largest pull of a held point within
+---Director_StakeRadius, fading to nothing there. A group taking it pays this (AAI_Tasking.DefendStakeAt).
+---@param teamIndex integer
+---@param x number
+---@param z number
+---@return number
+function AAI_Director.Stake(teamIndex, x, z)
+	if not AAI_Director.On() then return 0.0 end
+	local st = aai_dir_team(teamIndex)
+	if not st then return 0.0 end
+	local R = AAI_Personality.Director_StakeRadius
+	local best = 0.0
+	local obj = st.obj
+	for i = 1, #obj do
+		local o = obj[i]
+		if o.owner == teamIndex and o.pull > best then
+			local d = sqrt((o.x - x) ^ 2 + (o.z - z) ^ 2)
+			if d < R then
+				local s = o.pull * (1.0 - d / R)
+				if s > best then best = s end
+			end
+		end
+	end
+	return min(1.0, best)
+end
+
+---The free army as the groups may count it: each free squad less what it holds (AAI_Director.Stake) times
+---Director_FreeStakeWeight. A team whose free squads stand on its objectives sends fewer of them away.
+---@param teamIndex integer
+---@param free AAI_SquadInfo[]
+---@param n integer how many of `free` to count
+---@return number
+function AAI_Director.FreeWeight(teamIndex, free, n)
+	if not AAI_Director.On() then return n end
+	local wgt = AAI_Personality.Director_FreeStakeWeight
+	if wgt <= 0.0 then return n end
+	local total = 0.0
+	for i = 1, n do
+		local si = free[i]
+		local squad = si and si.squad
+		if squad and Squad_IsValid(si.squadID) then
+			local p = Squad_GetPosition(squad)
+			total = total + max(0.0, 1.0 - wgt * AAI_Director.Stake(teamIndex, p.x, p.z))
+		end
+	end
+	return total
+end
+
+---The team's intensity at a front, 0..: how readily a line facing a body at (x, z) pushes, the bar divided by
+---it. A team that should defend eases off most where it is not locally stronger; a front away from the
+---team's focus eases off, so the side a two-against-one thins stalls rather than pushes; a team short of
+---its ground presses harder where it is locally stronger. Within Director_IntensityMin..Max.
+---@param teamIndex integer
+---@param x number
+---@param z number
+---@return number intensity
+---@return number cost
+function AAI_Director.Intensity(teamIndex, x, z)
+	if not AAI_Director.On() then return 1.0, 0.0 end
+	local P = AAI_Personality
+	local st = aai_dir_team(teamIndex)
+	if not st then return 1.0, 0.0 end
+	local gap = st.gap or 0.0
+	local expand, defend = max(0.0, gap), max(0.0, -gap)
+	local enemy, own = AAI_POI.BalanceAt(World_Pos(x, 0.0, z), teamIndex, P.Director_ObjectiveRadius)
+	local cost = P.Director_PointUnitCost * ((AAI_POI_Var.UnitCount or 0) + (AAI_POI_Var.OwnUnitCount or 0))
+	local local_ = own / (own + enemy + P.Director_SupplyMass)
+	local away = 0.0
+	local focus = AAI_Tasking.Focus(teamIndex)
+	if focus then
+		away = clamp((sqrt((x - focus.x) ^ 2 + (z - focus.z) ^ 2) - P.Director_FocusNear)
+			/ max(1.0, P.Director_FocusFar - P.Director_FocusNear), 0.0, 1.0)
+	end
+	local i = 1.0 - P.Director_IntensityDefend * defend * (1.0 - local_) - P.Director_IntensityAway * away
+		+ P.Director_IntensityExpand * expand * local_
+	-- Ground the enemy was just seen leaving is pushed into while its squads are away (Tasking_Window*).
+	local window = P.Director_WindowIntensity > 0.0 and AAI_Tasking.WindowAt(teamIndex, x, z) or 0.0
+	return clamp(i, P.Director_IntensityMin, P.Director_IntensityMax) * (1.0 + P.Director_WindowIntensity * window), cost
+end
+
+---The groups' share of the free army, multiplied: up while the team is short of the ground its capability
+---should hold (it pushes), down while past it (it holds what it has).
+---@param teamIndex integer
+---@return number
+function AAI_Director.CapacityMult(teamIndex)
+	if not AAI_Director.On() then return 1.0 end
+	local P = AAI_Personality
+	local gap = AAI_Director.Gap(teamIndex)
+	return max(0.0, 1.0 + P.Director_ExpandCapacityLift * max(0.0, gap) - P.Director_DefendCapacityCut * max(0.0, -gap))
+end
+
+---How much an objective stands near an enemy body at (x, z), for a group's target: the largest retake
+---pull (a point the team does not hold, guarded) or hold pull (a held point under pressure) within
+---Director_ObjectiveRadius plus `radius`.
+---@param teamIndex integer
+---@param x number
+---@param z number
+---@param radius number? the body's own extent
+---@return number
+function AAI_Director.ObjectiveNear(teamIndex, x, z, radius)
+	if not AAI_Director.On() then return 0.0 end
+	local st = aai_dir_team(teamIndex)
+	if not st then return 0.0 end
+	local R = AAI_Personality.Director_ObjectiveRadius + (radius or 0.0)
+	local R2 = R * R
+	local best = 0.0
+	local obj = st.obj
+	for i = 1, #obj do
+		local o = obj[i]
+		local v = o.owner == teamIndex and o.pull or o.retake
+		if v > best and (o.x - x) ^ 2 + (o.z - z) ^ 2 <= R2 then best = v end
+	end
+	return best
+end
+
+function AAI_Director.Reset()
+	aai_dir_init()
+end
+
+--#region Save restore
+
+-- Same reason as AAI_POI: a saved copy of this table's functions comes back without the
+-- file-scope locals they closed over, so the load's own closures are put back.
+local aai_director_freshMethods = {}
+for name, value in pairs(AAI_Director) do
+	if type(value) == "function" then
+		aai_director_freshMethods[name] = value
+	end
+end
+
+function AAI_Director_OnGameRestore()
+	for name, value in pairs(aai_director_freshMethods) do
+		AAI_Director[name] = value
+	end
+	aai_dir_init()
+end
+
+--#endregion

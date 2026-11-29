@@ -1,0 +1,3655 @@
+-- The map's cover, baked at the start of a match and kept current slowly: terrain cover sampled
+-- on a CoverMap_Cell lattice over the playable area, and every neutral entity that gives cover
+-- stamped over its own radius, both on TEUtils.GetCoverValue's scale. It answers what the
+-- per-squad search cannot afford to: where real cover is within a walk rather than a step, and
+-- how much of a route runs past it. The per-squad search stays the judge of the spot itself.
+-- The same pass stamps the blockers -- what stops a shot (TE_BPShotBlock) and what blocks sight
+-- (TE_BPLOS), owned or neutral -- for AAI_CoverMap.Line.
+
+local floor = math.floor
+local ceil = math.ceil
+local max = math.max
+local min = math.min
+local sqrt = math.sqrt
+local abs = math.abs
+local huge = math.huge
+local exp = math.exp
+local atan = math.atan
+local cos, sin, pi = math.cos, math.sin, math.pi
+
+-- Rebuilt on load: the terrain never needs saving and the entities are restamped in a minute.
+AAI_CoverMap_Var = {
+	__skipsave = true,
+	---@type number[] terrain cover by cell, -1 before it is sampled
+	terrain = {},
+	---@type number[] the strongest cover entity over each cell, from the last whole pass
+	entity = {},
+	---@type number[] where that entity stands -- the nearest of the strongest -- so a cell can be
+	---read for which side of it it lies on
+	entityX = {},
+	---@type number[]
+	entityZ = {},
+	---@type number[] the pass being stamped, swapped in when it completes
+	stamping = {},
+	---@type number[]
+	stampingX = {},
+	---@type number[]
+	stampingZ = {},
+	---@type table<integer, string> cells a shot blocker covers, by the blueprint that stamped it, from the last whole pass
+	shot = {},
+	---@type table<integer, string> cells a sight blocker covers, the same
+	fog = {},
+	stampShot = {},
+	stampFog = {},
+	neutralCount = 0, -- the pass's group holds the neutral entities first, then every player's
+	grid = nil, -- { ox, oz, nx, nz, cell }
+	terrainCursor = 0,
+	terrainDone = false,
+	refreshCursor = 0, -- where the terrain is being read again, after the first pass
+	entityCursor = 0,
+	entityCount = 0,
+	entityNext = 0.0,
+	started = nil,
+	ready = nil, -- game time the terrain was first complete
+	passes = 0,
+	---@type table<integer, integer> per cover cell and threat bin (k x 16 + bin), the fighting terms packed
+	fight = {},
+	fightCursor = 0,
+	fightPasses = 0, -- 1 once the first strongpoint pass is in; the terms are read only after it
+	---@type table<integer, integer[]> per cover spot's position key, its 16 bins' packed terms (Strongpoint_Spots)
+	spotFight = {},
+	---@type table<integer, integer[]> the first spot pass being baked, swapped in when it completes
+	spotNext = {},
+	---@type table<integer, integer[]> per lattice cell, the position keys of the cover spots baked in it
+	spotCellKeys = {},
+	---@type table<integer, integer[]> the same for the first pass under way
+	spotNextKeys = {},
+	---@type number[] over the spots baked: n (bins), then each term's sum and sum of squares, as fightAcc
+	spotAcc = { 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 },
+	spotMu = { 0.0, 0.0, 0.0, 0.0 },
+	spotSd = { 1.0, 1.0, 1.0, 1.0 },
+	spotCursor = 0, -- the next lattice cell the first spot pass bakes
+	spotCount = 0, -- spots baked, as of the last publish
+	spotCarry = 0, -- spots a step baked past its budget, as a negative taken off the next step's
+	cellCarry = 0, -- the same for the cover cells a step of the re-bake near changes bakes
+	spotPasses = 0, -- 1 once the first spot pass is in
+	fightStarted = nil,
+	---@type number[] over the cover cells baked: n (bins), then each term's sum and sum of squares on the terms'
+	---integer counts, kept as cells are baked and cleared, so the sums always hold what a whole bake of today would
+	fightAcc = { 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 },
+	---@type number[] each term's mean and spread over the map's cover cells, as of the last publish
+	fightMu = { 0.0, 0.0, 0.0, 0.0 },
+	fightSd = { 1.0, 1.0, 1.0, 1.0 },
+	fightLaneN = 1,
+	fightCells = 0, -- cover cells holding terms, as of the last publish
+	-- After the first passes the strongpoint terms are baked again only where something they read changed: the
+	-- lattice cells within reach of the change, queued in the order marked (head to tail) beside the set of those
+	-- queued, once for the cells' own bake and once for the spots that lie in them.
+	---@type integer[]
+	dirtyCells = {},
+	dirtyCellHead = 1,
+	dirtyCellTail = 0,
+	---@type table<integer, boolean>
+	dirtyCellIn = {},
+	---@type integer[]
+	dirtySpots = {},
+	dirtySpotHead = 1,
+	dirtySpotTail = 0,
+	---@type table<integer, boolean>
+	dirtySpotIn = {},
+	rebakedCells = 0, -- cover cells baked again after the first pass, for the harness and the bench
+	rebakedSpots = 0,
+	---@type table<integer, integer> per coarse block and threat bin (b x 16 + bin): its best cover cell, how many of its
+	---cells come within half of that one's score, and the score, packed (AAI_CoverMap.Blocks); nil where it holds no cover
+	block = {},
+	---@type { grid: table, bc: integer, nbx: integer, nbz: integer, offN: integer }? the blocks' geometry and the lattice it
+	---was laid on, once their bake has begun
+	blockGeom = nil,
+	blockCursor = 0, -- the next block the first block pass bakes
+	blockPasses = 0, -- 1 once the first block pass is in
+	blockCarry = 0, -- cover cells a step baked past its budget, as a negative taken off the next step's
+	blockStarted = nil,
+	---@type integer[] blocks a strongpoint re-bake reached, queued to be baked again (head to tail)
+	dirtyBlocks = {},
+	dirtyBlockHead = 1,
+	dirtyBlockTail = 0,
+	---@type table<integer, boolean>
+	dirtyBlockIn = {},
+	---@type integer[] over the blocks' bins that hold cover: the count, the scores' sum and their squares' sum, in quanta
+	blockAcc = { 0, 0, 0 },
+	---@type number[]? the strongpoint terms' means and spreads (1-4, 5-8) the blocks were last all baked on
+	blockRef = nil,
+	blockMu = 0.0, -- the blocks' mean score and its spread, as of the last publish
+	blockSd = 1.0,
+	rebakedBlocks = 0,
+	---@type AAI_CoverBoxes? every placed object's box (TE_BPBox), from the last whole entity pass
+	box = nil,
+	---@type AAI_CoverBoxes? the pass being built, swapped in when it completes
+	boxStamp = nil,
+	---@type table<integer, number>|false|nil a placement's own scale by its position key; false off TE_MapBox
+	mapScale = nil,
+	---@type string? the map TE_MapBox matched
+	mapName = nil,
+	---@type table<integer, integer[]>? the matched map's painted impass, 1 m cells: per row (z - mapImpassOz), the
+	---columns (x - mapImpassOx) where passable and impassable runs alternate, passable first
+	mapImpass = nil,
+	mapImpassOx = 0.0, -- the raster's first column and row in world x and z: it is the map's size, centred
+	mapImpassOz = 0.0,
+}
+
+---@class AAI_CoverBoxes
+---@field n integer
+---@field cx number[] box centre
+---@field cz number[]
+---@field ax number[] the box's local x axis, unit (its local z axis is (-az, ax))
+---@field az number[]
+---@field hx number[] half extents along local x and z
+---@field hz number[]
+---@field px number[] the entity's position
+---@field pz number[]
+---@field d number[] how far off the box its cover spots stand
+---@field grade integer[] 2 heavy, 1 light, 0 neither
+---@field flags integer[] TE_BPBox flags
+---@field value table<integer, number> the cover map's value for a neutral cover box's blueprint
+---@field impass integer[] the pass types the box blocks (TE_BPBox's mask); a named impass box is an entry of its own
+---@field imp table<integer, integer[]> lattice cell -> the boxes that block a pass type and overlap it
+---@field bp string[]
+---@field cells table<integer, integer[]> lattice cell -> the boxes whose body, spot band or cover layer reaches into it
+---@field rad table<integer, number> a cover box's half diagonal, for the cover layer's quick bound
+---@field cover table<integer, number> lattice cell -> the strongest cover box's value whose spots it lies beside
+---@field coverBox table<integer, integer> the box behind that value, the nearest of equals
+---@field coverD table<integer, number> its distance from the cell's centre
+---@field shot table<integer, integer[]> lattice cell -> the boxes that stop shots and overlap it
+---@field fog table<integer, integer[]> the same for sight (a sight box is an entry of its own)
+---@field seen integer[] box -> the last BoxLine walk that tested it
+---@field stamp integer
+---@field key table<integer, string> a box the strongpoint bake reads (a blocker, a cover box, one a man cannot stand in):
+---its blueprint and placement, to tell one entity pass's boxes from the last's
+---@field keyCount table<string, integer> how many boxes carry each key
+---@field reach table<integer, number> how far past its centre a keyed box reaches what the bake reads
+
+AAI_CoverMap = {}
+
+---@return table? the lattice geometry, sized to the interactable area on first use
+local function aai_cm_grid()
+	local V = AAI_CoverMap_Var
+	if V.grid then return V.grid end
+	local cell = AAI_Personality.CoverMap_Cell
+	local minX, minZ, maxX, maxZ = TEUtils.GetWorldInteractableCoordBounds()
+	if not minX or maxX <= minX or maxZ <= minZ then return nil end
+	V.grid = {
+		ox = minX, oz = minZ, cell = cell,
+		nx = ceil((maxX - minX) / cell), nz = ceil((maxZ - minZ) / cell),
+	}
+	return V.grid
+end
+
+---The cell a position falls in, as a flat index; nil off the lattice.
+---@param x number
+---@param z number
+---@return integer?
+function AAI_CoverMap.Index(x, z)
+	local g = AAI_CoverMap_Var.grid
+	if not g then return nil end
+	local ix, iz = floor((x - g.ox) / g.cell), floor((z - g.oz) / g.cell)
+	if ix < 0 or iz < 0 or ix >= g.nx or iz >= g.nz then return nil end
+	return ix * g.nz + iz
+end
+
+---The object cover layer the current player reads: the cells beside a cover object's spots, by its box
+---(CoverBox_MapCover, once a box pass is in), or every cover entity's radius stamped.
+---@param V table AAI_CoverMap_Var
+---@return table<integer, number>
+local function aai_cm_coverLayer(V)
+	if V.box and AAI_Personality.CoverBox_MapCover then return V.box.cover end
+	return V.entity
+end
+
+---The cover over a position: the greater of its terrain and the strongest cover entity over it,
+---nil before the terrain pass reaches it.
+---@param x number
+---@param z number
+---@return number?
+function AAI_CoverMap.At(x, z)
+	local k = AAI_CoverMap.Index(x, z)
+	if not k then return nil end
+	local V = AAI_CoverMap_Var
+	local t = V.terrain[k]
+	if not t or t < 0.0 then return nil end
+	local e = aai_cm_coverLayer(V)[k]
+	return (e and e > t) and e or t
+end
+
+---Whether the map can be read: the terrain pass has finished once.
+---@return boolean
+function AAI_CoverMap.Ready()
+	return AAI_CoverMap_Var.ready ~= nil
+end
+
+---How often the whole map's terrain is read again for this lobby (CoverMap_TerrainRefreshPeriod):
+---the first entry holding at least its player count, else the last.
+---@return number seconds, 0 for never
+function AAI_CoverMap.RefreshPeriod()
+	local list = AAI_Personality.CoverMap_TerrainRefreshPeriod
+	local n = World_GetPlayerCount()
+	for i = 1, #list do
+		if n <= list[i].players then return list[i].period end
+	end
+	return #list > 0 and list[#list].period or 0.0
+end
+
+local cmBarX, cmBarZ, cmBarR = {}, {}, {}
+
+---Walk the cells within `radius` of a point that hold at least `minValue`, calling
+---`score(x, z, value, dist, k)` for each (k the cell's index); the highest positive score wins.
+---@param x number
+---@param z number
+---@param radius number
+---@param minValue number
+---@param score fun(x: number, z: number, value: number, dist: number, k: integer): number
+---@param team integer? whose live barrages (AAI_Tasking.BarragesNear) no cell inside is taken from
+---@return number? x
+---@return number? z
+---@return number? value
+---@return number? score
+---@return integer cells looked at
+function AAI_CoverMap.Best(x, z, radius, minValue, score, team)
+	local V = AAI_CoverMap_Var
+	local g = V.grid
+	if not g or not V.ready then return nil, nil, nil, nil, 0 end
+	local cell, nz = g.cell, g.nz
+	local terrain, entity = V.terrain, aai_cm_coverLayer(V)
+	local ix0, ix1 = max(0, floor((x - radius - g.ox) / cell)), min(g.nx - 1, floor((x + radius - g.ox) / cell))
+	local iz0, iz1 = max(0, floor((z - radius - g.oz) / cell)), min(nz - 1, floor((z + radius - g.oz) / cell))
+	local rSq = radius * radius
+	local bx, bz, bv, bs = nil, nil, nil, 0.0
+	local looked = 0
+	local shelled = team and AAI_Tasking and AAI_Tasking.BarragesNear(team, x, z, radius, cmBarX, cmBarZ, cmBarR) or 0
+	for ix = ix0, ix1 do
+		local cx = g.ox + (ix + 0.5) * cell
+		local dx = cx - x
+		for iz = iz0, iz1 do
+			local cz = g.oz + (iz + 0.5) * cell
+			local dz = cz - z
+			local dSq = dx * dx + dz * dz
+			if dSq <= rSq then
+				local k = ix * nz + iz
+				local v = terrain[k] or -1.0
+				local e = entity[k]
+				if e and e > v then v = e end
+				looked = looked + 1
+				for b = 1, shelled do
+					if (cx - cmBarX[b]) ^ 2 + (cz - cmBarZ[b]) ^ 2 < cmBarR[b] * cmBarR[b] then
+						v = -1.0
+						break
+					end
+				end
+				if v >= minValue then
+					local s = score(cx, cz, v, sqrt(dSq), k)
+					if s > bs then bx, bz, bv, bs = cx, cz, v, s end
+				end
+			end
+		end
+	end
+	return bx, bz, bv, bx and bs or nil, looked
+end
+
+-- Nearer than this to the object's centre, or to the threat, a bearing means nothing.
+local cmFacingMinDist = 1.0
+
+---How squarely the cover object over a cell stands between it and a threat: the cosine between
+---the cell's bearings to the object's centre and to the threat. 1 with the object straight in
+---front, negative where the cell lies on the threat's side of it. The centre, not the stamp,
+---because a stamp is the object's whole radius and says nothing about its sides. Nil with no
+---object over the cell, or with the cell on the object's centre. With CoverBox_MapCover, read on
+---the box beside the cell instead (AAI_CoverMap.BoxFacingCell).
+---@param k integer the cell
+---@param cx number the cell's centre
+---@param cz number
+---@param tx number the threat
+---@param tz number
+---@return number?
+function AAI_CoverMap.Facing(k, cx, cz, tx, tz)
+	local V = AAI_CoverMap_Var
+	if V.box and AAI_Personality.CoverBox_MapCover then return AAI_CoverMap.BoxFacingCell(k, cx, cz, tx, tz) end
+	if not V.entity[k] then return nil end
+	local ox, oz = V.entityX[k], V.entityZ[k]
+	if not ox then return nil end
+	local ax, az, bx, bz = ox - cx, oz - cz, tx - cx, tz - cz
+	local la, lb = sqrt(ax * ax + az * az), sqrt(bx * bx + bz * bz)
+	if la < cmFacingMinDist or lb < cmFacingMinDist then return nil end
+	return (ax * bx + az * bz) / (la * lb)
+end
+
+---A cell's cover against a threat: its terrain, which shelters from every side, or its cover
+---object's value kept by the fine search's own facing curve (`CoverFacingMult`), whichever is
+---more. A cell on an object's centre is read side-on.
+---@param k integer the cell
+---@param cx number the cell's centre
+---@param cz number
+---@param tx number the threat
+---@param tz number
+---@param params AAI_C_CoverDataRefreshParams whose facing curve to use
+---@return number
+function AAI_CoverMap.ValueAgainst(k, cx, cz, tx, tz, params)
+	local V = AAI_CoverMap_Var
+	local t = V.terrain[k] or -1.0
+	local e = aai_cm_coverLayer(V)[k]
+	if not e or e <= t then return t end
+	return max(t, e * CoverFacingMult(AAI_CoverMap.Facing(k, cx, cz, tx, tz) or 0.0, params))
+end
+
+---The share of points along a polyline, every CoverMap_Cell, that have cover of at least
+---CoverMap_MinCover within `reach` of them. 0 for no route or before the map is ready.
+---@param xs number[]
+---@param zs number[]
+---@param n integer points in the polyline
+---@param reach number
+---@return number share
+---@return integer samples
+function AAI_CoverMap.CoveredShare(xs, zs, n, reach)
+	local V = AAI_CoverMap_Var
+	local g = V.grid
+	if not g or not V.ready or n < 2 then return 0.0, 0 end
+	local minValue = AAI_Personality.CoverMap_MinCover
+	local step = g.cell * 2.0
+	local any = function() return 1.0 end
+	local covered, samples = 0, 0
+	for i = 1, n - 1 do
+		local ax, az, bx, bz = xs[i], zs[i], xs[i + 1], zs[i + 1]
+		local len = sqrt((bx - ax) ^ 2 + (bz - az) ^ 2)
+		local k = max(1, floor(len / step))
+		for s = 0, k - 1 do
+			local f = s / k
+			samples = samples + 1
+			if AAI_CoverMap.Best(ax + (bx - ax) * f, az + (bz - az) * f, reach, minValue, any) then
+				covered = covered + 1
+			end
+		end
+	end
+	return samples > 0 and covered / samples or 0.0, samples
+end
+
+---Whether the straight line between two points is free of blockers: shot blockers, or sight
+---blockers when `sight`. Walks the lattice cell by cell from a to b and leaves out the two cells
+---the ends stand in -- a gun's own hedge, the target's own cover. Nil until a blocker pass has
+---completed. Shot blocking is 2D in the engine, so no heights. With CoverBox_Blockers the cells come
+---from the blockers' boxes, and cover objects, which shots pass through, are left out of the shot cells.
+---@param ax number
+---@param az number
+---@param bx number
+---@param bz number
+---@param sight? boolean
+---@return boolean? clear
+---@return number? blocked the distance from a at which the line enters the first blocked cell
+---@return string? by the blueprint that stamped that cell
+function AAI_CoverMap.Line(ax, az, bx, bz, sight)
+	local V = AAI_CoverMap_Var
+	local g = V.grid
+	if not g or V.passes == 0 then return nil end
+	local cells = sight and V.fog or V.shot
+	local B = V.box
+	if B and AAI_Personality.CoverBox_Blockers then return AAI_CoverMap.BoxLine(B, sight and B.fog or B.shot, g, ax, az, bx, bz) end
+	local cell, nx, nz = g.cell, g.nx, g.nz
+	local fx, fz = (ax - g.ox) / cell, (az - g.oz) / cell
+	local dx, dz = (bx - g.ox) / cell - fx, (bz - g.oz) / cell - fz
+	local ix, iz = floor(fx), floor(fz)
+	local ex, ez = floor(fx + dx), floor(fz + dz)
+	local stepX, stepZ = dx > 0.0 and 1 or -1, dz > 0.0 and 1 or -1
+	-- t runs 0 at a to 1 at b; tMax is where the line next crosses a cell edge on each axis.
+	local tDeltaX = dx ~= 0.0 and abs(1.0 / dx) or huge
+	local tDeltaZ = dz ~= 0.0 and abs(1.0 / dz) or huge
+	local tMaxX = dx > 0.0 and (ix + 1 - fx) * tDeltaX or dx < 0.0 and (fx - ix) * tDeltaX or huge
+	local tMaxZ = dz > 0.0 and (iz + 1 - fz) * tDeltaZ or dz < 0.0 and (fz - iz) * tDeltaZ or huge
+	while true do
+		local t
+		if tMaxX < tMaxZ then
+			ix, t = ix + stepX, tMaxX
+			tMaxX = tMaxX + tDeltaX
+		else
+			iz, t = iz + stepZ, tMaxZ
+			tMaxZ = tMaxZ + tDeltaZ
+		end
+		if t >= 1.0 or ix == ex and iz == ez then return true end
+		local by = ix >= 0 and iz >= 0 and ix < nx and iz < nz and cells[ix * nz + iz]
+		if by then
+			return false, t * sqrt(dx * dx + dz * dz) * cell, by
+		end
+	end
+end
+
+--#region Strongpoints
+
+-- What a piece of cover is worth to fight from (docs/context/aai.md, *Strongpoints*): from every cover
+-- cell, rays on 48 bearings walk the lattice to Strongpoint_Reach and are folded into 16 threat bins, four
+-- counts a bin packed into one integer: lane (rays of the lane cone clear past LaneRange), shut (rays of
+-- that cone blocked within ShutRange), approach (metres, the cone's mean distance to the first cell an
+-- attacker shelters in) and cover (attacker cover cells in view, CoverFrom..CoverTo out).
+local FIGHT_RAYS, FIGHT_BINS = 48, 16
+local FIGHT_PER_BIN = 3
+-- The least spread a term is read with, so a map where it hardly varies does not blow it up.
+local FIGHT_SD_FLOOR = { 0.05, 0.05, 1.0, 1.0 }
+---@type table? the rays for the lattice's cell and the settings' reach, built on first use
+local fightGeom = nil
+local fBlk, fCov, fEcv = {}, {}, {}
+
+---@param g table the lattice
+---@return table
+local function aai_cm_fightGeom(g)
+	local P = AAI_Personality
+	local G = fightGeom
+	if G and G.cell == g.cell and G.reach == P.Strongpoint_Reach and G.laneCone == P.Strongpoint_LaneCone
+			and G.apprCone == P.Strongpoint_ApproachCone and G.laneRange == P.Strongpoint_LaneRange
+			and G.shutRange == P.Strongpoint_ShutRange and G.coverFrom == P.Strongpoint_CoverFrom
+			and G.coverTo == P.Strongpoint_CoverTo then
+		return G
+	end
+	local cell = g.cell
+	G = { cell = cell, reach = P.Strongpoint_Reach, laneCone = P.Strongpoint_LaneCone, apprCone = P.Strongpoint_ApproachCone,
+		laneRange = P.Strongpoint_LaneRange, shutRange = P.Strongpoint_ShutRange, coverFrom = P.Strongpoint_CoverFrom,
+		coverTo = P.Strongpoint_CoverTo, rayK = {}, rayX = {}, rayZ = {}, rayN = {}, rayCos = {}, raySin = {} }
+	local steps = max(1, floor(P.Strongpoint_Reach / cell + 0.5))
+	for r = 1, FIGHT_RAYS do
+		local a = 2.0 * pi * (r - 1) / FIGHT_RAYS
+		local ca, sa = cos(a), sin(a)
+		local ks, xs, zs, n, lx, lz = {}, {}, {}, 0, 0, 0
+		for k = 1, steps do
+			local ox, oz = floor(k * ca + 0.5), floor(k * sa + 0.5)
+			if ox ~= lx or oz ~= lz then
+				n = n + 1
+				ks[n], xs[n], zs[n] = k, ox, oz
+				lx, lz = ox, oz
+			end
+		end
+		G.rayK[r], G.rayX[r], G.rayZ[r], G.rayN[r] = ks, xs, zs, n
+		G.rayCos[r], G.raySin[r] = ca, sa
+	end
+	local step = 2.0 * pi / FIGHT_RAYS
+	G.steps = steps
+	G.lane = floor(P.Strongpoint_LaneRange / cell + 0.5)
+	G.shut = floor(P.Strongpoint_ShutRange / cell + 0.5)
+	G.cfrom = floor(P.Strongpoint_CoverFrom / cell + 0.5)
+	G.cto = floor(P.Strongpoint_CoverTo / cell + 0.5)
+	-- Packed into four bits each: at most 15 rays.
+	G.laneHalf = min(7, floor(P.Strongpoint_LaneCone / step + 0.5))
+	G.apprHalf = min(FIGHT_RAYS / 2 - 1, floor(P.Strongpoint_ApproachCone / step + 0.5))
+	fightGeom = G
+	return G
+end
+
+---Walk the 48 rays from (ox, oz), which stands in lattice cell (ix, iz), into fBlk / fCov / fEcv: on the boxes
+---(`boxes`) the first shot box, or sight box too with `sight`, on the exact line; else the cells the blockers stamped.
+---@param V table AAI_CoverMap_Var
+---@param g table the lattice
+---@param G table aai_cm_fightGeom's
+local function aai_cm_fightRays(V, g, G, ix, iz, ox, oz, minCover, sight, boxes)
+	local nx, nz = g.nx, g.nz
+	local terrain, shot, fog = V.terrain, V.shot, V.fog
+	local entity = boxes and aai_cm_coverLayer(V) or V.entity
+	local cfrom, cto, none = G.cfrom, G.cto, G.steps + 1
+	local rayK, rayX, rayZ, rayN = G.rayK, G.rayX, G.rayZ, G.rayN
+	local cell = g.cell
+	local reachM = G.steps * cell
+	for r = 1, FIGHT_RAYS do
+		local ks, xs, zs = rayK[r], rayX[r], rayZ[r]
+		local blk, cov, ecv = none, none, 0
+		-- CoverBox_BakeBoxes: the first blocker on the ray's exact line, as a step.
+		local boxBlk = none
+		if boxes then
+			local dist = AAI_CoverMap.BoxRay(boxes, g, ox, oz, ox + G.rayCos[r] * reachM, oz + G.raySin[r] * reachM, sight)
+			if dist then boxBlk = max(1, floor(dist / cell + 0.5)) end
+		end
+		for s = 1, rayN[r] do
+			local jx, jz = ix + xs[s], iz + zs[s]
+			local step = ks[s]
+			-- Off the playable area nobody comes from, and nothing is shot at.
+			if jx < 0 or jz < 0 or jx >= nx or jz >= nz then blk = step break end
+			local kk = jx * nz + jz
+			if boxes then
+				if step >= boxBlk then blk = step break end
+			elseif shot[kk] or (sight and fog[kk]) then blk = step break end
+			if step >= cfrom then
+				local v = terrain[kk] or -1.0
+				local e = entity[kk]
+				if e and e > v then v = e end
+				if v >= minCover then
+					if cov == none then cov = step end
+					if step <= cto then ecv = ecv + 1 end
+				end
+			end
+		end
+		fBlk[r], fCov[r], fEcv[r] = blk, cov, ecv
+	end
+end
+
+---Fold the rays aai_cm_fightRays walked into the 16 bins, bin b's packed terms into fight[base + b].
+---@param V table AAI_CoverMap_Var
+---@param g table the lattice
+---@param G table aai_cm_fightGeom's
+---@param fight table<integer, integer>
+---@param base integer
+local function aai_cm_fightFold(V, g, G, fight, base)
+	local cell = g.cell
+	local laneK, shutK, lh, ah = G.lane, G.shut, G.laneHalf, G.apprHalf
+	local laneN, apprN = 2 * lh + 1, 2 * ah + 1
+	for b = 0, FIGHT_BINS - 1 do
+		local c = b * FIGHT_PER_BIN
+		local clear, shut = 0, 0
+		for d = -lh, lh do
+			local blk = fBlk[(c + d) % FIGHT_RAYS + 1]
+			if blk > laneK then clear = clear + 1 end
+			if blk <= shutK then shut = shut + 1 end
+		end
+		local ap, ec = 0, 0
+		for d = -ah, ah do
+			local r = (c + d) % FIGHT_RAYS + 1
+			local s = fCov[r]
+			if fBlk[r] < s then s = fBlk[r] end
+			ap = ap + s
+			ec = ec + fEcv[r]
+		end
+		local apm = min(63, floor(ap * cell / apprN + 0.5))
+		ec = min(127, ec)
+		fight[base + b] = clear + 16 * shut + 256 * apm + 16384 * ec
+	end
+	V.fightLaneN = laneN
+end
+
+---Add one bin's packed terms to running sums (sign 1) or take them out (-1): the count, then each term's
+---integer count and its square, so what is taken out and put back leaves the sums exactly as a fresh bake's.
+---@param acc number[]
+---@param p integer
+---@param sign integer
+local function aai_cm_accTerms(acc, p, sign)
+	local lane = p % 16
+	p = p // 16
+	local shut = p % 16
+	p = p // 16
+	local ap = p % 64
+	local ec = p // 64
+	acc[1] = acc[1] + sign
+	acc[2], acc[3] = acc[2] + sign * lane, acc[3] + sign * lane * lane
+	acc[4], acc[5] = acc[4] + sign * shut, acc[5] + sign * shut * shut
+	acc[6], acc[7] = acc[6] + sign * ap, acc[7] + sign * ap * ap
+	acc[8], acc[9] = acc[8] + sign * ec, acc[9] + sign * ec * ec
+end
+
+---Bake one cover cell: walk its 48 rays once from its centre and fold them into the 16 bins, its old terms taken
+---out of the sums and the new ones put in.
+local function aai_cm_fightCell(V, g, G, k, ix, iz, minCover, sight, boxes)
+	local fight, acc, base = V.fight, V.fightAcc, k * FIGHT_BINS
+	if fight[base] then
+		for b = 0, FIGHT_BINS - 1 do aai_cm_accTerms(acc, fight[base + b], -1) end
+	end
+	local cell = g.cell
+	aai_cm_fightRays(V, g, G, ix, iz, g.ox + (ix + 0.5) * cell, g.oz + (iz + 0.5) * cell, minCover, sight, boxes)
+	aai_cm_fightFold(V, g, G, fight, base)
+	for b = 0, FIGHT_BINS - 1 do aai_cm_accTerms(acc, fight[base + b], 1) end
+end
+
+---Queue the coarse block lattice cell k lies in to be baked again, once the blocks' bake has begun.
+---@param V table AAI_CoverMap_Var
+---@param k integer
+local function aai_cm_markBlock(V, k)
+	local G = V.blockGeom
+	if not G or G.grid ~= V.grid then return end
+	local nz = V.grid.nz
+	local b = (k // nz) // G.bc * G.nbz + (k % nz) // G.bc
+	if not V.dirtyBlockIn[b] then
+		V.dirtyBlockIn[b] = true
+		local t = V.dirtyBlockTail + 1
+		V.dirtyBlockTail, V.dirtyBlocks[t] = t, b
+	end
+end
+
+---Once the blocks are in: the strongpoint means and spreads they fold in were just published again, so where any
+---has moved by more than CoverMap_BlockRespread of its spread since every block was last baked, every block is queued.
+---@param V table AAI_CoverMap_Var
+local function aai_cm_blockRespread(V)
+	local G = V.blockGeom
+	if not G or G.grid ~= V.grid or V.blockPasses == 0 then return end
+	local ref, mu, sd = V.blockRef, V.fightMu, V.fightSd
+	local tol = AAI_Personality.CoverMap_BlockRespread
+	local moved = ref == nil
+	if ref then
+		for i = 1, 4 do
+			local band = tol * ref[4 + i]
+			if abs(mu[i] - ref[i]) > band or abs(sd[i] - ref[4 + i]) > band then
+				moved = true
+				break
+			end
+		end
+	end
+	if not moved then return end
+	V.blockRef = { mu[1], mu[2], mu[3], mu[4], sd[1], sd[2], sd[3], sd[4] }
+	local inQ, q = V.dirtyBlockIn, V.dirtyBlocks
+	for b = 0, G.nbx * G.nbz - 1 do
+		if not inQ[b] then
+			inQ[b] = true
+			local t = V.dirtyBlockTail + 1
+			V.dirtyBlockTail, q[t] = t, b
+		end
+	end
+end
+
+---Bake cell k again if it holds cover, else drop its terms out of the map and the sums. 1 when it was baked.
+---@return integer
+local function aai_cm_fightRebake(V, g, G, k, terrain, entity, minCover, sight, boxes)
+	local v = terrain[k] or -1.0
+	local e = entity[k]
+	if e and e > v then v = e end
+	if v >= minCover then
+		aai_cm_fightCell(V, g, G, k, k // g.nz, k % g.nz, minCover, sight, boxes)
+		aai_cm_markBlock(V, k)
+		return 1
+	end
+	local fight, base = V.fight, k * FIGHT_BINS
+	if fight[base] then
+		aai_cm_markBlock(V, k)
+		local acc = V.fightAcc
+		for b = 0, FIGHT_BINS - 1 do
+			aai_cm_accTerms(acc, fight[base + b], -1)
+			fight[base + b] = nil
+		end
+	end
+	return 0
+end
+
+---The four terms of one bin's packed integer: lane and shut shares, approach metres, attacker cover cells.
+---@param p integer
+---@param laneN integer
+---@return number lane
+---@return number shut
+---@return number approach
+---@return number cover
+local function aai_cm_unpack(p, laneN)
+	local lane = p % 16
+	p = (p - lane) / 16
+	local shut = p % 16
+	p = (p - shut) / 16
+	local ap = p % 64
+	return lane / laneN, shut / laneN, ap, (p - ap) / 64
+end
+
+---Each term's mean and spread from the running sums, the spreads floored: lane and shut as shares of the lane cone's
+---laneN rays, the approach in metres and the attacker's cover cells as they are.
+---@param acc number[]
+---@param mu number[]
+---@param sd number[]
+---@param laneN integer
+---@return integer n what the sums hold
+local function aai_cm_publishTerms(acc, mu, sd, laneN)
+	local n = acc[1]
+	if n > 0 then
+		for i = 1, 4 do
+			local scale = i <= 2 and laneN or 1
+			local m = acc[2 * i] / (n * scale)
+			local var = acc[2 * i + 1] / (n * scale * scale) - m * m
+			mu[i], sd[i] = m, max(var > 0.0 and sqrt(var) or 0.0, FIGHT_SD_FLOOR[i])
+		end
+	end
+	return n
+end
+
+---The cells' means and spreads, read against by the weights; the first time, the terms can be read from then on.
+local function aai_cm_fightPublish(V, now)
+	local n = aai_cm_publishTerms(V.fightAcc, V.fightMu, V.fightSd, V.fightLaneN)
+	V.fightCells = n // FIGHT_BINS
+	if V.fightPasses == 0 then
+		V.fightPasses = 1
+		if AAI_CombatLog then AAI_CombatLog_CoverMap("fight", now - (V.fightStarted or now), n / FIGHT_BINS) end
+	end
+	aai_cm_blockRespread(V)
+end
+
+---Queue lattice cell k to be baked again, for its own terms and for the spots in it, unless it waits already.
+---@param V table AAI_CoverMap_Var
+---@param k integer
+local function aai_cm_markCell(V, k)
+	if not V.dirtyCellIn[k] then
+		V.dirtyCellIn[k] = true
+		local t = V.dirtyCellTail + 1
+		V.dirtyCellTail, V.dirtyCells[t] = t, k
+	end
+	if not V.dirtySpotIn[k] then
+		V.dirtySpotIn[k] = true
+		local t = V.dirtySpotTail + 1
+		V.dirtySpotTail, V.dirtySpots[t] = t, k
+	end
+end
+
+---Queue every lattice cell whose centre lies within r of (x, z) plus the strongpoint rays' reach and two cells:
+---whatever a change there can reach -- every ray that passes it, from a cell's centre or from any spot in a cell.
+---@param V table AAI_CoverMap_Var
+---@param g table the lattice
+---@param x number
+---@param z number
+---@param r number
+local function aai_cm_markNear(V, g, x, z, r)
+	local cell, nz = g.cell, g.nz
+	r = r + (aai_cm_fightGeom(g).steps + 2) * cell
+	local ix0, ix1 = max(0, floor((x - r - g.ox) / cell)), min(g.nx - 1, floor((x + r - g.ox) / cell))
+	local iz0, iz1 = max(0, floor((z - r - g.oz) / cell)), min(nz - 1, floor((z + r - g.oz) / cell))
+	local rSq = r * r
+	for ix = ix0, ix1 do
+		local dx = g.ox + (ix + 0.5) * cell - x
+		for iz = iz0, iz1 do
+			local dz = g.oz + (iz + 0.5) * cell - z
+			if dx * dx + dz * dz <= rSq then aai_cm_markCell(V, ix * nz + iz) end
+		end
+	end
+end
+
+---Every lattice cell queued, in order: what the bake reads cannot be compared with the last pass's.
+local function aai_cm_markAll(V, g)
+	for k = 0, g.nx * g.nz - 1 do aai_cm_markCell(V, k) end
+end
+
+---One step of the strongpoint bake, once a blocker pass is in: Strongpoint_CellsPerStep cells until the map has
+---been covered once; after that only the cells a change reached (aai_cm_markNear), at Strongpoint_RebakeRate of the
+---pace a whole map every Strongpoint_RefreshPeriod would be scanned and baked at -- counted in cover cells baked, the
+---queue lying where the fighting is, denser in cover than the map -- the means and spreads published once the queue
+---is empty. A cell that is no longer cover loses its terms.
+---@return number cost
+local function aai_cm_fightStep(V, g, now)
+	local P = AAI_Personality
+	if not P.Strongpoint_Enabled or V.passes == 0 then return 0.0 end
+	local G = aai_cm_fightGeom(g)
+	local total = g.nx * g.nz
+	local boxes = P.CoverBox_BakeBoxes and V.box or nil
+	local terrain, entity = V.terrain, boxes and aai_cm_coverLayer(V) or V.entity
+	local minCover = P.CoverMap_MinCover
+	local sight = P.LOS_SightCells
+	local baked = 0
+	if V.fightPasses == 0 then
+		V.fightStarted = V.fightStarted or now
+		local k = V.fightCursor
+		for _ = 1, min(P.Strongpoint_CellsPerStep, total) do
+			baked = baked + aai_cm_fightRebake(V, g, G, k, terrain, entity, minCover, sight, boxes)
+			k = k + 1
+			if k >= total then
+				k = 0
+				aai_cm_fightPublish(V, now)
+				break
+			end
+		end
+		V.fightCursor = k
+		return baked * P.Strongpoint_CellCost
+	end
+	local period = P.Strongpoint_RefreshPeriod
+	local head, tail = V.dirtyCellHead, V.dirtyCellTail
+	if period <= 0.0 or head > tail then return 0.0 end
+	local rate = P.CoverMap_Interval / period * P.Strongpoint_RebakeRate
+	if rate <= 0.0 then return 0.0 end
+	local q, inQ = V.dirtyCells, V.dirtyCellIn
+	local bakes = (V.fightCells or total) * rate + (V.cellCarry or 0)
+	for _ = 1, ceil(total * rate) do
+		if head > tail or baked >= bakes then break end
+		local k = q[head]
+		head, inQ[k] = head + 1, nil
+		baked = baked + aai_cm_fightRebake(V, g, G, k, terrain, entity, minCover, sight, boxes)
+	end
+	V.cellCarry = min(0, bakes - baked)
+	V.rebakedCells = V.rebakedCells + baked
+	if head > tail then
+		V.dirtyCells, V.dirtyCellHead, V.dirtyCellTail = {}, 1, 0
+		aai_cm_fightPublish(V, now)
+	else
+		V.dirtyCellHead = head
+	end
+	return baked * P.Strongpoint_CellCost
+end
+
+---Whether the fighting terms can be read: a whole strongpoint pass is in.
+---@return boolean
+function AAI_CoverMap.FightReady()
+	return AAI_CoverMap_Var.fightPasses > 0
+end
+
+---A cover cell's fighting terms against a threat at (tx, tz): the lane's clear share, the shut share,
+---the approach in metres and the attacker's cover cells in view. Nil before the first strongpoint pass and
+---for a cell that holds no cover.
+---@param k integer the cell
+---@param cx number the cell's centre, or any point in it
+---@param cz number
+---@param tx number
+---@param tz number
+---@return number? lane
+---@return number? shut
+---@return number? approach
+---@return number? cover
+function AAI_CoverMap.FightTerms(k, cx, cz, tx, tz)
+	local V = AAI_CoverMap_Var
+	if V.fightPasses == 0 then return nil end
+	local b = floor(atan(tz - cz, tx - cx) / (2.0 * pi / FIGHT_BINS) + 0.5) % FIGHT_BINS
+	local p = V.fight[k * FIGHT_BINS + b]
+	if not p then return nil end
+	return aai_cm_unpack(p, V.fightLaneN)
+end
+
+---What fighting from a cover cell against a threat is worth, as a multiplier on the cell's value: exp of
+---the weights times each term in the map's standard deviations from its mean, the sum held within
+---Strongpoint_Cap. 1 where the terms cannot be read. The terms come back after it, for the recorder.
+---@param k integer
+---@param cx number
+---@param cz number
+---@param tx number
+---@param tz number
+---@param w { lane: number, shut: number, approach: number, cover: number }
+---@return number factor
+---@return number? lane
+---@return number? shut
+---@return number? approach
+---@return number? cover
+function AAI_CoverMap.FightFactor(k, cx, cz, tx, tz, w)
+	local l, s, a, e = AAI_CoverMap.FightTerms(k, cx, cz, tx, tz)
+	if not l then return 1.0 end
+	local V = AAI_CoverMap_Var
+	local mu, sd = V.fightMu, V.fightSd
+	local u = w.lane * (l - mu[1]) / sd[1] + w.shut * (s - mu[2]) / sd[2]
+		+ w.approach * (a - mu[3]) / sd[3] + w.cover * (e - mu[4]) / sd[4]
+	local cap = AAI_Personality.Strongpoint_Cap
+	if u > cap then u = cap elseif u < -cap then u = -cap end
+	return exp(u), l, s, a, e
+end
+
+---AAI_CoverMap.FightFactor at a point: the cell under it, read only where that cell holds cover.
+---@param x number
+---@param z number
+---@param tx number
+---@param tz number
+---@param w { lane: number, shut: number, approach: number, cover: number }
+---@return number factor
+---@return number? lane
+---@return number? shut
+---@return number? approach
+---@return number? cover
+function AAI_CoverMap.FightAt(x, z, tx, tz, w)
+	local k = AAI_CoverMap.Index(x, z)
+	if not k or (AAI_CoverMap.At(x, z) or 0.0) < AAI_Personality.CoverMap_MinCover then return 1.0 end
+	return AAI_CoverMap.FightFactor(k, x, z, tx, tz, w)
+end
+
+--#endregion
+
+--#region Object boxes
+
+-- Every placed object's box, from TE_BPBox and its position, heading and placement scale: what the engine
+-- generates cover spots round, blocks shots and sight on, and rasterises impass from. TE_BPBox flags.
+local BOX_DIRECTIONAL, BOX_SPOTS, BOX_SOLID, BOX_SHOT, BOX_SIGHT = 1, 2, 4, 32, 64 | 128
+
+---A position's key in a TE_MapBox scale list: x and z to 0.1 m.
+---@param x number
+---@param z number
+---@return integer
+local function aai_cb_posKey(x, z)
+	return floor(x * 10.0 + 0.5) * 100003 + floor(z * 10.0 + 0.5)
+end
+
+---The placement scales of the map being played, by position key: the first TE_MapBox entry whose
+---signature objects all stand where it says (getmapname() is nil in a match). False off the table.
+---@return table<integer, number>|false
+local function aai_cb_mapScale()
+	local V = AAI_CoverMap_Var
+	if V.mapScale ~= nil then return V.mapScale end
+	V.mapScale = false
+	if not TE_MapBox then return false end
+	local eg = EGroup_CreateIfNotFound("aai_coverbox_sig")
+	local pos = World_Pos(0.0, 0.0, 0.0)
+	for m = 1, #TE_MapBox do
+		local map = TE_MapBox[m]
+		local sig, found = map.sig, true
+		for s = 1, #sig - 2, 3 do
+			pos.x, pos.z = sig[s + 1]--[[@as number]], sig[s + 2]--[[@as number]]
+			pos.y = World_GetHeightAt(pos.x, pos.z)
+			EGroup_Clear(eg)
+			World_GetNeutralEntitiesNearPoint(eg, pos, 0.5)
+			local hit = false
+			for i = 1, EGroup_CountSpawned(eg) do
+				local e = EGroup_GetSpawnedEntityAt(eg, i)
+				local p = Entity_GetPosition(e)
+				if abs(p.x - pos.x) < 0.2 and abs(p.z - pos.z) < 0.2 and BP_GetName(Entity_GetBlueprint(e)) == sig[s] then
+					hit = true
+					break
+				end
+			end
+			if not hit then found = false break end
+		end
+		if found then
+			local scale = {}
+			for x, z, s in string.gmatch(map.scale, "([%-%d%.]+) ([%-%d%.]+) ([%d%.]+)") do
+				scale[aai_cb_posKey(tonumber(x) or 0.0, tonumber(z) or 0.0)] = tonumber(s)
+			end
+			V.mapScale, V.mapName = scale, map.name
+			-- Run lengths per row, '=' for a row like the one before: kept as the columns where runs change.
+			local rows, r, prev = {}, 0, nil
+			for row in string.gmatch(map.impass or "", "[^/]+") do
+				if row ~= "=" then
+					prev = {}
+					local col = 0
+					for len in string.gmatch(row, "%d+") do
+						col = col + (tonumber(len) or 0)
+						prev[#prev + 1] = col
+					end
+				end
+				rows[r] = prev
+				r = r + 1
+			end
+			V.mapImpass = r > 0 and rows or nil
+			V.mapImpassOx, V.mapImpassOz = -0.5 * map.w, -0.5 * map.l
+			break
+		end
+	end
+	EGroup_Clear(eg)
+	return V.mapScale
+end
+
+---An empty box index for a pass to fill.
+---@return AAI_CoverBoxes
+local function aai_cb_new()
+	return { n = 0, cx = {}, cz = {}, ax = {}, az = {}, hx = {}, hz = {}, px = {}, pz = {}, d = {},
+		grade = {}, flags = {}, bp = {}, cells = {}, cover = {}, coverBox = {}, coverD = {}, shot = {}, fog = {},
+		seen = {}, stamp = 0, value = {}, impass = {}, imp = {}, rad = {}, key = {}, keyCount = {}, reach = {} }
+end
+
+-- The tables an entity pass replaced -- the old index's per-cell tables and its arrays by box, and the old entity,
+-- entityX, entityZ, shot and fog stamps -- emptied a slice a step until the next pass builds into them, and the
+-- emptied lists for it to take instead of new ones. Built new, the pass's tables were all garbage by the next pass,
+-- and the collector worked that off inside the pass's own steps. Emptied in lattice order, then box order, never
+-- walked by pairs; a pass that starts before the emptying is done builds new tables.
+local cbReuse = { tables = nil, stamps = nil, arrays = nil, arraysN = 0, cursor = 0, cells = 0, total = 0, pool = {}, poolN = 0 }
+-- The index's arrays by box number, every one a pass can write.
+local CB_ARRAYS = { "cx", "cz", "ax", "az", "hx", "hz", "px", "pz", "d", "grade", "flags", "bp", "value", "impass",
+	"rad", "key", "reach", "seen" }
+
+---An empty list for a lattice cell: one the last pass emptied, else a new one.
+---@return integer[]
+local function aai_cb_newList()
+	local R = cbReuse
+	local n = R.poolN
+	if n == 0 then return {} end
+	local list = R.pool[n]
+	R.pool[n], R.poolN = nil, n - 1
+	return list
+end
+
+---Empties the next `count` lattice cells of the tables the last entity pass replaced, their lists into the pool, and
+---once the cells are done the next `count` boxes of its arrays.
+---@param count integer
+local function aai_cb_scrub(count)
+	local R = cbReuse
+	if R.cursor >= R.total then return end
+	if R.cursor >= R.cells then
+		local A = R.arrays
+		local from = R.cursor - R.cells + 1
+		local to = min(R.arraysN, from + count - 1)
+		if A then
+			for a = 1, #A do
+				local t = A[a]
+				for i = from, to do t[i] = nil end
+			end
+		end
+		R.cursor = R.cells + to
+		return
+	end
+	local T, S = R.tables, R.stamps
+	local stop = min(R.cells, R.cursor + count)
+	local pool, poolN = R.pool, R.poolN
+	for k = R.cursor, stop - 1 do
+		if T then
+			for t = 1, 4 do
+				local lists = T[t]
+				local list = lists[k]
+				if list then
+					for i = #list, 1, -1 do list[i] = nil end
+					poolN = poolN + 1
+					pool[poolN] = list
+					lists[k] = nil
+				end
+			end
+			T[5][k], T[6][k], T[7][k] = nil, nil, nil
+		end
+		if S then S[1][k], S[2][k], S[3][k], S[4][k], S[5][k] = nil, nil, nil, nil, nil end
+	end
+	R.poolN, R.cursor = poolN, stop
+end
+
+---Key box n of B when the strongpoint bake reads it, with how far past its centre it reaches what the bake reads.
+---@param B AAI_CoverBoxes
+---@param n integer
+---@param part integer which of its entity's boxes it is: 0 the body, -1 the sight box, 1.. a named impass box
+---@param extent number
+local function aai_cb_keyBox(B, n, part, extent)
+	local key = string.format("%s %d %.3f %.3f %.4f %.4f %.3f %.3f %.3f %d %d %d %s", B.bp[n], part, B.cx[n], B.cz[n],
+		B.ax[n], B.az[n], B.hx[n], B.hz[n], B.d[n], B.grade[n], B.flags[n], B.impass[n], tostring(B.value[n]))
+	B.key[n], B.reach[n] = key, extent
+	B.keyCount[key] = (B.keyCount[key] or 0) + 1
+end
+
+---Distance from a point to box i (0 inside it).
+---@param B AAI_CoverBoxes
+---@param i integer
+---@param x number
+---@param z number
+---@return number
+local function aai_cb_dist(B, i, x, z)
+	local dx, dz = x - B.cx[i], z - B.cz[i]
+	local ax, az = B.ax[i], B.az[i]
+	local du = abs(dx * ax + dz * az) - B.hx[i]
+	local dv = abs(dz * ax - dx * az) - B.hz[i]
+	if du < 0.0 then du = 0.0 end
+	if dv < 0.0 then dv = 0.0 end
+	return sqrt(du * du + dv * dv)
+end
+
+---Whether the segment from (x0, z0) to (x1, z1) crosses box i, and where along it the box begins (0 at
+---the first end): the slab test in the box's own frame.
+---@param B AAI_CoverBoxes
+---@param i integer
+---@return number|false
+local function aai_cb_crosses(B, i, x0, z0, x1, z1)
+	local cx, cz, ax, az = B.cx[i], B.cz[i], B.ax[i], B.az[i]
+	local ex0, ez0, ex1, ez1 = x0 - cx, z0 - cz, x1 - cx, z1 - cz
+	local u0, u1 = ex0 * ax + ez0 * az, ex1 * ax + ez1 * az
+	local v0, v1 = ez0 * ax - ex0 * az, ez1 * ax - ex1 * az
+	local t0, t1 = 0.0, 1.0
+	local h = B.hx[i]
+	local d = u1 - u0
+	if abs(d) < 1e-9 then
+		if abs(u0) > h then return false end
+	else
+		local ta, tb = (-h - u0) / d, (h - u0) / d
+		if ta > tb then ta, tb = tb, ta end
+		if ta > t0 then t0 = ta end
+		if tb < t1 then t1 = tb end
+		if t0 > t1 then return false end
+	end
+	h = B.hz[i]
+	d = v1 - v0
+	if abs(d) < 1e-9 then
+		return abs(v0) <= h and t0
+	end
+	local ta, tb = (-h - v0) / d, (h - v0) / d
+	if ta > tb then ta, tb = tb, ta end
+	if ta > t0 then t0 = ta end
+	if tb < t1 then t1 = tb end
+	return t0 <= t1 and t0
+end
+
+---Whether the segment between two points in a box's own frame crosses it (half extents hx, hz).
+---@return boolean
+local function aai_cb_crossesLocal(hx, hz, u0, v0, u1, v1)
+	local t0, t1 = 0.0, 1.0
+	local d = u1 - u0
+	if abs(d) < 1e-9 then
+		if abs(u0) > hx then return false end
+	else
+		local ta, tb = (-hx - u0) / d, (hx - u0) / d
+		if ta > tb then ta, tb = tb, ta end
+		if ta > t0 then t0 = ta end
+		if tb < t1 then t1 = tb end
+		if t0 > t1 then return false end
+	end
+	d = v1 - v0
+	if abs(d) < 1e-9 then return abs(v0) <= hz end
+	local ta, tb = (-hz - v0) / d, (hz - v0) / d
+	if ta > tb then ta, tb = tb, ta end
+	if ta > t0 then t0 = ta end
+	if tb < t1 then t1 = tb end
+	return t0 <= t1
+end
+
+-- cover_spot_width on all but 26 of the game's cover blueprints.
+local SPOT_WIDTH = 1.75
+
+---How far the threat's bearing from a spot could swing either way before its line stops crossing the box, as the
+---sine of the smaller of the two angles (1 past a right angle): the spot (su, sv) and threat (tu, tv) in the box's
+---frame, half extents hx, hz. 0 when the bearing misses the box's outline.
+---@return number
+local function aai_cb_marginSin(hx, hz, su, sv, tu, tv)
+	local dx, dz = tu - su, tv - sv
+	local ld = sqrt(dx * dx + dz * dz)
+	if ld < 1e-9 then return 0.0 end
+	-- The outline's edges are its corners furthest round on each side: the least cosine on each.
+	local left, right = 1.0, 1.0
+	for c = 1, 4 do
+		local qx = (c <= 2 and hx or -hx) - su
+		local qz = (c % 2 == 1 and hz or -hz) - sv
+		local lq = sqrt(qx * qx + qz * qz)
+		if lq > 1e-9 then
+			local cs = (dx * qx + dz * qz) / (ld * lq)
+			if dx * qz - dz * qx >= 0.0 then
+				if cs < left then left = cs end
+			elseif cs < right then
+				right = cs
+			end
+		end
+	end
+	local cs = max(left, right)
+	if cs <= 0.0 then return 1.0 end
+	return sqrt(max(0.0, 1.0 - cs * cs))
+end
+
+-- The spots near a point aai_cb_spotsNear lists: their place in the box's frame and their weight.
+local spU, spV, spW = {}, {}, {}
+
+---Box i's cover spots within `radius` of a point (u, v in the box's frame), nearer ones weighing more, into spU /
+---spV / spW: d off each face, SPOT_WIDTH apart and centred on it, on the faces the point stands outside.
+---@return integer n
+---@return number wSum
+local function aai_cb_spotsNear(B, i, u, v, radius)
+	local hx, hz, d = B.hx[i], B.hz[i], B.d[i]
+	local count, wSum = 0, 0.0
+	for face = 1, 4 do
+		-- 1, 2: the faces at u = +-(hx + d), spots along v; 3, 4: at v = +-(hz + d), spots along u.
+		local alongU = face > 2
+		local sg = face % 2 == 1 and 1.0 or -1.0
+		local off = (alongU and hz or hx) + d
+		local half = alongU and hx or hz
+		local across = alongU and v or u
+		-- Only the faces the point stands outside: a squad does not reach spots through the object.
+		if sg * across > off - d and abs(across - sg * off) < radius then
+			local n = max(1, floor(2.0 * half / SPOT_WIDTH))
+			for k = 0, n - 1 do
+				local a = ((k + 0.5) / n - 0.5) * 2.0 * half
+				local su, sv = sg * off, a
+				if alongU then su, sv = a, sg * off end
+				local du, dv = su - u, sv - v
+				local dist = sqrt(du * du + dv * dv)
+				if dist < radius then
+					local w = 1.0 - dist / radius
+					count, wSum = count + 1, wSum + w
+					spU[count], spV[count], spW[count] = su, sv, w
+				end
+			end
+		end
+	end
+	return count, wSum
+end
+
+---The share of the `n` spots aai_cb_spotsNear listed whose line from the threat (tu, tv in the box's frame) crosses
+---the box, by weight. With `marginSin` (CoverBox_Margin) a spot counts in full only once the threat could swing that
+---far round it and still be behind the box, and in part below.
+---@param marginSin number?
+---@return number
+local function aai_cb_spotsShelter(hx, hz, n, wSum, tu, tv, marginSin)
+	local wShel = 0.0
+	for k = 1, n do
+		local su, sv = spU[k], spV[k]
+		if aai_cb_crossesLocal(hx, hz, tu, tv, su, sv) then
+			local w = spW[k]
+			if marginSin then w = w * min(1.0, aai_cb_marginSin(hx, hz, su, sv, tu, tv) / marginSin) end
+			wShel = wShel + w
+		end
+	end
+	return wShel / wSum
+end
+
+---The share of box i's cover spots within `radius` of a point (u, v in the box's frame; nearer spots weigh
+---more) whose line from the threat crosses the box: how much of a squad there the object shelters
+---(aai_cb_spotsNear, aai_cb_spotsShelter). Nil with no spot that near.
+---@param marginSin number?
+---@return number?
+local function aai_cb_spotShare(B, i, u, v, tx, tz, radius, marginSin)
+	local n, wSum = aai_cb_spotsNear(B, i, u, v, radius)
+	if wSum <= 0.0 then return nil end
+	local ax, az = B.ax[i], B.az[i]
+	local qx, qz = tx - B.cx[i], tz - B.cz[i]
+	return aai_cb_spotsShelter(B.hx[i], B.hz[i], n, wSum, qx * ax + qz * az, qz * ax - qx * az, marginSin)
+end
+
+---aai_cb_faceOne once the spot share is read (nil without one): the share where it shelters any; else 0 when the
+---point's own line crosses the box (1 without a share), else the cosine to the box's nearest point under nearMiss,
+---held at or below 0 with a share.
+---@return number
+local function aai_cb_faceRest(B, i, x, z, u, v, tx, tz, nearMiss, share)
+	if share and share > 0.0 then return share end
+	if aai_cb_crosses(B, i, tx, tz, x, z) then return share and 0.0 or 1.0 end
+	-- The nearest point of the box, back in world coordinates.
+	local cx, cz, ax, az, hx, hz = B.cx[i], B.cz[i], B.ax[i], B.az[i], B.hx[i], B.hz[i]
+	local nu, nv = max(-hx, min(hx, u)), max(-hz, min(hz, v))
+	local nx, nz = cx + nu * ax - nv * az, cz + nu * az + nv * ax
+	local px, pz, qx, qz = nx - x, nz - z, tx - x, tz - z
+	local lp, lq = sqrt(px * px + pz * pz), sqrt(qx * qx + qz * qz)
+	if lp < 1e-6 or lq < 1e-6 then return 0.0 end
+	local f = (px * qx + pz * qz) / (lp * lq) * nearMiss
+	if share then return min(0.0, f) end
+	return f
+end
+
+---How box i's cover faces a threat from a point beside it. With `spotRadius` (CoverBox_SpotShare): the share
+---of its spots near the point the threat's line crosses, and with none sheltered 0, or the cosine below on the
+---threat's side. Without: 1 when the line from the threat to the point crosses the box, else the cosine
+---between the point's bearings to the box's nearest point and to the threat, held under CoverBox_NearMiss.
+---1 for a box that covers from every side; nil inside the box.
+---@param B AAI_CoverBoxes
+---@param i integer
+---@param spotRadius number?
+---@param marginSin number? aai_cb_spotShare's
+---@return number?
+local function aai_cb_faceOne(B, i, x, z, tx, tz, nearMiss, spotRadius, marginSin)
+	if B.flags[i] & BOX_DIRECTIONAL == 0 then return 1.0 end
+	local cx, cz, ax, az = B.cx[i], B.cz[i], B.ax[i], B.az[i]
+	local dx, dz = x - cx, z - cz
+	local u, v = dx * ax + dz * az, dz * ax - dx * az
+	local hx, hz = B.hx[i], B.hz[i]
+	if abs(u) <= hx and abs(v) <= hz then return nil end
+	local share = spotRadius and aai_cb_spotShare(B, i, u, v, tx, tz, spotRadius, marginSin) or nil
+	return aai_cb_faceRest(B, i, x, z, u, v, tx, tz, nearMiss, share)
+end
+
+---aai_cb_faceOne against `n` threats at once (tx, tz) into out[1..n], the spots near the point read once: what the
+---coarse blocks bake for a cell against every bin. False inside the box, where faceOne reads nil.
+---@param out number[]
+---@return boolean
+local function aai_cb_faceEach(B, i, x, z, tx, tz, n, nearMiss, spotRadius, marginSin, out)
+	if B.flags[i] & BOX_DIRECTIONAL == 0 then
+		for k = 1, n do out[k] = 1.0 end
+		return true
+	end
+	local cx, cz, ax, az = B.cx[i], B.cz[i], B.ax[i], B.az[i]
+	local dx, dz = x - cx, z - cz
+	local u, v = dx * ax + dz * az, dz * ax - dx * az
+	local hx, hz = B.hx[i], B.hz[i]
+	if abs(u) <= hx and abs(v) <= hz then return false end
+	local sn, sSum = 0, 0.0
+	if spotRadius then sn, sSum = aai_cb_spotsNear(B, i, u, v, spotRadius) end
+	for k = 1, n do
+		local share = nil
+		if sSum > 0.0 then
+			local qx, qz = tx[k] - cx, tz[k] - cz
+			share = aai_cb_spotsShelter(hx, hz, sn, sSum, qx * ax + qz * az, qz * ax - qx * az, marginSin)
+		end
+		out[k] = aai_cb_faceRest(B, i, x, z, u, v, tx[k], tz[k], nearMiss, share)
+	end
+	return true
+end
+
+---How the object cover beside a point faces a threat, read on the boxes whose cover spots the point lies
+---within CoverBox_Reach of: the best of aai_cb_faceOne over them. Nil with no cover box beside the point,
+---before the first box pass, or with CoverBox_Enabled off.
+---@param x number
+---@param z number
+---@param tx number the threat
+---@param tz number
+---@return number? facing 1 sheltered, near 0 side-on, negative on the threat's side
+---@return integer? box the box that gave it
+function AAI_CoverMap.BoxFacing(x, z, tx, tz)
+	local V = AAI_CoverMap_Var
+	local B, g = V.box, V.grid
+	if not B or not g then return nil end
+	local ix, iz = floor((x - g.ox) / g.cell), floor((z - g.oz) / g.cell)
+	if ix < 0 or iz < 0 or ix >= g.nx or iz >= g.nz then return nil end
+	local list = B.cells[ix * g.nz + iz]
+	if not list then return nil end
+	local P = AAI_Personality
+	local reach, nearMiss = P.CoverBox_Reach, P.CoverBox_NearMiss
+	local spotRadius = P.CoverBox_SpotShare and P.CoverBox_SpotRadius or nil
+	local marginSin = P.CoverBox_Margin > 0.0 and sin(P.CoverBox_Margin * pi / 180.0) or nil
+	local best, bestBox = nil, nil
+	for n = 1, #list do
+		local i = list[n]
+		if B.grade[i] > 0 and B.flags[i] & BOX_SPOTS ~= 0 and aai_cb_dist(B, i, x, z) <= B.d[i] + reach then
+			local f = aai_cb_faceOne(B, i, x, z, tx, tz, nearMiss, spotRadius, marginSin)
+			if f and (not best or f > best) then best, bestBox = f, i end
+		end
+	end
+	return best, bestBox
+end
+
+-- Each threat's best read so far in AAI_CoverMap.BoxFacingMean.
+local fmBest = {}
+
+---AAI_CoverMap.BoxFacing against `n` threats at once (tx, tz), the mean of their reads by weight (tw, summing to
+---wSum): the boxes beside the point and their spots near it are read once for all of them. Nil as BoxFacing.
+---@param x number
+---@param z number
+---@param tx number[]
+---@param tz number[]
+---@param tw number[]
+---@param n integer
+---@param wSum number
+---@return number?
+function AAI_CoverMap.BoxFacingMean(x, z, tx, tz, tw, n, wSum)
+	local V = AAI_CoverMap_Var
+	local B, g = V.box, V.grid
+	if not B or not g or n < 1 then return nil end
+	local ix, iz = floor((x - g.ox) / g.cell), floor((z - g.oz) / g.cell)
+	if ix < 0 or iz < 0 or ix >= g.nx or iz >= g.nz then return nil end
+	local list = B.cells[ix * g.nz + iz]
+	if not list then return nil end
+	local P = AAI_Personality
+	local reach, nearMiss = P.CoverBox_Reach, P.CoverBox_NearMiss
+	local spotRadius = P.CoverBox_SpotShare and P.CoverBox_SpotRadius or nil
+	local marginSin = P.CoverBox_Margin > 0.0 and sin(P.CoverBox_Margin * pi / 180.0) or nil
+	local any = false
+	for m = 1, #list do
+		local i = list[m]
+		if B.grade[i] > 0 and B.flags[i] & BOX_SPOTS ~= 0 and aai_cb_dist(B, i, x, z) <= B.d[i] + reach then
+			local first = not any
+			if B.flags[i] & BOX_DIRECTIONAL == 0 then
+				for k = 1, n do
+					if first or 1.0 > fmBest[k] then fmBest[k] = 1.0 end
+				end
+				any = true
+			else
+				local cx, cz, ax, az = B.cx[i], B.cz[i], B.ax[i], B.az[i]
+				local dx, dz = x - cx, z - cz
+				local u, v = dx * ax + dz * az, dz * ax - dx * az
+				local hx, hz = B.hx[i], B.hz[i]
+				if abs(u) > hx or abs(v) > hz then
+					local sn, sSum = 0, 0.0
+					if spotRadius then sn, sSum = aai_cb_spotsNear(B, i, u, v, spotRadius) end
+					for k = 1, n do
+						local share = nil
+						if sSum > 0.0 then
+							local qx, qz = tx[k] - cx, tz[k] - cz
+							share = aai_cb_spotsShelter(hx, hz, sn, sSum, qx * ax + qz * az, qz * ax - qx * az, marginSin)
+						end
+						local f = aai_cb_faceRest(B, i, x, z, u, v, tx[k], tz[k], nearMiss, share)
+						if first or f > fmBest[k] then fmBest[k] = f end
+					end
+					any = true
+				end
+			end
+		end
+	end
+	if not any then return nil end
+	local sum = 0.0
+	for k = 1, n do sum = sum + tw[k] * fmBest[k] end
+	return sum / wSum
+end
+
+-- Which threats a place is already sheltered from, in aai_cb_shelterPlace; the places of a squad's line
+-- (aai_cb_line); per threat, the line's share sheltered (BoxFrontageMean).
+local frHit, frX, frZ, frShare = {}, {}, {}, {}
+
+---Adds 1 to acc[k] for each of the `n` threats (tx, tz) a place is sheltered from: within `band` of a cover box whose
+---box the threat's line to the place crosses (any box that covers from every side).
+local function aai_cb_shelterPlace(B, g, band, px, pz, tx, tz, n, acc)
+	local ix, iz = floor((px - g.ox) / g.cell), floor((pz - g.oz) / g.cell)
+	local list = ix >= 0 and iz >= 0 and ix < g.nx and iz < g.nz and B.cells[ix * g.nz + iz]
+	if not list then return end
+	for k = 1, n do frHit[k] = false end
+	local left = n
+	for j = 1, #list do
+		local i = list[j]
+		if B.grade[i] > 0 and B.flags[i] & BOX_SPOTS ~= 0 and aai_cb_dist(B, i, px, pz) <= B.d[i] + band then
+			local all = B.flags[i] & BOX_DIRECTIONAL == 0
+			for k = 1, n do
+				if not frHit[k] and (all or aai_cb_crosses(B, i, tx[k], tz[k], px, pz)) then
+					frHit[k], left, acc[k] = true, left - 1, acc[k] + 1
+				end
+			end
+			if left == 0 then return end
+		end
+	end
+end
+
+---For each of `n` threats (tx, tz), the share of the `m` places (xs, zs) the object cover shelters from it, into
+---out[k]: a place is sheltered within CoverBox_FrontageBand of a cover box whose box the threat's line to it crosses.
+---False before the first box pass.
+---@param xs number[]
+---@param zs number[]
+---@param m integer
+---@param tx number[]
+---@param tz number[]
+---@param n integer
+---@param out number[]
+---@return boolean
+function AAI_CoverMap.BoxShelterEach(xs, zs, m, tx, tz, n, out)
+	local V = AAI_CoverMap_Var
+	local B, g = V.box, V.grid
+	if not B or not g or m < 1 then return false end
+	local band = AAI_Personality.CoverBox_FrontageBand
+	for k = 1, n do out[k] = 0.0 end
+	for j = 1, m do aai_cb_shelterPlace(B, g, band, xs[j], zs[j], tx, tz, n, out) end
+	for k = 1, n do out[k] = out[k] / m end
+	return true
+end
+
+---AAI_CoverMap.BoxShelterEach on a squad's line at a point, laid as the engine lines a squad up on a cover order:
+---`men` places a metre apart across the bearing to what it faces (fx, fz), centred half a metre behind the point --
+---the formation's back row. False before the first box pass, or with nothing to face.
+---@param x number
+---@param z number
+---@param fx number
+---@param fz number
+---@param tx number[]
+---@param tz number[]
+---@param n integer
+---@param men integer
+---@param out number[]
+---@return boolean
+function AAI_CoverMap.BoxLineEach(x, z, fx, fz, tx, tz, n, men, out)
+	if men < 1 then return false end
+	local dx, dz = fx - x, fz - z
+	local l = sqrt(dx * dx + dz * dz)
+	if l < 1e-6 then return false end
+	dx, dz = dx / l, dz / l
+	local cx, cz = x - dx * 0.5, z - dz * 0.5
+	for m = 0, men - 1 do
+		local a = m - (men - 1) * 0.5
+		frX[m + 1], frZ[m + 1] = cx - dz * a, cz + dx * a
+	end
+	return AAI_CoverMap.BoxShelterEach(frX, frZ, men, tx, tz, n, out)
+end
+
+---How much of a squad's line at a point the object cover shelters from `n` threats at once (tx, tz), by their
+---weights (tw, summing to wSum): AAI_CoverMap.BoxLineEach, the threats' shares by weight. Nil before the first box
+---pass, or with nothing to face.
+---@param x number
+---@param z number
+---@param fx number
+---@param fz number
+---@param tx number[]
+---@param tz number[]
+---@param tw number[]
+---@param n integer
+---@param wSum number
+---@param men integer
+---@return number?
+function AAI_CoverMap.BoxFrontageMean(x, z, fx, fz, tx, tz, tw, n, wSum, men)
+	if n < 1 or not AAI_CoverMap.BoxLineEach(x, z, fx, fz, tx, tz, n, men, frShare) then return nil end
+	local sum = 0.0
+	for k = 1, n do sum = sum + tw[k] * frShare[k] end
+	return sum / wSum
+end
+
+-- The cover layer's per-cell cache (AAI_CoverMap.LayerTaken under one set of threats), by 1 m cell, for the
+-- generation AAI_CoverMap.LayerReset began (lySeen: the generation with the threats' own weights read, its negative
+-- with only the rates below); and the scratch of a squad's best cells.
+local lyGen, lySeen, lyVal, lyBest, lyNear, lyCX, lyCZ = 1, {}, {}, {}, {}, {}, {}
+-- The same cells' rate and box per threat, whatever the threats' weights: where a cell's run starts in lyRT / lyRB
+-- (false where a man cannot stand), and the end of the runs laid this generation. lyKeys counts the cells the
+-- per-cell tables have gained since they were last emptied: past LY_KEYS a new generation starts them empty, as only
+-- the generation under way is ever read from them and they otherwise grow with every cell any search reads.
+local lyRAt, lyRT, lyRB, lyREnd, lyKeys, LY_KEYS = {}, {}, {}, 0, 0, 28000
+-- Per threat, its rate on the cell being read, the box that gives it and its unit bearing from it; per row of the
+-- table, a box's share.
+local lyTaken, lyBox, lyUX, lyUZ, lyShare = {}, {}, {}, {}, {}
+-- The box sheltering each cached cell and the threat it shelters from most (0 for none), and the best cells'; per light
+-- box, the men it has room for left in the read under way (lyRoom), by that read's stamp (lyRoomAt).
+local lyValB, lyValT, lyBB, lyBT, lyRoom, lyRoomAt, lyRoomGen = {}, {}, {}, {}, {}, {}, 0
+-- The cosines of CoverBox_LayerBearing's bounds, and the list they were taken from.
+local lyCos, lyCosFor = {}, nil
+
+---Whether infantry walks through cover box i, and stands in it: light cover that is neither solid nor impassable to
+---either infantry pass type -- a bush, long grass, a light cover area. Walls, sandbags, wrecks and vehicles are not.
+---@param B AAI_CoverBoxes
+---@param i integer
+---@return boolean
+local function aai_cb_passable(B, i)
+	return B.grade[i] == 1 and B.flags[i] & BOX_SOLID == 0 and B.impass[i] & 3 == 0
+end
+
+---The share of its grade's full cover a box gives a man at distance d from it, one per row of the table
+---(CoverBox_Layer*) into lyShare: linear across distance, none past the last column.
+---@param heavy boolean
+---@param d number
+local function aai_cb_layerShares(heavy, d)
+	local P = AAI_Personality
+	local rows, dist = heavy and P.CoverBox_LayerHeavy or P.CoverBox_LayerLight, P.CoverBox_LayerDist
+	local k, t = nil, 0.0
+	if d <= dist[1] then
+		k = 1
+	else
+		for j = 2, #dist do
+			if d < dist[j] then
+				k, t = j - 1, (d - dist[j - 1]) / (dist[j] - dist[j - 1])
+				break
+			end
+		end
+	end
+	for b = 1, #rows do
+		local row = rows[b]
+		lyShare[b] = k and row[k] + ((row[k + 1] or row[k]) - row[k]) * t or 0.0
+	end
+end
+
+---The cover layer's read of a cell before the threats' weights (aai_cb_layerCell): each threat t's rate on the cell
+---into rt[s + t] and the box that gives it into rb[s + t] (0 for none). False where a man cannot stand.
+---@param B AAI_CoverBoxes
+---@param g table
+---@param x number
+---@param z number
+---@param tx number[]
+---@param tz number[]
+---@param n integer
+---@param rt number[]
+---@param rb integer[]
+---@param s integer
+---@return boolean
+local function aai_cb_layerRates(B, g, x, z, tx, tz, n, rt, rb, s)
+	if AAI_CoverMap.PaintedImpass(x, z) then return false end
+	local P = AAI_Personality
+	local ix, iz = floor((x - g.ox) / g.cell), floor((z - g.oz) / g.cell)
+	if ix < 0 or iz < 0 or ix >= g.nx or iz >= g.nz then return false end
+	local k = ix * g.nz + iz
+	local imp = B.imp[k]
+	if imp then
+		for j = 1, #imp do
+			local i = imp[j]
+			if B.impass[i] & 2 ~= 0 and aai_cb_dist(B, i, x, z) == 0.0 then return false end
+		end
+	end
+	local bands = P.CoverBox_LayerBearing
+	if lyCosFor ~= bands then
+		for b = 1, #bands do lyCos[b] = cos(bands[b] * pi / 180.0) end
+		lyCosFor = bands
+	end
+	local nb = #bands
+	for t = 1, n do
+		rt[s + t], rb[s + t] = 1.0, 0
+		local ex, ez = tx[t] - x, tz[t] - z
+		local le = sqrt(ex * ex + ez * ez)
+		if le > 1e-6 then lyUX[t], lyUZ[t] = ex / le, ez / le else lyUX[t], lyUZ[t] = 0.0, 0.0 end
+	end
+	local list = B.cells[k]
+	if list then
+		local reach = P.CoverBox_LayerDist[#P.CoverBox_LayerDist]
+		local heavyT, lightT, minCover = P.CoverMove_TakenHeavy, P.CoverMove_TakenLight, P.CoverMap_MinCover
+		for j = 1, #list do
+			local i = list[j]
+			local v = B.value[i]
+			local dx, dz = x - B.cx[i], z - B.cz[i]
+			local rr = (B.rad[i] or huge) + reach
+			if v and v >= minCover and B.grade[i] > 0 and dx * dx + dz * dz < rr * rr then
+				-- The box's nearest point, in its own frame.
+				local ax, az = B.ax[i], B.az[i]
+				local u, w = dx * ax + dz * az, dz * ax - dx * az
+				local hx, hz = B.hx[i], B.hz[i]
+				local ru, rw = max(-hx, min(hx, u)) - u, max(-hz, min(hz, w)) - w
+				local d = sqrt(ru * ru + rw * rw)
+				if d < reach then
+					local heavy = v >= 2.5 - 1e-6
+					local full = 1.0 - (heavy and heavyT or lightT)
+					aai_cb_layerShares(heavy, d)
+					-- Round an all-round box, or from inside one a man walks through, every threat is on its far side.
+					local all = B.flags[i] & BOX_DIRECTIONAL == 0
+					if d < 1e-6 and not all then
+						if not aai_cb_passable(B, i) then return false end
+						all = true
+					end
+					-- The man's unit bearing to the nearest point, back in the world.
+					local gx, gz = 0.0, 0.0
+					if not all then gx, gz = (ru * ax - rw * az) / d, (ru * az + rw * ax) / d end
+					for t = 1, n do
+						local band = all and 1 or nil
+						if not all then
+							local c = gx * lyUX[t] + gz * lyUZ[t]
+							for b = 1, nb do
+								if c > lyCos[b] then band = b break end
+							end
+						end
+						if band then
+							local taken = 1.0 - full * lyShare[band]
+							if taken < rt[s + t] then rt[s + t], rb[s + t] = taken, i end
+						end
+					end
+				end
+			end
+		end
+	end
+	return true
+end
+
+---The cover layer's read of a cell from its threats' rates and boxes (aai_cb_layerRates, from rt[s + 1] and rb[s + 1])
+---by their weights (tw, summing to wSum), as aai_cb_layerCell returns it.
+---@param rt number[]
+---@param rb integer[]
+---@param s integer
+---@param tw number[]
+---@param n integer
+---@param wSum number
+---@return number
+---@return integer box
+---@return integer threat
+local function aai_cb_layerSum(rt, rb, s, tw, n, wSum)
+	local sum, best, bi, bt = 0.0, 0.0, 0, 0
+	for t = 1, n do
+		local w, taken = tw[t], rt[s + t]
+		sum = sum + w * taken
+		local c = w * (1.0 - taken)
+		if c > best then best, bi, bt = c, rb[s + t], t end
+	end
+	return sum / wSum, bi, bt
+end
+
+---The damage a man on the 1 m cell at (x, z) takes from `n` threats (tx, tz) by their weights (tw, summing to wSum), as
+---a share of open ground: against each, the best cover box beside the cell at its grade's rate (CoverMove_Taken*),
+---by the share the table gives for his distance to the box and the angle at him between the box's nearest point and
+---the threat. Nil where a man cannot stand: painted impass, inside an object's impassable box, or inside an object
+---with a front that infantry does not walk through (aai_cb_passable) -- a man vaults a low wall but does not stand in
+---it, so its inside is no place to have its cover from every side. Inside a bush, or an all-round box, he does. Also
+---the box that shelters the cell most, by the threats' weights, and from which threat most (0 and 0 for none).
+---@return number?
+---@return integer box
+---@return integer threat
+local function aai_cb_layerCell(B, g, x, z, tx, tz, tw, n, wSum)
+	if not aai_cb_layerRates(B, g, x, z, tx, tz, n, lyTaken, lyBox, 0) then return nil, 0, 0 end
+	return aai_cb_layerSum(lyTaken, lyBox, 0, tw, n, wSum)
+end
+
+---Whether a cover box may give cover to a squad sent to a point (CoverBox_Layer): false only where no cover box is
+---listed for any lattice cell within CoverBox_LayerPlace and the layer's reach of it, so that AAI_CoverMap.LayerTaken
+---would read the open rate there.
+---@param x number
+---@param z number
+---@return boolean
+function AAI_CoverMap.LayerNear(x, z)
+	local V = AAI_CoverMap_Var
+	local B, g = V.box, V.grid
+	if not B or not g then return true end
+	local P = AAI_Personality
+	local span = ceil((P.CoverBox_LayerPlace + P.CoverBox_LayerDist[#P.CoverBox_LayerDist]) / g.cell)
+	local ix, iz = floor((x - g.ox) / g.cell), floor((z - g.oz) / g.cell)
+	local minCover, nz = P.CoverMap_MinCover, g.nz
+	for a = max(0, ix - span), min(g.nx - 1, ix + span) do
+		for b = max(0, iz - span), min(nz - 1, iz + span) do
+			local list = B.cells[a * nz + b]
+			if list then
+				for j = 1, #list do
+					local v = B.value[list[j]]
+					if v and v >= minCover then return true end
+				end
+			end
+		end
+	end
+	return false
+end
+
+---Starts a new generation of the cover layer's per-cell cache: call whenever the threats AAI_CoverMap.LayerTaken
+---is read against change.
+function AAI_CoverMap.LayerReset()
+	lyGen, lyREnd = lyGen + 1, 0
+	if lyKeys > LY_KEYS then
+		lySeen, lyVal, lyValB, lyValT, lyRAt, lyKeys = {}, {}, {}, {}, {}, 0
+	end
+end
+
+---The damage a squad of `men` takes at a point from `n` threats (tx, tz) by their weights (tw, summing to wSum), as a
+---share of open ground (CoverBox_Layer): its men on the best 1 m cells within CoverBox_LayerPlace of the point that
+---no cover box stands between the point and, as the engine sets a squad down on a cover order, the rest in the open.
+---Cells are cached under one set of threats (`cached`, since the last AAI_CoverMap.LayerReset), and under its weights
+---unless `reweighed` (the same threats, other weights: a weight may be 0). Nil before the first box pass.
+---@param x number
+---@param z number
+---@param tx number[]
+---@param tz number[]
+---@param tw number[]
+---@param n integer
+---@param wSum number
+---@param men integer
+---@param cached boolean?
+---@param reweighed boolean?
+---@return number?
+function AAI_CoverMap.LayerTaken(x, z, tx, tz, tw, n, wSum, men, cached, reweighed)
+	local V = AAI_CoverMap_Var
+	local B, g = V.box, V.grid
+	if not B or not g or n < 1 or men < 1 or wSum <= 0.0 then return nil end
+	local R = AAI_Personality.CoverBox_LayerPlace
+	local r, rSq = ceil(R), R * R
+	local fx, fz = floor(x), floor(z)
+	local bx, bz = fx + 0.5, fz + 0.5
+	local key0 = (fx + 4096) * 8192 + fz + 4096
+	-- The covered cells within R, by value: an open cell reads the same whether a man reaches it or not.
+	local m = 0
+	for dx = -r, r do
+		local px = bx + dx
+		local ddx = (px - x) * (px - x)
+		for dz = -r, r do
+			local pz = bz + dz
+			if ddx + (pz - z) * (pz - z) <= rSq then
+				local v, vb, vt
+				if cached then
+					local key = key0 + dx * 8192 + dz
+					local seen = lySeen[key]
+					if seen == lyGen and not reweighed then
+						v, vb, vt = lyVal[key], lyValB[key], lyValT[key]
+					else
+						local at = lyRAt[key]
+						if seen ~= lyGen and seen ~= -lyGen then
+							if seen == nil then lyKeys = lyKeys + 1 end
+							at = aai_cb_layerRates(B, g, px, pz, tx, tz, n, lyRT, lyRB, lyREnd) and lyREnd
+							if at then lyREnd = lyREnd + n end
+							lySeen[key], lyRAt[key] = -lyGen, at
+						end
+						if at then v, vb, vt = aai_cb_layerSum(lyRT, lyRB, at, tw, n, wSum) else v, vb, vt = nil, 0, 0 end
+						if not reweighed then lySeen[key], lyVal[key], lyValB[key], lyValT[key] = lyGen, v or false, vb, vt end
+					end
+				else
+					v, vb, vt = aai_cb_layerCell(B, g, px, pz, tx, tz, tw, n, wSum)
+				end
+				if v and v < 1.0 then
+					m = m + 1
+					local j = m
+					while j > 1 and lyBest[j - 1] > v do
+						lyBest[j], lyCX[j], lyCZ[j], lyBB[j], lyBT[j] = lyBest[j - 1], lyCX[j - 1], lyCZ[j - 1], lyBB[j - 1], lyBT[j - 1]
+						j = j - 1
+					end
+					lyBest[j], lyCX[j], lyCZ[j], lyBB[j], lyBT[j] = v, px, pz, vb, vt
+				end
+			end
+		end
+	end
+	if m == 0 then return 1.0 end
+	-- The cover boxes that could stand between the point and a cell within R of it: a man does not cross one, but walks
+	-- through a bush (aai_cb_passable).
+	local nn = 0
+	local ix, iz = floor((x - g.ox) / g.cell), floor((z - g.oz) / g.cell)
+	local list = ix >= 0 and iz >= 0 and ix < g.nx and iz < g.nz and B.cells[ix * g.nz + iz] or nil
+	if list then
+		for j = 1, #list do
+			local i = list[j]
+			local ex, ez = B.cx[i] - x, B.cz[i] - z
+			local rr = (B.rad[i] or huge) + R
+			if not aai_cb_passable(B, i) and ex * ex + ez * ez <= rr * rr then
+				nn = nn + 1
+				lyNear[nn] = i
+			end
+		end
+	end
+	-- The squad's men on the best of them it reaches and a light box has room on, the rest in the open.
+	local P = AAI_Personality
+	local extra = P.CoverBox_LayerLightMen
+	local per = P.CoverSearch_SpotFitSpacing > 0.0 and P.CoverSearch_SpotFitSpacing or 1.0
+	lyRoomGen = lyRoomGen + 1
+	local count, sum = 0, 0.0
+	for j = 1, m do
+		local px, pz = lyCX[j], lyCZ[j]
+		local reach = true
+		for k = 1, nn do
+			if aai_cb_crosses(B, lyNear[k], x, z, px, pz) then reach = false break end
+		end
+		local b = lyBB[j]
+		if reach and extra >= 0.0 and b > 0 and (B.value[b] or 0.0) < 2.5 - 1e-6 then
+			if lyRoomAt[b] ~= lyRoomGen then
+				-- The box's width across the bearing from it to the threat.
+				local t = lyBT[j]
+				local ex, ez = tx[t] - B.cx[b], tz[t] - B.cz[b]
+				local le = sqrt(ex * ex + ez * ez)
+				local room = huge
+				if le > 1e-6 then
+					local qx, qz, ax, az = -ez / le, ex / le, B.ax[b], B.az[b]
+					room = floor(2.0 * (B.hx[b] * abs(ax * qx + az * qz) + B.hz[b] * abs(ax * qz - az * qx)) / per + extra)
+				end
+				lyRoomAt[b], lyRoom[b] = lyRoomGen, room
+			end
+			if lyRoom[b] > 0 then lyRoom[b] = lyRoom[b] - 1 else reach = false end
+		end
+		if reach then
+			count, sum = count + 1, sum + lyBest[j]
+			if count >= men then break end
+		end
+	end
+	return (sum + men - count) / men
+end
+
+---The damage a squad whose men stand at (xs, zs) (`m` of them) takes from `n` threats (tx, tz) by their weights (tw,
+---summing to wSum), as a share of open ground (CoverBox_Layer): each man's own place read as aai_cb_layerCell reads a
+---cell, the men averaged -- where a squad already stands its men are where they are, not on the best cells round it
+---(AAI_CoverMap.LayerTaken, for a squad sent to a point). A man where none could stand is left out. Nil before the
+---first box pass or with no man read.
+---@param xs number[]
+---@param zs number[]
+---@param m integer
+---@param tx number[]
+---@param tz number[]
+---@param tw number[]
+---@param n integer
+---@param wSum number
+---@return number?
+function AAI_CoverMap.LayerMen(xs, zs, m, tx, tz, tw, n, wSum)
+	local V = AAI_CoverMap_Var
+	local B, g = V.box, V.grid
+	if not B or not g or n < 1 or wSum <= 0.0 then return nil end
+	local sum, read = 0.0, 0
+	for k = 1, m do
+		local v = aai_cb_layerCell(B, g, xs[k], zs[k], tx, tz, tw, n, wSum)
+		if v then sum, read = sum + v, read + 1 end
+	end
+	if read == 0 then return nil end
+	return sum / read
+end
+
+---The damage a man on the 1 m cell at (x, z) takes from `n` threats (tx, tz) by their weights (tw, summing to wSum), as
+---a share of open ground, as the cover layer reads every cell (object cover alone, by the bearing at him); nil where a
+---man cannot stand, or before the first box pass.
+---@param x number
+---@param z number
+---@param tx number[]
+---@param tz number[]
+---@param tw number[]
+---@param n integer
+---@param wSum number
+---@return number?
+function AAI_CoverMap.LayerCell(x, z, tx, tz, tw, n, wSum)
+	local V = AAI_CoverMap_Var
+	local B, g = V.box, V.grid
+	if not B or not g or n < 1 or wSum <= 0.0 then return nil end
+	return (aai_cb_layerCell(B, g, x, z, tx, tz, tw, n, wSum))
+end
+
+---A lattice cell's cover against a threat, read on the box whose spots it lies beside (the strongest, among
+---equals the nearest), for AAI_CoverMap.Facing. Nil with none, or with the cell's centre inside the box.
+---@param k integer
+---@param cx number the cell's centre
+---@param cz number
+---@param tx number the threat
+---@param tz number
+---@return number?
+function AAI_CoverMap.BoxFacingCell(k, cx, cz, tx, tz)
+	local B = AAI_CoverMap_Var.box
+	if not B then return nil end
+	local i = B.coverBox[k]
+	if not i then return nil end
+	local P = AAI_Personality
+	return aai_cb_faceOne(B, i, cx, cz, tx, tz, P.CoverBox_NearMiss, P.CoverBox_SpotShare and P.CoverBox_SpotRadius or nil,
+		P.CoverBox_Margin > 0.0 and sin(P.CoverBox_Margin * pi / 180.0) or nil)
+end
+
+---Append box i to every lattice cell its body's bounding square overlaps, in `lists`.
+---@param B AAI_CoverBoxes
+---@param g table the lattice
+---@param lists table<integer, integer[]>
+---@param i integer
+local function aai_cb_list(B, g, lists, i)
+	local cx, cz, ax, az, hx, hz = B.cx[i], B.cz[i], B.ax[i], B.az[i], B.hx[i], B.hz[i]
+	local ex, ez = abs(ax) * hx + abs(az) * hz, abs(az) * hx + abs(ax) * hz
+	local cell, nz = g.cell, g.nz
+	local ix0, ix1 = max(0, floor((cx - ex - g.ox) / cell)), min(g.nx - 1, floor((cx + ex - g.ox) / cell))
+	local iz0, iz1 = max(0, floor((cz - ez - g.oz) / cell)), min(nz - 1, floor((cz + ez - g.oz) / cell))
+	for ix = ix0, ix1 do
+		for iz = iz0, iz1 do
+			local k = ix * nz + iz
+			local list = lists[k]
+			if not list then list = aai_cb_newList() lists[k] = list end
+			list[#list + 1] = i
+		end
+	end
+end
+
+-- Per blueprint name, whether it is a territory flag whose box is only its capture marker (CoverBox_PoleFlags), and the
+-- list it was read against.
+---@type table<string, boolean>
+local cbPole = {}
+local cbPoleFor = nil ---@type string[]?
+
+---Whether a blueprint's box stands for no ground at all, only a flag's pole: its name begins with one of
+---CoverBox_PoleFlags. Read once per name; a settings change starts a new list.
+---@param bpName string
+---@return boolean
+local function aai_cb_pole(bpName)
+	local prefixes = AAI_Personality.CoverBox_PoleFlags
+	if cbPoleFor ~= prefixes then cbPole, cbPoleFor = {}, prefixes end
+	local v = cbPole[bpName]
+	if v == nil then
+		v = false
+		for k = 1, #prefixes do
+			local p = prefixes[k]
+			if bpName:sub(1, #p) == p then v = true break end
+		end
+		cbPole[bpName] = v
+	end
+	return v
+end
+
+---Add an entity's box to the pass being built, when TE_BPBox lists its blueprint: listed in every lattice
+---cell within its spot band plus half a cell's diagonal; a neutral cover object's value over the cells its
+---spots lie beside (the strongest, among equals the nearest); a box that stops shots or blocks sight in the
+---cells it overlaps, its sight box an entry of its own.
+---@param B AAI_CoverBoxes
+---@param g table the lattice
+---@param e Entity
+---@param bpName string
+---@param coverValue number? the cover value the cover map gives this blueprint, for a neutral entity
+---@param pos Position? the entity's position, when the pass has read it already
+local function aai_cb_add(B, g, e, bpName, coverValue, pos)
+	local row = TE_BPBox and TE_BPBox[bpName]
+	if not row then return end
+	local h = Entity_GetHeading(e)
+	local hl = sqrt(h.x * h.x + h.z * h.z)
+	if hl < 1e-6 then return end
+	pos = pos or Entity_GetPosition(e)
+	local zx, zz = h.x / hl, h.z / hl
+	local ax, az = zz, -zx
+	local s = 1.0
+	local ms = aai_cb_mapScale()
+	if ms then s = ms[aai_cb_posKey(pos.x, pos.z)] or 1.0 end
+	local P = AAI_Personality
+	local n = B.n + 1
+	B.n = n
+	local ox, oz = row[1] * s, row[2] * s
+	local cx, cz = pos.x + ax * ox + zx * oz, pos.z + az * ox + zz * oz
+	local hx, hz = row[3] * s, row[4] * s
+	local flags = row[6]
+	B.cx[n], B.cz[n], B.ax[n], B.az[n], B.hx[n], B.hz[n] = cx, cz, ax, az, hx, hz
+	B.px[n], B.pz[n], B.d[n], B.grade[n], B.flags[n], B.bp[n] = pos.x, pos.z, row[8], row[5], flags, bpName
+	-- A strategic, munitions or fuel flag's box is its capture marker: a man stands at its pole, a wall goes up beside it.
+	local impass = row[7] ~= 0 and aai_cb_pole(bpName) and 0 or row[7]
+	B.value[n], B.impass[n], B.rad[n] = coverValue, impass, sqrt(hx * hx + hz * hz)
+	if impass ~= 0 then aai_cb_list(B, g, B.imp, n) end
+	local named = row.named
+	if named then
+		for k = 1, #named do
+			local nb = named[k]
+			local m = B.n + 1
+			B.n = m
+			local nox, noz = nb[1] * s, nb[2] * s
+			B.cx[m], B.cz[m], B.ax[m], B.az[m] = pos.x + ax * nox + zx * noz, pos.z + az * nox + zz * noz, ax, az
+			B.hx[m], B.hz[m], B.px[m], B.pz[m] = nb[3] * s, nb[4] * s, pos.x, pos.z
+			B.d[m], B.grade[m], B.flags[m], B.bp[m], B.impass[m] = 0.0, 0, 0, bpName, nb[5]
+			aai_cb_list(B, g, B.imp, m)
+			if nb[5] & 2 ~= 0 then aai_cb_keyBox(B, m, k, sqrt(B.hx[m] * B.hx[m] + B.hz[m] * B.hz[m])) end
+		end
+	end
+	if flags & BOX_SHOT ~= 0 then aai_cb_list(B, g, B.shot, n) end
+	if flags & BOX_SIGHT ~= 0 then
+		if row[9] then
+			-- The sight box stands about the entity's position on the same axes: an entry of its own.
+			local m = B.n + 1
+			B.n = m
+			B.cx[m], B.cz[m], B.ax[m], B.az[m], B.hx[m], B.hz[m] = pos.x, pos.z, ax, az, row[9] * s, row[10] * s
+			B.px[m], B.pz[m], B.d[m], B.grade[m], B.flags[m], B.bp[m] = pos.x, pos.z, 0.0, 0, flags & BOX_SIGHT, bpName
+			B.impass[m] = 0
+			aai_cb_list(B, g, B.fog, m)
+			aai_cb_keyBox(B, m, -1, sqrt(B.hx[m] * B.hx[m] + B.hz[m] * B.hz[m]))
+		else
+			aai_cb_list(B, g, B.fog, n)
+		end
+	end
+	-- Cover only from neutral objects: a player's own (a vehicle, a towed gun) moves, and its box would stand
+	-- where it was until the next pass.
+	local coverBox = row[5] ~= 0 and flags & BOX_SPOTS ~= 0 and coverValue ~= nil
+	local cell, nz = g.cell, g.nz
+	-- Listed as far as any read of it reaches: the spots' reach, or the squad line's band (BoxFrontageMean).
+	local layerReach = P.CoverBox_Layer and P.CoverBox_LayerDist[#P.CoverBox_LayerDist] or 0.0
+	local listReach = max(row[8] + max(P.CoverBox_Reach, P.CoverBox_FrontageBand), layerReach) + cell * 0.7072
+	if coverBox or flags & BOX_SHOT ~= 0 or (flags & BOX_SIGHT ~= 0 and not row[9]) or impass & 2 ~= 0 then
+		aai_cb_keyBox(B, n, 0, B.rad[n] + (coverBox and listReach or 0.0))
+	end
+	if not coverBox then return end
+	local band = row[8] + P.CoverBox_Reach
+	local ex = abs(ax) * hx + abs(az) * hz + listReach
+	local ez = abs(az) * hx + abs(ax) * hz + listReach
+	local ix0, ix1 = max(0, floor((cx - ex - g.ox) / cell)), min(g.nx - 1, floor((cx + ex - g.ox) / cell))
+	local iz0, iz1 = max(0, floor((cz - ez - g.oz) / cell)), min(nz - 1, floor((cz + ez - g.oz) / cell))
+	local cover = coverValue >= P.CoverMap_MinCover
+	local cells, cv, cb, cd = B.cells, B.cover, B.coverBox, B.coverD
+	for ix = ix0, ix1 do
+		local px = g.ox + (ix + 0.5) * cell
+		for iz = iz0, iz1 do
+			local pz = g.oz + (iz + 0.5) * cell
+			local dist = aai_cb_dist(B, n, px, pz)
+			if dist <= listReach then
+				local k = ix * nz + iz
+				local list = cells[k]
+				if not list then list = aai_cb_newList() cells[k] = list end
+				list[#list + 1] = n
+				if cover and dist <= band then
+					local was = cv[k]
+					if not was or coverValue > was or (coverValue == was and dist < cd[k]) then
+						cv[k], cb[k], cd[k] = coverValue, n, dist
+					end
+				end
+			end
+		end
+	end
+end
+
+---Whether the map's painted impass (TE_MapBox) covers a point; false off the table and off the raster.
+---@param x number
+---@param z number
+---@return boolean
+function AAI_CoverMap.PaintedImpass(x, z)
+	local V = AAI_CoverMap_Var
+	local rows = V.mapImpass
+	if not rows then return false end
+	local row = rows[floor(z - V.mapImpassOz)]
+	if not row then return false end
+	local col = floor(x - V.mapImpassOx)
+	if col >= row[#row] then return false end
+	-- The runs alternate passable and impassable from the first: count the run ends at or before the column.
+	local lo, hi = 1, #row
+	while lo <= hi do
+		local mid = (lo + hi) // 2
+		if row[mid] <= col then lo = mid + 1 else hi = mid - 1 end
+	end
+	return (lo - 1) % 2 == 1
+end
+
+---Whether a man cannot stand at a point: the map's painted impass, or an object box that blocks vaulting infantry
+---(TE_BPBox impass bit 2). Off the lattice is blocked; before the first box pass only the painted impass is read.
+---@param x number
+---@param z number
+---@return boolean
+function AAI_CoverMap.Blocked(x, z)
+	if AAI_CoverMap.PaintedImpass(x, z) then return true end
+	local V = AAI_CoverMap_Var
+	local B, g = V.box, V.grid
+	if not B or not g then return false end
+	local ix, iz = floor((x - g.ox) / g.cell), floor((z - g.oz) / g.cell)
+	if ix < 0 or iz < 0 or ix >= g.nx or iz >= g.nz then return true end
+	local imp = B.imp[ix * g.nz + iz]
+	if imp then
+		for j = 1, #imp do
+			local i = imp[j]
+			if B.impass[i] & 2 ~= 0 and aai_cb_dist(B, i, x, z) == 0.0 then return true end
+		end
+	end
+	return false
+end
+
+-- TE_BPBox's pass bits for the light, medium and heavy vehicle pass types.
+local BOX_VEHICLE_PASS = 4 | 8 | 16
+
+---How much room a vehicle has at a point, up to `reach` metres: the distance to the nearest box that blocks a vehicle
+---pass type, to the map's painted impass or to the lattice's edge, each read by lattice cell. `reach` before the first
+---box pass, and wherever nothing blocks within it.
+---@param x number
+---@param z number
+---@param reach number
+---@return number metres
+---@return integer cells read
+function AAI_CoverMap.VehicleRoom(x, z, reach)
+	local V = AAI_CoverMap_Var
+	local B, g = V.box, V.grid
+	if not B or not g or reach <= 0.0 then return reach, 0 end
+	local cell, nx, nz = g.cell, g.nx, g.nz
+	local half = cell * 0.5
+	local stamp = B.stamp + 1
+	B.stamp = stamp
+	local seen, lists, impass = B.seen, B.imp, B.impass
+	local best = reach
+	local x0, x1 = floor((x - reach - g.ox) / cell), floor((x + reach - g.ox) / cell)
+	local z0, z1 = floor((z - reach - g.oz) / cell), floor((z + reach - g.oz) / cell)
+	local cells = 0
+	for ix = x0, x1 do
+		local cx = g.ox + (ix + 0.5) * cell
+		for iz = z0, z1 do
+			local cz = g.oz + (iz + 0.5) * cell
+			-- The cell's nearest point to (x, z), so a cell is never nearer than the ground it covers.
+			local dx, dz = max(0.0, abs(cx - x) - half), max(0.0, abs(cz - z) - half)
+			local d = sqrt(dx * dx + dz * dz)
+			if d < best then
+				cells = cells + 1
+				if ix < 0 or iz < 0 or ix >= nx or iz >= nz or AAI_CoverMap.PaintedImpass(cx, cz) then
+					best = d
+				else
+					local list = lists[ix * nz + iz]
+					if list then
+						for m = 1, #list do
+							local i = list[m]
+							if seen[i] ~= stamp then
+								seen[i] = stamp
+								if impass[i] & BOX_VEHICLE_PASS ~= 0 then
+									local db = aai_cb_dist(B, i, x, z)
+									if db < best then best = db end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	return best, cells
+end
+
+---What the object boxes say about a point, for the fine search's object read (CoverBox_SearchObjects): the
+---neutral cover boxes whose spots it lies within `reach` of (or inside), their cover values summed and the
+---strongest; whether a box blocking vaulting infantry, or the map's painted impass, covers it; and whether
+---a sight box covers it. Nil before the first box pass.
+---@param x number
+---@param z number
+---@param reach number
+---@return integer? count
+---@return number total
+---@return number strongest
+---@return boolean impass
+---@return boolean sightBlocked
+---@return integer? box the strongest of those boxes, the first listed among equals
+function AAI_CoverMap.BoxCell(x, z, reach)
+	local V = AAI_CoverMap_Var
+	local B, g = V.box, V.grid
+	if not B or not g then return nil, 0.0, 0.0, false, false, nil end
+	local count, total, best, bestBox = 0, 0.0, 0.0, nil
+	local impass = AAI_CoverMap.PaintedImpass(x, z)
+	local los = false
+	local ix, iz = floor((x - g.ox) / g.cell), floor((z - g.oz) / g.cell)
+	if ix < 0 or iz < 0 or ix >= g.nx or iz >= g.nz then return count, total, best, impass, los, nil end
+	local k = ix * g.nz + iz
+	local list = B.cells[k]
+	if list then
+		for n = 1, #list do
+			local i = list[n]
+			local v = B.value[i]
+			if v and aai_cb_dist(B, i, x, z) <= B.d[i] + reach then
+				count, total = count + 1, total + v
+				if v > best then best, bestBox = v, i end
+			end
+		end
+	end
+	if not impass then
+		list = B.imp[k]
+		if list then
+			for n = 1, #list do
+				local i = list[n]
+				if B.impass[i] & 2 ~= 0 and aai_cb_dist(B, i, x, z) == 0.0 then impass = true break end
+			end
+		end
+	end
+	list = B.fog[k]
+	if list then
+		for n = 1, #list do
+			if aai_cb_dist(B, list[n], x, z) == 0.0 then los = true break end
+		end
+	end
+	return count, total, best, impass, los, bestBox
+end
+
+---Whether a cover spot of box i at (x, z) is somewhere a squad can stand: not inside another object's box or one
+---blocking vaulting infantry, and not on the map's painted impass. The object's own named impass boxes do not
+---count -- they reach past its simbox, over the spots the engine lays round it.
+---@param B AAI_CoverBoxes
+---@param g table the lattice
+---@param i integer
+---@return boolean
+local function aai_cb_spotFree(B, g, i, x, z)
+	local ix, iz = floor((x - g.ox) / g.cell), floor((z - g.oz) / g.cell)
+	if ix < 0 or iz < 0 or ix >= g.nx or iz >= g.nz then return false end
+	local k = ix * g.nz + iz
+	local px, pz = B.px[i], B.pz[i]
+	local list = B.cells[k]
+	if list then
+		for n = 1, #list do
+			local j = list[n]
+			if j ~= i and aai_cb_dist(B, j, x, z) == 0.0 then return false end
+		end
+	end
+	list = B.imp[k]
+	if list then
+		for n = 1, #list do
+			local j = list[n]
+			if B.impass[j] & 2 ~= 0 and (B.px[j] ~= px or B.pz[j] ~= pz) and aai_cb_dist(B, j, x, z) == 0.0 then
+				return false
+			end
+		end
+	end
+	return not AAI_CoverMap.PaintedImpass(x, z)
+end
+
+---How many cover spots box i's face lays: faces 1, 2 at u = +-(hx + d), spots along v; 3, 4 at v = +-(hz + d).
+---@return integer
+local function aai_cb_faceCount(B, i, face)
+	return max(1, floor(2.0 * (face > 2 and B.hx[i] or B.hz[i]) / SPOT_WIDTH))
+end
+
+---Spot k of the `count` box i's face lays, in world coordinates.
+---@return number x
+---@return number z
+local function aai_cb_spotXZ(B, i, face, k, count)
+	local alongU = face > 2
+	local sg = face % 2 == 1 and 1.0 or -1.0
+	local hx, hz, d = B.hx[i], B.hz[i], B.d[i]
+	local off = (alongU and hz or hx) + d
+	local half = alongU and hx or hz
+	local a = ((k + 0.5) / count - 0.5) * 2.0 * half
+	local su, sv = sg * off, a
+	if alongU then su, sv = a, sg * off end
+	local cx, cz, ax, az = B.cx[i], B.cz[i], B.ax[i], B.az[i]
+	return cx + su * ax - sv * az, cz + su * az + sv * ax
+end
+
+---The cover spots of the neutral cover objects (light and above) within `radius` of a point, where the game lays
+---them -- d off each face, SPOT_WIDTH apart and centred on it -- and a squad can stand (aai_cb_spotFree): into
+---xs / zs from n0 + 1 on, the box of each in bs. The count after them; n0 before the first box pass.
+---@param x number
+---@param z number
+---@param radius number
+---@param xs number[]
+---@param zs number[]
+---@param bs integer[]
+---@param n0 integer
+---@return integer
+function AAI_CoverMap.Spots(x, z, radius, xs, zs, bs, n0)
+	local V = AAI_CoverMap_Var
+	local B, g = V.box, V.grid
+	if not B or not g then return n0 end
+	local stamp = B.stamp + 1
+	B.stamp = stamp
+	local seen = B.seen
+	local minCover = AAI_Personality.CoverMap_MinCover - 1e-6
+	local cell, nz = g.cell, g.nz
+	local ix0, ix1 = max(0, floor((x - radius - g.ox) / cell)), min(g.nx - 1, floor((x + radius - g.ox) / cell))
+	local iz0, iz1 = max(0, floor((z - radius - g.oz) / cell)), min(nz - 1, floor((z + radius - g.oz) / cell))
+	local rSq = radius * radius
+	local n = n0
+	for ix = ix0, ix1 do
+		for iz = iz0, iz1 do
+			local list = B.cells[ix * nz + iz]
+			if list then
+				for m = 1, #list do
+					local i = list[m]
+					if seen[i] ~= stamp then
+						seen[i] = stamp
+						local v = B.value[i]
+						if v and v >= minCover and B.grade[i] > 0 and B.flags[i] & BOX_SPOTS ~= 0 then
+							for face = 1, 4 do
+								local count = aai_cb_faceCount(B, i, face)
+								for k = 0, count - 1 do
+									local px, pz = aai_cb_spotXZ(B, i, face, k, count)
+									if (px - x) * (px - x) + (pz - z) * (pz - z) <= rSq and aai_cb_spotFree(B, g, i, px, pz) then
+										n = n + 1
+										xs[n], zs[n], bs[n] = px, pz, i
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	return n
+end
+
+--#region The strongpoint bake on spots (Strongpoint_Spots)
+
+local csKey, csX, csZ = {}, {}, {}
+
+---The cover spots of the neutral cover objects (light and above) that lie in lattice cell k where a squad can stand
+---(aai_cb_spotFree): their position keys and positions into csKey / csX / csZ, one a position; the count. A box's spots
+---lie within its listing reach, so the boxes listed in the cell are all that can lay one there.
+---@param B AAI_CoverBoxes
+---@param g table the lattice
+---@param k integer
+---@param spotMin number
+---@return integer
+local function aai_cm_cellSpots(B, g, k, spotMin)
+	local list = B.cells[k]
+	if not list then return 0 end
+	local cell, nz = g.cell, g.nz
+	local ix, iz = k // nz, k % nz
+	local n = 0
+	for m = 1, #list do
+		local i = list[m]
+		local v = B.value[i]
+		if v and v >= spotMin and B.grade[i] > 0 and B.flags[i] & BOX_SPOTS ~= 0 then
+			for face = 1, 4 do
+				local count = aai_cb_faceCount(B, i, face)
+				for s = 0, count - 1 do
+					local px, pz = aai_cb_spotXZ(B, i, face, s, count)
+					if floor((px - g.ox) / cell) == ix and floor((pz - g.oz) / cell) == iz then
+						local key = aai_cb_posKey(px, pz)
+						local seen = false
+						for j = 1, n do
+							if csKey[j] == key then seen = true break end
+						end
+						if not seen and aai_cb_spotFree(B, g, i, px, pz) then
+							n = n + 1
+							csKey[n], csX[n], csZ[n] = key, px, pz
+						end
+					end
+				end
+			end
+		end
+	end
+	return n
+end
+
+---Bake the spots of lattice cell k, as a cover cell is baked but from each spot's own position, into `target` keyed by
+---position (so the entity pass rebuilding the boxes loses nothing), `keys` holding each cell's keys: the spots the cell
+---no longer lays taken out of `target` and the sums, the rest baked again, old terms out of the sums and new ones in.
+---@param V table AAI_CoverMap_Var
+---@param g table the lattice
+---@param G table aai_cm_fightGeom's
+---@param k integer
+---@param target table<integer, integer[]>
+---@param keys table<integer, integer[]>
+---@return integer spots baked
+local function aai_cm_spotCell(V, g, G, k, target, keys, minCover, sight)
+	local B = V.box
+	local acc = V.spotAcc
+	local n = aai_cm_cellSpots(B, g, k, minCover - 1e-6)
+	local old = keys[k]
+	if old then
+		for j = 1, #old do
+			local key = old[j]
+			local keep = false
+			for m = 1, n do
+				if csKey[m] == key then keep = true break end
+			end
+			local t = not keep and target[key]
+			if t then
+				for b = 1, FIGHT_BINS do aai_cm_accTerms(acc, t[b], -1) end
+				target[key] = nil
+			end
+		end
+	end
+	if n == 0 then
+		keys[k] = nil
+		return 0
+	end
+	local ix, iz = k // g.nz, k % g.nz
+	local now = {}
+	for m = 1, n do
+		local key = csKey[m]
+		aai_cm_fightRays(V, g, G, ix, iz, csX[m], csZ[m], minCover, sight, B)
+		local t = {}
+		aai_cm_fightFold(V, g, G, t, 1)
+		local was = target[key]
+		if was then
+			for b = 1, FIGHT_BINS do aai_cm_accTerms(acc, was[b], -1) end
+		end
+		for b = 1, FIGHT_BINS do aai_cm_accTerms(acc, t[b], 1) end
+		target[key] = t
+		now[m] = key
+	end
+	keys[k] = now
+	return n
+end
+
+---The spots' means and spreads, and their count; the first time, the spots' terms can be read from then on.
+local function aai_cm_spotPublish(V)
+	local n = aai_cm_publishTerms(V.spotAcc, V.spotMu, V.spotSd, V.fightLaneN)
+	V.spotCount = n // FIGHT_BINS
+end
+
+---One step of the spot bake, once a box pass is in: the lattice cell by cell, Strongpoint_SpotsPerStep spots a step,
+---into a pass of its own swapped in whole when the map is covered (until then the reads fall back to the cells'); after
+---that only the cells a change reached (aai_cm_markNear), at Strongpoint_RebakeRate of that, published once the queue
+---is empty. A cell's set run past a step's budget is taken off the next. None after the first with the rate at 0.
+---@param V table AAI_CoverMap_Var
+---@param g table the lattice
+---@param whole boolean? the rest of the first pass in one go
+---@return number cost
+local function aai_cm_spotStep(V, g, whole)
+	local P = AAI_Personality
+	if not P.Strongpoint_Enabled or not P.Strongpoint_Spots or not V.box then return 0.0 end
+	local carry = V.spotCarry or 0
+	local budget = whole and huge or P.Strongpoint_SpotsPerStep + carry
+	local G = aai_cm_fightGeom(g)
+	local minCover = P.CoverMap_MinCover
+	local sight = P.LOS_SightCells
+	local work = 0
+	if V.spotPasses == 0 then
+		local total = g.nx * g.nz
+		local k = V.spotCursor
+		while work < budget do
+			if k >= total then
+				V.spotFight, V.spotCellKeys = V.spotNext, V.spotNextKeys
+				V.spotNext, V.spotNextKeys = {}, {}
+				aai_cm_spotPublish(V)
+				V.spotPasses = 1
+				k = 0
+				break
+			end
+			work = work + aai_cm_spotCell(V, g, G, k, V.spotNext, V.spotNextKeys, minCover, sight)
+			k = k + 1
+		end
+		V.spotCursor = k
+		if not whole then V.spotCarry = min(0, budget - work) end
+		return work * P.Strongpoint_CellCost
+	end
+	local head, tail = V.dirtySpotHead, V.dirtySpotTail
+	local rate = P.Strongpoint_RebakeRate
+	if P.Strongpoint_RefreshPeriod <= 0.0 or rate <= 0.0 or head > tail then return 0.0 end
+	if not whole then budget = P.Strongpoint_SpotsPerStep * rate + carry end
+	local q, inQ = V.dirtySpots, V.dirtySpotIn
+	while work < budget and head <= tail do
+		local k = q[head]
+		head, inQ[k] = head + 1, nil
+		work = work + aai_cm_spotCell(V, g, G, k, V.spotFight, V.spotCellKeys, minCover, sight)
+	end
+	if not whole then V.spotCarry = min(0, budget - work) end
+	V.rebakedSpots = V.rebakedSpots + work
+	if head > tail then
+		V.dirtySpots, V.dirtySpotHead, V.dirtySpotTail = {}, 1, 0
+		aai_cm_spotPublish(V)
+	else
+		V.dirtySpotHead = head
+	end
+	return work * P.Strongpoint_CellCost
+end
+
+---The spot bake in one go, for the harness: a whole first pass from nothing.
+---@return integer spots baked
+function AAI_CoverMap.SpotBakeAll()
+	local V = AAI_CoverMap_Var
+	if not V.box or not V.grid then return 0 end
+	V.spotPasses, V.spotCursor, V.spotNext, V.spotNextKeys = 0, 0, {}, {}
+	V.spotAcc = { 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 }
+	aai_cm_spotStep(V, V.grid, true)
+	return V.spotCount
+end
+
+---The strongpoint bake in one go, for the harness: both first passes from nothing, cells and spots, every queued
+---change dropped.
+function AAI_CoverMap.StrongpointBakeAll()
+	local V = AAI_CoverMap_Var
+	local g = V.grid
+	if not g then return end
+	V.fight, V.fightCursor, V.fightPasses = {}, 0, 0
+	V.fightAcc = { 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 }
+	local P = AAI_Personality
+	local boxes = P.CoverBox_BakeBoxes and V.box or nil
+	local G = aai_cm_fightGeom(g)
+	local terrain, entity = V.terrain, boxes and aai_cm_coverLayer(V) or V.entity
+	for k = 0, g.nx * g.nz - 1 do
+		aai_cm_fightRebake(V, g, G, k, terrain, entity, P.CoverMap_MinCover, P.LOS_SightCells, boxes)
+	end
+	aai_cm_fightPublish(V, World_GetGameTime())
+	AAI_CoverMap.SpotBakeAll()
+	V.dirtyCells, V.dirtyCellHead, V.dirtyCellTail, V.dirtyCellIn = {}, 1, 0, {}
+	V.dirtySpots, V.dirtySpotHead, V.dirtySpotTail, V.dirtySpotIn = {}, 1, 0, {}
+	V.spotCarry, V.cellCarry = 0, 0
+end
+
+---Lattice cells waiting to be baked again after a change: for their own terms, for the spots in them.
+---@return integer cells
+---@return integer spots
+function AAI_CoverMap.StrongpointPending()
+	local V = AAI_CoverMap_Var
+	return V.dirtyCellTail - V.dirtyCellHead + 1, V.dirtySpotTail - V.dirtySpotHead + 1
+end
+
+---Whether a whole spot pass is in.
+---@return boolean
+function AAI_CoverMap.SpotFightReady()
+	return AAI_CoverMap_Var.spotPasses > 0
+end
+
+---What fighting from a point is worth against a threat at (tx, tz), as the weighted sum FightFactor caps and
+---exponentiates: read between the two bins either side of the threat's bearing, from the point's own spot bake
+---(Strongpoint_Spots) where it is a cover spot, else from its cover cell's. Nil where neither has terms.
+---@param x number
+---@param z number
+---@param tx number
+---@param tz number
+---@param w { lane: number, shut: number, approach: number, cover: number }
+---@return number?
+function AAI_CoverMap.FightU(x, z, tx, tz, w)
+	local V = AAI_CoverMap_Var
+	local a = atan(tz - z, tx - x) / (2.0 * pi / FIGHT_BINS)
+	local b0 = floor(a)
+	local f = a - b0
+	b0 = b0 % FIGHT_BINS
+	local b1 = (b0 + 1) % FIGHT_BINS
+	local p0, p1, mu, sd = nil, nil, nil, nil
+	local t = V.spotPasses > 0 and V.spotFight[aai_cb_posKey(x, z)]
+	if t then
+		p0, p1, mu, sd = t[b0 + 1], t[b1 + 1], V.spotMu, V.spotSd
+	elseif V.fightPasses > 0 then
+		local k = AAI_CoverMap.Index(x, z)
+		if k then p0, p1, mu, sd = V.fight[k * FIGHT_BINS + b0], V.fight[k * FIGHT_BINS + b1], V.fightMu, V.fightSd end
+	end
+	if not p0 or not p1 then return nil end
+	---@cast mu number[]
+	---@cast sd number[]
+	local n = V.fightLaneN
+	local l0, s0, a0, e0 = aai_cm_unpack(p0, n)
+	local l1, s1, a1, e1 = aai_cm_unpack(p1, n)
+	local g = 1.0 - f
+	return w.lane * (l0 * g + l1 * f - mu[1]) / sd[1] + w.shut * (s0 * g + s1 * f - mu[2]) / sd[2]
+		+ w.approach * (a0 * g + a1 * f - mu[3]) / sd[3] + w.cover * (e0 * g + e1 * f - mu[4]) / sd[4]
+end
+
+---A point's lane shares on all 16 bearings (bin b, centred on b x 22.5 degrees from +x, into out[b + 1]): the
+---share of the lane cone's rays clear past Strongpoint_LaneRange, from the point's own spot bake where it is a cover
+---spot, else its cover cell's. False where neither is baked.
+---@param x number
+---@param z number
+---@param out number[]
+---@return boolean
+function AAI_CoverMap.LaneShares(x, z, out)
+	local V = AAI_CoverMap_Var
+	local t = V.spotPasses > 0 and V.spotFight[aai_cb_posKey(x, z)]
+	local base = 1
+	if not t then
+		if V.fightPasses == 0 then return false end
+		local k = AAI_CoverMap.Index(x, z)
+		if not k or not V.fight[k * FIGHT_BINS] then return false end
+		t, base = V.fight, k * FIGHT_BINS
+	end
+	local laneN = V.fightLaneN
+	for b = 0, FIGHT_BINS - 1 do
+		local p = t[base + b]
+		if not p then return false end
+		out[b + 1] = (p % 16) / laneN
+	end
+	return true
+end
+
+---How far a ray from (x, z) on bearing (dx, dz), unit, runs before the first shot box, or sight box too with
+---LOS_SightCells, up to `reach` -- a lane's length, for the debug draw.
+---@return number
+function AAI_CoverMap.LaneLength(x, z, dx, dz, reach)
+	local V = AAI_CoverMap_Var
+	if not V.box or not V.grid then return reach end
+	local d = AAI_CoverMap.BoxRay(V.box, V.grid, x, z, x + dx * reach, z + dz * reach, AAI_Personality.LOS_SightCells)
+	return d or reach
+end
+
+--#endregion
+
+---The point on box i nearest (x, z), and the box's cover value: the direction a squad's cover lies from it.
+---@param i integer
+---@return number? x nil without a box index
+---@return number z
+---@return number value
+function AAI_CoverMap.BoxNearest(i, x, z)
+	local B = AAI_CoverMap_Var.box
+	if not B or not B.cx[i] then return nil, 0.0, 0.0 end
+	local cx, cz, ax, az = B.cx[i], B.cz[i], B.ax[i], B.az[i]
+	local dx, dz = x - cx, z - cz
+	local u = max(-B.hx[i], min(B.hx[i], dx * ax + dz * az))
+	local v = max(-B.hz[i], min(B.hz[i], dz * ax - dx * az))
+	return cx + u * ax - v * az, cz + u * az + v * ax, B.value[i] or 0.0
+end
+
+---Whether a shot gets from (ax, az) to (bx, bz) on the shot boxes themselves: false when the segment crosses a shot
+---blocker that holds neither end -- a fence a metre in front of a squad blocks it, the building a squad garrisons
+---does not. The lattice's Line leaves out the cells the two ends stand in and so misses a blocker beside either.
+---Without the box index, Line's answer (true before a blocker pass).
+---@param ax number
+---@param az number
+---@param bx number
+---@param bz number
+---@return boolean
+function AAI_CoverMap.ShotClear(ax, az, bx, bz)
+	local V = AAI_CoverMap_Var
+	local B, g = V.box, V.grid
+	if not B or not g or not AAI_Personality.CoverBox_Blockers then return AAI_CoverMap.Line(ax, az, bx, bz, false) ~= false end
+	local stamp = B.stamp + 1
+	B.stamp = stamp
+	local seen, shotLists = B.seen, B.shot
+	local cell, nx, nz = g.cell, g.nx, g.nz
+	local fx, fz = (ax - g.ox) / cell, (az - g.oz) / cell
+	local dx, dz = (bx - g.ox) / cell - fx, (bz - g.oz) / cell - fz
+	local ix, iz = floor(fx), floor(fz)
+	local ex, ez = floor(fx + dx), floor(fz + dz)
+	local stepX, stepZ = dx > 0.0 and 1 or -1, dz > 0.0 and 1 or -1
+	local tDeltaX = dx ~= 0.0 and abs(1.0 / dx) or huge
+	local tDeltaZ = dz ~= 0.0 and abs(1.0 / dz) or huge
+	local tMaxX = dx > 0.0 and (ix + 1 - fx) * tDeltaX or dx < 0.0 and (fx - ix) * tDeltaX or huge
+	local tMaxZ = dz > 0.0 and (iz + 1 - fz) * tDeltaZ or dz < 0.0 and (fz - iz) * tDeltaZ or huge
+	for _ = 0, abs(ex - ix) + abs(ez - iz) do
+		if ix >= 0 and iz >= 0 and ix < nx and iz < nz then
+			local list = shotLists[ix * nz + iz]
+			if list then
+				for m = 1, #list do
+					local i = list[m]
+					if seen[i] ~= stamp then
+						seen[i] = stamp
+						if aai_cb_crosses(B, i, ax, az, bx, bz) and aai_cb_dist(B, i, ax, az) > 0.0
+								and aai_cb_dist(B, i, bx, bz) > 0.0 then
+							return false
+						end
+					end
+				end
+			end
+		end
+		if tMaxX < tMaxZ then
+			ix, tMaxX = ix + stepX, tMaxX + tDeltaX
+		else
+			iz, tMaxZ = iz + stepZ, tMaxZ + tDeltaZ
+		end
+	end
+	return true
+end
+
+---The share of a squad's line with a shot to another's: 1 where the line between the two centres is clear, else a third
+---for each of the two beside it, `half` metres to either side across the bearing at both ends, that is
+---(AAI_CoverMap.ShotClear each). A squad's men stand across its centre, so a blocker beside an end shuts only the men
+---behind it and the rest shoot past its end; one as wide as the line shuts all. A blocker beside a clear centre line is
+---not read: the side lines cost two more walks, and only a blocked centre needs them. The centre line alone with half 0.
+---@param ax number
+---@param az number
+---@param bx number
+---@param bz number
+---@param half number
+---@return number
+function AAI_CoverMap.ShotShare(ax, az, bx, bz, half)
+	local clear = AAI_CoverMap.ShotClear
+	if clear(ax, az, bx, bz) then return 1.0 end
+	local dx, dz = bx - ax, bz - az
+	local l = sqrt(dx * dx + dz * dz)
+	if half <= 0.0 or l < 1e-6 then return 0.0 end
+	local ox, oz = -dz / l * half, dx / l * half
+	local c = 0.0
+	if clear(ax + ox, az + oz, bx + ox, bz + oz) then c = c + 1.0 end
+	if clear(ax - ox, az - oz, bx - ox, bz - oz) then c = c + 1.0 end
+	return c / 3.0
+end
+
+-- AAI_CoverMap.WalkPath's scratch: a leg's ends and a box's corners (1, 2, then 3-6), their order by x, their hull, and
+-- the corners a detour puts in.
+local whX, whZ, whK, whH, wcX, wcZ = {}, {}, {}, {}, {}, {}
+
+---Where the segment (x0, z0)-(x1, z1) enters a box that is not in the index -- its centre, unit local x axis and half
+---extents -- as aai_cb_crosses reads one that is (0 at the first end), false where it misses.
+---@return number|false
+local function aai_cb_crossesBox(cx, cz, ax, az, hx, hz, x0, z0, x1, z1)
+	local ex0, ez0, ex1, ez1 = x0 - cx, z0 - cz, x1 - cx, z1 - cz
+	local u0, u1 = ex0 * ax + ez0 * az, ex1 * ax + ez1 * az
+	local v0, v1 = ez0 * ax - ex0 * az, ez1 * ax - ex1 * az
+	local t0, t1 = 0.0, 1.0
+	local d = u1 - u0
+	if abs(d) < 1e-9 then
+		if abs(u0) > hx then return false end
+	else
+		local ta, tb = (-hx - u0) / d, (hx - u0) / d
+		if ta > tb then ta, tb = tb, ta end
+		if ta > t0 then t0 = ta end
+		if tb < t1 then t1 = tb end
+		if t0 > t1 then return false end
+	end
+	d = v1 - v0
+	if abs(d) < 1e-9 then return abs(v0) <= hz and t0 end
+	local ta, tb = (-hz - v0) / d, (hz - v0) / d
+	if ta > tb then ta, tb = tb, ta end
+	if ta > t0 then t0 = ta end
+	if tb < t1 then t1 = tb end
+	return t0 <= t1 and t0
+end
+
+---Whether (x, z) stands inside a box given as aai_cb_crossesBox takes it.
+---@return boolean
+local function aai_cb_insideBox(cx, cz, ax, az, hx, hz, x, z)
+	local dx, dz = x - cx, z - cz
+	return abs(dx * ax + dz * az) <= hx and abs(dz * ax - dx * az) <= hz
+end
+
+---The first box on the leg from (ax, az) to (bx, bz) that infantry walks round rather than vaults (TE_BPBox impass bit
+---2), walked as BoxRay walks its lists: its index, -1 for the caller's own box `tmp` (AAI_CoverMap.WalkPath), nil with
+---none. A box holding an end of the leg or of the whole walk (x0, z0)-(x1, z1) is walked through.
+---@param B AAI_CoverBoxes
+---@param g table the lattice
+---@param tmp table?
+---@return integer?
+local function aai_cb_walkBlock(B, g, ax, az, bx, bz, x0, z0, x1, z1, tmp)
+	local tmpT = nil ---@type number?
+	if tmp then
+		local cx, cz, ux, uz, hx, hz = tmp.cx, tmp.cz, tmp.ux, tmp.uz, tmp.hx, tmp.hz
+		local t = aai_cb_crossesBox(cx, cz, ux, uz, hx, hz, ax, az, bx, bz)
+		if t and not aai_cb_insideBox(cx, cz, ux, uz, hx, hz, ax, az) and not aai_cb_insideBox(cx, cz, ux, uz, hx, hz, bx, bz)
+				and not aai_cb_insideBox(cx, cz, ux, uz, hx, hz, x0, z0) and not aai_cb_insideBox(cx, cz, ux, uz, hx, hz, x1, z1) then
+			tmpT = t
+		end
+	end
+	local stamp = B.stamp + 1
+	B.stamp = stamp
+	local seen, lists, impass = B.seen, B.imp, B.impass
+	local cell, nx, nz = g.cell, g.nx, g.nz
+	local fx, fz = (ax - g.ox) / cell, (az - g.oz) / cell
+	local dx, dz = (bx - g.ox) / cell - fx, (bz - g.oz) / cell - fz
+	local ix, iz = floor(fx), floor(fz)
+	local ex, ez = floor(fx + dx), floor(fz + dz)
+	local stepX, stepZ = dx > 0.0 and 1 or -1, dz > 0.0 and 1 or -1
+	local tDeltaX = dx ~= 0.0 and abs(1.0 / dx) or huge
+	local tDeltaZ = dz ~= 0.0 and abs(1.0 / dz) or huge
+	local tMaxX = dx > 0.0 and (ix + 1 - fx) * tDeltaX or dx < 0.0 and (fx - ix) * tDeltaX or huge
+	local tMaxZ = dz > 0.0 and (iz + 1 - fz) * tDeltaZ or dz < 0.0 and (fz - iz) * tDeltaZ or huge
+	local best, bestI = nil, nil
+	for _ = 0, abs(ex - ix) + abs(ez - iz) do
+		local list = ix >= 0 and iz >= 0 and ix < nx and iz < nz and lists[ix * nz + iz]
+		if list then
+			for m = 1, #list do
+				local i = list[m]
+				if seen[i] ~= stamp then
+					seen[i] = stamp
+					if impass[i] & 2 ~= 0 then
+						local t = aai_cb_crosses(B, i, ax, az, bx, bz)
+						if t and (not best or t < best) and aai_cb_dist(B, i, ax, az) > 0.0 and aai_cb_dist(B, i, bx, bz) > 0.0
+								and aai_cb_dist(B, i, x0, z0) > 0.0 and aai_cb_dist(B, i, x1, z1) > 0.0 then
+							best, bestI = t, i
+						end
+					end
+				end
+			end
+		end
+		if best and best <= min(tMaxX, tMaxZ) then
+			if tmpT and tmpT < best then return -1 end
+			return bestI
+		end
+		if tMaxX < tMaxZ then
+			ix, tMaxX = ix + stepX, tMaxX + tDeltaX
+		else
+			iz, tMaxZ = iz + stepZ, tMaxZ + tDeltaZ
+		end
+	end
+	if tmpT and (not best or tmpT < best) then return -1 end
+	return bestI
+end
+
+---Whether a man cannot stand at (x, z) on a walk from (x0, z0) to (x1, z1): off the lattice, on the painted impass, or
+---inside a box infantry cannot vault -- the caller's `tmp` too -- that holds neither end of the walk.
+---@param B AAI_CoverBoxes
+---@param g table the lattice
+---@param tmp table?
+---@return boolean
+local function aai_cb_walkBlocked(B, g, x, z, x0, z0, x1, z1, tmp)
+	local ix, iz = floor((x - g.ox) / g.cell), floor((z - g.oz) / g.cell)
+	if ix < 0 or iz < 0 or ix >= g.nx or iz >= g.nz or AAI_CoverMap.PaintedImpass(x, z) then return true end
+	local list = B.imp[ix * g.nz + iz]
+	if list then
+		for n = 1, #list do
+			local i = list[n]
+			if B.impass[i] & 2 ~= 0 and aai_cb_dist(B, i, x, z) == 0.0 and aai_cb_dist(B, i, x0, z0) > 0.0
+					and aai_cb_dist(B, i, x1, z1) > 0.0 then
+				return true
+			end
+		end
+	end
+	if tmp then
+		local cx, cz, ux, uz, hx, hz = tmp.cx, tmp.cz, tmp.ux, tmp.uz, tmp.hx, tmp.hz
+		return aai_cb_insideBox(cx, cz, ux, uz, hx, hz, x, z) and not aai_cb_insideBox(cx, cz, ux, uz, hx, hz, x0, z0)
+			and not aai_cb_insideBox(cx, cz, ux, uz, hx, hz, x1, z1)
+	end
+	return false
+end
+
+---The corners of the shorter way round a box -- its centre, unit local x axis and half extents -- from (ax, az) to
+---(bx, bz), up to `m` metres out from it, less where an end stands nearer, into wcX, wcZ: the shorter of the two chains
+---between the ends on the hull of both ends and the corners whose corners a man can stand on (aai_cb_walkBlocked, for the
+---walk from (x0, z0) to (x1, z1)) -- a corner beside the box can fall inside its neighbour, and a leg from it would then
+---walk through the neighbour. Their count, 0 where the hull does not hold both ends or neither chain is clear.
+---@param B AAI_CoverBoxes
+---@param g table the lattice
+---@param tmp table?
+---@return integer
+local function aai_cb_walkRound(cx, cz, ux, uz, hx, hz, ax, az, bx, bz, m, B, g, x0, z0, x1, z1, tmp)
+	for e = 1, 2 do
+		local px, pz = e == 1 and ax or bx, e == 1 and az or bz
+		local dx, dz = px - cx, pz - cz
+		local out = max(abs(dx * ux + dz * uz) - hx, abs(dz * ux - dx * uz) - hz)
+		if out * 0.9 < m then m = out * 0.9 end
+	end
+	hx, hz = hx + m, hz + m
+	local X, Z = whX, whZ
+	X[1], Z[1], X[2], Z[2] = ax, az, bx, bz
+	for c = 1, 4 do
+		local u = (c == 1 or c == 4) and hx or -hx
+		local v = c <= 2 and hz or -hz
+		X[c + 2], Z[c + 2] = cx + u * ux - v * uz, cz + u * uz + v * ux
+	end
+	local K, H = whK, whH
+	for r = 1, 6 do
+		local j = r
+		while j > 1 and (X[K[j - 1]] > X[r] or X[K[j - 1]] == X[r] and Z[K[j - 1]] > Z[r]) do
+			K[j] = K[j - 1]
+			j = j - 1
+		end
+		K[j] = r
+	end
+	-- Andrew's monotone chain, counter-clockwise.
+	local h = 0
+	for r = 1, 6 do
+		local p = K[r]
+		while h >= 2 and (X[H[h]] - X[H[h - 1]]) * (Z[p] - Z[H[h - 1]]) - (Z[H[h]] - Z[H[h - 1]]) * (X[p] - X[H[h - 1]]) <= 0.0 do
+			h = h - 1
+		end
+		h = h + 1
+		H[h] = p
+	end
+	local lower = h + 1
+	for r = 5, 1, -1 do
+		local p = K[r]
+		while h >= lower and (X[H[h]] - X[H[h - 1]]) * (Z[p] - Z[H[h - 1]]) - (Z[H[h]] - Z[H[h - 1]]) * (X[p] - X[H[h - 1]]) <= 0.0 do
+			h = h - 1
+		end
+		h = h + 1
+		H[h] = p
+	end
+	h = h - 1
+	local a, b = 0, 0
+	for q = 1, h do
+		if H[q] == 1 then a = q elseif H[q] == 2 then b = q end
+	end
+	if a == 0 or b == 0 then return 0 end
+	local lf, lb = 0.0, 0.0
+	local q = a
+	while q ~= b do
+		local r = q % h + 1
+		lf = lf + sqrt((X[H[r]] - X[H[q]]) ^ 2 + (Z[H[r]] - Z[H[q]]) ^ 2)
+		q = r
+	end
+	q = a
+	while q ~= b do
+		local r = (q - 2) % h + 1
+		lb = lb + sqrt((X[H[r]] - X[H[q]]) ^ 2 + (Z[H[r]] - Z[H[q]]) ^ 2)
+		q = r
+	end
+	for pass = 1, 2 do
+		local fwd = (lf <= lb) == (pass == 1)
+		local k, clear = 0, true
+		q = a
+		while true do
+			q = fwd and q % h + 1 or (q - 2) % h + 1
+			if q == b then break end
+			k = k + 1
+			local x, z = X[H[q]], Z[H[q]]
+			wcX[k], wcZ[k] = x, z
+			if clear and aai_cb_walkBlocked(B, g, x, z, x0, z0, x1, z1, tmp) then clear = false end
+		end
+		if clear then return k end
+	end
+	return 0
+end
+
+---The way a squad walks from (ax, az) to (bx, bz) round the objects infantry cannot vault (TE_BPBox impass bit 2:
+---buildings, high walls, hedgerows, wrecks), on their boxes: the first such box each leg crosses is gone round the
+---shorter way by its corners, CoverMove_PathMargin out, and the new legs are read again, up to CoverMove_PathTurns
+---corners in all, each where a man can stand (the other way round when the shorter puts one inside another blocking box
+---or on the painted impass). A box holding an end of a leg or of the walk is walked through -- the building a squad
+---holds, an object's named impass over the spots round it. The legs do not read the map's painted impass. Fills xs, zs with the path's
+---points, both ends included; the straight line before a box pass. `tmp`, a box of the caller's own that only this
+---walk sees (a fence being planned), is gone round as one more such box; the index is not touched.
+---@param ax number
+---@param az number
+---@param bx number
+---@param bz number
+---@param xs number[]
+---@param zs number[]
+---@param tmp { cx: number, cz: number, ux: number, uz: number, hx: number, hz: number }? its centre, unit local x axis and
+---half extents along that axis (hx) and across it (hz)
+---@return integer n the points
+---@return number length
+---@return boolean stuck a leg still crosses a box infantry cannot vault: the corners ran out (CoverMove_PathTurns), or no
+---way round it was found -- the hull held no way, or both ways put a corner where a man cannot stand
+function AAI_CoverMap.WalkPath(ax, az, bx, bz, xs, zs, tmp)
+	xs[1], zs[1], xs[2], zs[2] = ax, az, bx, bz
+	local n = 2
+	local V = AAI_CoverMap_Var
+	local B, g = V.box, V.grid
+	local P = AAI_Personality
+	local turns = P.CoverMove_PathTurns
+	local stuck = false
+	if B and g and turns > 0 then
+		local m = P.CoverMove_PathMargin
+		local j, used = 1, 0
+		while j < n do
+			local i = aai_cb_walkBlock(B, g, xs[j], zs[j], xs[j + 1], zs[j + 1], ax, az, bx, bz, tmp)
+			local k = 0
+			if i and used < turns then
+				if i == -1 then
+					---@cast tmp -nil
+					k = aai_cb_walkRound(tmp.cx, tmp.cz, tmp.ux, tmp.uz, tmp.hx, tmp.hz, xs[j], zs[j], xs[j + 1], zs[j + 1], m,
+						B, g, ax, az, bx, bz, tmp)
+				else
+					k = aai_cb_walkRound(B.cx[i], B.cz[i], B.ax[i], B.az[i], B.hx[i], B.hz[i], xs[j], zs[j], xs[j + 1], zs[j + 1], m,
+						B, g, ax, az, bx, bz, tmp)
+				end
+			end
+			if k > 0 then
+				for q = n, j + 1, -1 do xs[q + k], zs[q + k] = xs[q], zs[q] end
+				for q = 1, k do xs[j + q], zs[j + q] = wcX[q], wcZ[q] end
+				n, used = n + k, used + k
+			else
+				if i then stuck = true end
+				j = j + 1
+			end
+		end
+	end
+	local len = 0.0
+	for q = 2, n do len = len + sqrt((xs[q] - xs[q - 1]) ^ 2 + (zs[q] - zs[q - 1]) ^ 2) end
+	return n, len, stuck
+end
+
+---Where a squad sent to box i's face beside (x, z) is ordered so that its line fits behind the object: the point on
+---that face nearest (x, z), slid along it until `half` metres fit inside the face on either side (the face's middle
+---when it is shorter than that), `stand` metres off it. Nil without a box index, or where that point is not free
+---(inside another object, its impass or the painted impass).
+---@param i integer
+---@param x number
+---@param z number
+---@param half number
+---@param stand number
+---@return number? x
+---@return number z
+function AAI_CoverMap.BoxFaceFit(i, x, z, half, stand)
+	local V = AAI_CoverMap_Var
+	local B, g = V.box, V.grid
+	if not B or not g or not B.cx[i] then return nil, 0.0 end
+	local cx, cz, ax, az, hx, hz = B.cx[i], B.cz[i], B.ax[i], B.az[i], B.hx[i], B.hz[i]
+	local dx, dz = x - cx, z - cz
+	local u, v = dx * ax + dz * az, dz * ax - dx * az
+	local fu, fv
+	if abs(u) - hx >= abs(v) - hz then
+		local lim = max(0.0, hz - half)
+		fu, fv = (u >= 0.0 and 1.0 or -1.0) * (hx + stand), max(-lim, min(lim, v))
+	else
+		local lim = max(0.0, hx - half)
+		fu, fv = max(-lim, min(lim, u)), (v >= 0.0 and 1.0 or -1.0) * (hz + stand)
+	end
+	local ox, oz = cx + fu * ax - fv * az, cz + fu * az + fv * ax
+	if not aai_cb_spotFree(B, g, i, ox, oz) then return nil, 0.0 end
+	return ox, oz
+end
+
+---An empty box index, and one entity added to it: the entity pass's own steps, for a caller that builds an
+---index of its own (the harness and the cover search bench).
+---@return AAI_CoverBoxes
+function AAI_CoverMap.BoxNew() return aai_cb_new() end
+---@param B AAI_CoverBoxes
+---@param g table the lattice
+---@param e Entity
+---@param bpName string
+---@param coverValue number?
+function AAI_CoverMap.BoxAdd(B, g, e, bpName, coverValue) aai_cb_add(B, g, e, bpName, coverValue) end
+
+---Whether the straight line between two points is free of the blockers in `lists` (B.shot or B.fog), on
+---their boxes: the lattice cells from a to b are walked and each box listed in them tested once. A box
+---within CoverBox_LineSkip of either end is the shooter's or the target's own -- its cover, the building
+---it holds -- and does not block.
+---@param B AAI_CoverBoxes
+---@param lists table<integer, integer[]>
+---@param g table the lattice
+---@param ax number
+---@param az number
+---@param bx number
+---@param bz number
+---@return boolean clear
+---@return number? blocked the distance from a at which the line enters the blocking box
+---@return string? by its blueprint
+function AAI_CoverMap.BoxLine(B, lists, g, ax, az, bx, bz)
+	local skip = AAI_Personality.CoverBox_LineSkip
+	local stamp = B.stamp + 1
+	B.stamp = stamp
+	local seen = B.seen
+	local cell, nx, nz = g.cell, g.nx, g.nz
+	local fx, fz = (ax - g.ox) / cell, (az - g.oz) / cell
+	local dx, dz = (bx - g.ox) / cell - fx, (bz - g.oz) / cell - fz
+	local ix, iz = floor(fx), floor(fz)
+	local ex, ez = floor(fx + dx), floor(fz + dz)
+	local stepX, stepZ = dx > 0.0 and 1 or -1, dz > 0.0 and 1 or -1
+	local tDeltaX = dx ~= 0.0 and abs(1.0 / dx) or huge
+	local tDeltaZ = dz ~= 0.0 and abs(1.0 / dz) or huge
+	local tMaxX = dx > 0.0 and (ix + 1 - fx) * tDeltaX or dx < 0.0 and (fx - ix) * tDeltaX or huge
+	local tMaxZ = dz > 0.0 and (iz + 1 - fz) * tDeltaZ or dz < 0.0 and (fz - iz) * tDeltaZ or huge
+	local len = sqrt(dx * dx + dz * dz) * cell
+	for _ = 0, abs(ex - ix) + abs(ez - iz) do
+		local list = ix >= 0 and iz >= 0 and ix < nx and iz < nz and lists[ix * nz + iz]
+		if list then
+			for m = 1, #list do
+				local i = list[m]
+				if seen[i] ~= stamp then
+					seen[i] = stamp
+					local t = aai_cb_crosses(B, i, ax, az, bx, bz)
+					if t and aai_cb_dist(B, i, ax, az) > skip and aai_cb_dist(B, i, bx, bz) > skip then
+						return false, t * len, B.bp[i]
+					end
+				end
+			end
+		end
+		if tMaxX < tMaxZ then
+			ix, tMaxX = ix + stepX, tMaxX + tDeltaX
+		else
+			iz, tMaxZ = iz + stepZ, tMaxZ + tDeltaZ
+		end
+	end
+	return true
+end
+
+---How far along a ray from (ax, az) to (bx, bz) the first shot box -- or sight box too, with `sight` -- crosses
+---it, in one walk over both lists; nil when nothing does. A box within LineSkip of the start is left out, as
+---Line leaves out the shooter's own. A box is found in the first cell its body overlaps, so the walk stops once
+---it has passed the nearest crossing found.
+---@param B AAI_CoverBoxes
+---@param g table the lattice
+---@param sight boolean?
+---@return number?
+function AAI_CoverMap.BoxRay(B, g, ax, az, bx, bz, sight)
+	local skip = AAI_Personality.CoverBox_LineSkip
+	local stamp = B.stamp + 1
+	B.stamp = stamp
+	local seen, shotLists, fogLists = B.seen, B.shot, sight and B.fog or nil
+	local cell, nx, nz = g.cell, g.nx, g.nz
+	local fx, fz = (ax - g.ox) / cell, (az - g.oz) / cell
+	local dx, dz = (bx - g.ox) / cell - fx, (bz - g.oz) / cell - fz
+	local ix, iz = floor(fx), floor(fz)
+	local ex, ez = floor(fx + dx), floor(fz + dz)
+	local stepX, stepZ = dx > 0.0 and 1 or -1, dz > 0.0 and 1 or -1
+	local tDeltaX = dx ~= 0.0 and abs(1.0 / dx) or huge
+	local tDeltaZ = dz ~= 0.0 and abs(1.0 / dz) or huge
+	local tMaxX = dx > 0.0 and (ix + 1 - fx) * tDeltaX or dx < 0.0 and (fx - ix) * tDeltaX or huge
+	local tMaxZ = dz > 0.0 and (iz + 1 - fz) * tDeltaZ or dz < 0.0 and (fz - iz) * tDeltaZ or huge
+	local len = sqrt(dx * dx + dz * dz) * cell
+	local best = nil
+	for _ = 0, abs(ex - ix) + abs(ez - iz) do
+		if ix >= 0 and iz >= 0 and ix < nx and iz < nz then
+			local k = ix * nz + iz
+			for pass = 1, 2 do
+				local list = pass == 1 and shotLists[k] or fogLists and fogLists[k]
+				if list then
+					for m = 1, #list do
+						local i = list[m]
+						if seen[i] ~= stamp then
+							seen[i] = stamp
+							local t = aai_cb_crosses(B, i, ax, az, bx, bz)
+							if t and (not best or t < best) and aai_cb_dist(B, i, ax, az) > skip then best = t end
+						end
+					end
+				end
+			end
+		end
+		if best and best <= min(tMaxX, tMaxZ) then return best * len end
+		if tMaxX < tMaxZ then
+			ix, tMaxX = ix + stepX, tMaxX + tDeltaX
+		else
+			iz, tMaxZ = iz + stepZ, tMaxZ + tDeltaZ
+		end
+	end
+	return best and best * len or nil
+end
+
+--#endregion
+
+--#region Coarse blocks
+
+-- The ground round a position at a glance (docs/context/aai.md, *The coarse cover blocks*): the lattice in squares of
+-- CoverMap_BlockCells cells, each holding per strongpoint bin its best cover cell against a threat on that bin's bearing,
+-- that cell's score and how many of the square's cells come within half of it, so a stand within a walk is read on a
+-- block per 16 cells. The score is the line's wide pass without distance or crowding (AAI_C.CoverLead): the cell's cover
+-- against the threat on the formation set, raised by its terrain exponent, times the infantry strongpoint factor.
+local BLOCK_Q = 24.0 -- score quanta a unit
+local BLOCK_SD_FLOOR = 0.25
+-- A block's 16 cells looked over, in the bake's budget of cover cells read: what a run of empty blocks costs.
+local BLOCK_SCAN = 0.1
+-- One cell's threats, one a bin, and per bin its facing read and score; per bin the block's best and its cell.
+local blkTX, blkTZ, blkFace, blkS, blkBest, blkOff = {}, {}, {}, {}, {}, {}
+-- Every scored cell's bins in the block being baked, cell-major, for its room.
+local blkAll = {}
+
+---The blocks' geometry, made on first use; laid anew, the blocks with it, on a lattice that is not the one it was made on.
+---@param V table AAI_CoverMap_Var
+---@param g table the lattice
+---@return table
+local function aai_cm_blockGeom(V, g)
+	local G = V.blockGeom
+	if G and G.grid == g then return G end
+	local bc = max(1, floor(AAI_Personality.CoverMap_BlockCells))
+	G = { grid = g, bc = bc, nbx = ceil(g.nx / bc), nbz = ceil(g.nz / bc), offN = bc * bc }
+	V.blockGeom = G
+	V.block, V.blockCursor, V.blockPasses, V.blockCarry, V.blockStarted = {}, 0, 0, 0, nil
+	V.blockAcc, V.blockMu, V.blockSd, V.blockRef = { 0, 0, 0 }, 0.0, 1.0, nil
+	V.dirtyBlocks, V.dirtyBlockHead, V.dirtyBlockTail, V.dirtyBlockIn = {}, 1, 0, {}
+	return G
+end
+
+---The bin the strongpoint bake folds the bearing from (x, z) to (tx, tz) into.
+---@return integer
+local function aai_cm_bin(x, z, tx, tz)
+	return floor(atan(tz - z, tx - x) / (2.0 * pi / FIGHT_BINS) + 0.5) % FIGHT_BINS
+end
+
+---What cover cell k is worth against a threat `reach` out on each bin's bearing, into blkS[1..16]: its cover against
+---it (AAI_CoverMap.ValueAgainst on `params`, the facing of the box beside it read once for all 16) raised to
+---`exponent`, times the strongpoint factor on weights `w` of that bin.
+local function aai_cm_cellBins(V, k, cx, cz, params, exponent, w, reach)
+	local P = AAI_Personality
+	local step = 2.0 * pi / FIGHT_BINS
+	for b = 1, FIGHT_BINS do
+		local a = (b - 1) * step
+		blkTX[b], blkTZ[b] = cx + cos(a) * reach, cz + sin(a) * reach
+	end
+	local t = V.terrain[k] or -1.0
+	local e = aai_cm_coverLayer(V)[k]
+	local object = e and e > t
+	local boxed = false
+	if object and V.box and P.CoverBox_MapCover then
+		local B = V.box
+		local i = B.coverBox[k]
+		boxed = true
+		if not i or not aai_cb_faceEach(B, i, cx, cz, blkTX, blkTZ, FIGHT_BINS, P.CoverBox_NearMiss,
+				P.CoverBox_SpotShare and P.CoverBox_SpotRadius or nil,
+				P.CoverBox_Margin > 0.0 and sin(P.CoverBox_Margin * pi / 180.0) or nil, blkFace) then
+			for b = 1, FIGHT_BINS do blkFace[b] = 0.0 end
+		end
+	end
+	local fight, base = V.fight, k * FIGHT_BINS
+	local mu, sd, laneN, cap = V.fightMu, V.fightSd, V.fightLaneN, P.Strongpoint_Cap
+	for b = 1, FIGHT_BINS do
+		local v = t
+		if boxed then
+			---@cast e number
+			v = max(t, e * CoverFacingMult(blkFace[b], params))
+		elseif object then
+			v = AAI_CoverMap.ValueAgainst(k, cx, cz, blkTX[b], blkTZ[b], params)
+		end
+		local s = 0.0
+		if v > 0.0 then
+			s = v ^ exponent
+			local p = fight[base + b - 1]
+			if p then
+				local l, sh, ap, ec = aai_cm_unpack(p, laneN)
+				local u = w.lane * (l - mu[1]) / sd[1] + w.shut * (sh - mu[2]) / sd[2]
+					+ w.approach * (ap - mu[3]) / sd[3] + w.cover * (ec - mu[4]) / sd[4]
+				if u > cap then u = cap elseif u < -cap then u = -cap end
+				s = s * exp(u)
+			end
+		end
+		blkS[b] = s
+	end
+end
+
+---Bake block b: per bin its best cover cell, how many of its cover cells score within half of it, and the score,
+---packed into V.block[b x 16 + bin]; its old entries taken out of the spread's sums and the new put in.
+---@param V table AAI_CoverMap_Var
+---@param g table the lattice
+---@param G table aai_cm_blockGeom's
+---@param b integer
+---@return integer cells the cover cells it read
+local function aai_cm_blockBake(V, g, G, b)
+	local P = AAI_Personality
+	local bc, nz, offN = G.bc, g.nz, G.offN
+	local bx, bz = b // G.nbz, b % G.nbz
+	local block, acc, base = V.block, V.blockAcc, b * FIGHT_BINS
+	for bin = 0, FIGHT_BINS - 1 do
+		local p = block[base + bin]
+		if p then
+			local q = p // offN // 16
+			acc[1], acc[2], acc[3] = acc[1] - 1, acc[2] - q, acc[3] - q * q
+			block[base + bin] = nil
+		end
+	end
+	local params = AAI_CoverSearchParams_formation
+	local exponent = params.terrainExponent or 1.0
+	local w, reach, minCover = P.Strongpoint_Infantry, P.CoverMap_BlockThreat, P.CoverMap_MinCover
+	local terrain, layer = V.terrain, aai_cm_coverLayer(V)
+	for bin = 1, FIGHT_BINS do blkBest[bin], blkOff[bin] = 0.0, 0 end
+	local n = 0
+	for ox = 0, bc - 1 do
+		local ix = bx * bc + ox
+		if ix < g.nx then
+			for oz = 0, bc - 1 do
+				local iz = bz * bc + oz
+				if iz < nz then
+					local k = ix * nz + iz
+					local v = terrain[k] or -1.0
+					local e = layer[k]
+					if e and e > v then v = e end
+					if v >= minCover then
+						aai_cm_cellBins(V, k, g.ox + (ix + 0.5) * g.cell, g.oz + (iz + 0.5) * g.cell, params, exponent, w, reach)
+						local off, row = ox * bc + oz, n * FIGHT_BINS
+						for bin = 1, FIGHT_BINS do
+							local s = blkS[bin]
+							blkAll[row + bin] = s
+							if s > blkBest[bin] then blkBest[bin], blkOff[bin] = s, off end
+						end
+						n = n + 1
+					end
+				end
+			end
+		end
+	end
+	for bin = 1, FIGHT_BINS do
+		local best = blkBest[bin]
+		local q = min(255, floor(best * BLOCK_Q + 0.5))
+		if q > 0 then
+			local room = 0
+			for c = 0, n - 1 do
+				if blkAll[c * FIGHT_BINS + bin] >= 0.5 * best then room = room + 1 end
+			end
+			block[base + bin - 1] = blkOff[bin] + offN * (min(15, room) + 16 * q)
+			acc[1], acc[2], acc[3] = acc[1] + 1, acc[2] + q, acc[3] + q * q
+		end
+	end
+	return n
+end
+
+---The blocks' mean score and spread from the running sums, the spread floored.
+---@param V table AAI_CoverMap_Var
+local function aai_cm_blockPublish(V)
+	local acc = V.blockAcc
+	local n = acc[1]
+	if n > 0 then
+		local m = acc[2] / n
+		local var = acc[3] / n - m * m
+		V.blockMu, V.blockSd = m / BLOCK_Q, max(var > 0.0 and sqrt(var) / BLOCK_Q or 0.0, BLOCK_SD_FLOOR)
+	end
+end
+
+---One step of the block bake, once the first strongpoint pass is in: block by block, CoverMap_BlockCellsPerStep cover
+---cells a step, until the map is covered once; after that the blocks a strongpoint re-bake reached, at
+---Strongpoint_RebakeRate of that, the spread published each time the queue empties. A step's last block run past its
+---budget is taken off the next.
+---@param V table AAI_CoverMap_Var
+---@param g table the lattice
+---@param whole boolean? the rest of the first pass, or the whole queue, in one go
+---@return number cost
+local function aai_cm_blockStep(V, g, whole)
+	local P = AAI_Personality
+	if not P.Strongpoint_Enabled or V.fightPasses == 0 or P.CoverMap_BlockCells < 1 then return 0.0 end
+	local G = aai_cm_blockGeom(V, g)
+	local carry = V.blockCarry or 0
+	local work = 0
+	if V.blockPasses == 0 then
+		local now = World_GetGameTime()
+		V.blockStarted = V.blockStarted or now
+		local budget = whole and huge or P.CoverMap_BlockCellsPerStep + carry
+		local total = G.nbx * G.nbz
+		local b = V.blockCursor
+		while work < budget do
+			if b >= total then
+				b = 0
+				aai_cm_blockPublish(V)
+				V.blockPasses = 1
+				local mu, sd = V.fightMu, V.fightSd
+				V.blockRef = { mu[1], mu[2], mu[3], mu[4], sd[1], sd[2], sd[3], sd[4] }
+				if AAI_CombatLog then AAI_CombatLog_CoverMap("blocks", now - V.blockStarted, total) end
+				break
+			end
+			work = work + aai_cm_blockBake(V, g, G, b) + BLOCK_SCAN
+			b = b + 1
+		end
+		V.blockCursor = b
+		if not whole then V.blockCarry = min(0, budget - work) end
+		return work * P.Strongpoint_CellCost
+	end
+	local head, tail = V.dirtyBlockHead, V.dirtyBlockTail
+	local rate = P.Strongpoint_RebakeRate
+	if rate <= 0.0 or head > tail then return 0.0 end
+	local budget = whole and huge or P.CoverMap_BlockCellsPerStep * rate + carry
+	local q, inQ = V.dirtyBlocks, V.dirtyBlockIn
+	while work < budget and head <= tail do
+		local b = q[head]
+		head, inQ[b] = head + 1, nil
+		work = work + aai_cm_blockBake(V, g, G, b) + BLOCK_SCAN
+		V.rebakedBlocks = V.rebakedBlocks + 1
+	end
+	if not whole then V.blockCarry = min(0, budget - work) end
+	if head > tail then
+		V.dirtyBlocks, V.dirtyBlockHead, V.dirtyBlockTail = {}, 1, 0
+		aai_cm_blockPublish(V)
+	else
+		V.dirtyBlockHead = head
+	end
+	return work * P.Strongpoint_CellCost
+end
+
+---Whether the coarse blocks can be read: a whole block pass is in.
+---@return boolean
+function AAI_CoverMap.BlocksReady()
+	local V = AAI_CoverMap_Var
+	return V.blockPasses > 0 and V.blockGeom ~= nil and V.blockGeom.grid == V.grid
+end
+
+---The blocks' mean score and its spread, as of the last publish.
+---@return number mean
+---@return number spread
+function AAI_CoverMap.BlockSpread()
+	local V = AAI_CoverMap_Var
+	return V.blockMu, V.blockSd
+end
+
+---Every block that holds cover against (tx, tz) and whose best cell lies within `radius` of (x, z), read against the bin
+---of the bearing from the block's centre to the threat: `fn(cx, cz, s, room, k, d)` with the best cell's centre, its
+---score, how many of the block's cover cells come within half of it, the cell, and its distance from (x, z).
+---@param x number
+---@param z number
+---@param radius number
+---@param tx number the threat
+---@param tz number
+---@param fn fun(cx: number, cz: number, s: number, room: integer, k: integer, d: number)
+---@return integer blocks read
+function AAI_CoverMap.Blocks(x, z, radius, tx, tz, fn)
+	local V = AAI_CoverMap_Var
+	local g, G = V.grid, V.blockGeom
+	if not g or not G or G.grid ~= g or V.blockPasses == 0 then return 0 end
+	local bc, nbz, offN, cell, nz = G.bc, G.nbz, G.offN, g.cell, g.nz
+	local span = bc * cell
+	local bx0, bx1 = max(0, floor((x - radius - g.ox) / span)), min(G.nbx - 1, floor((x + radius - g.ox) / span))
+	local bz0, bz1 = max(0, floor((z - radius - g.oz) / span)), min(nbz - 1, floor((z + radius - g.oz) / span))
+	local outer = (radius + span * 0.7072) ^ 2
+	local rSq = radius * radius
+	local block = V.block
+	local read = 0
+	for bx = bx0, bx1 do
+		local mx = g.ox + (bx + 0.5) * span
+		for bz = bz0, bz1 do
+			local mz = g.oz + (bz + 0.5) * span
+			if (mx - x) ^ 2 + (mz - z) ^ 2 <= outer then
+				read = read + 1
+				local p = block[(bx * nbz + bz) * FIGHT_BINS + aai_cm_bin(mx, mz, tx, tz)]
+				if p then
+					local off, r = p % offN, p // offN
+					local ix, iz = bx * bc + off // bc, bz * bc + off % bc
+					local cx, cz = g.ox + (ix + 0.5) * cell, g.oz + (iz + 0.5) * cell
+					local dSq = (cx - x) ^ 2 + (cz - z) ^ 2
+					if dSq <= rSq then fn(cx, cz, (r // 16) / BLOCK_Q, r % 16, ix * nz + iz, sqrt(dSq)) end
+				end
+			end
+		end
+	end
+	return read
+end
+
+---The score of the block a point lies in against (tx, tz), read on the bin of the bearing from the point: how good the
+---best cover beside it is to fight from against that threat. 0 where the block holds none, nil before the blocks are in.
+---@param x number
+---@param z number
+---@param tx number
+---@param tz number
+---@return number?
+function AAI_CoverMap.BlockScore(x, z, tx, tz)
+	local V = AAI_CoverMap_Var
+	local g, G = V.grid, V.blockGeom
+	if not g or not G or G.grid ~= g or V.blockPasses == 0 then return nil end
+	local span = G.bc * g.cell
+	local bx, bz = floor((x - g.ox) / span), floor((z - g.oz) / span)
+	if bx < 0 or bz < 0 or bx >= G.nbx or bz >= G.nbz then return 0.0 end
+	local p = V.block[(bx * G.nbz + bz) * FIGHT_BINS + aai_cm_bin(x, z, tx, tz)]
+	return p and (p // G.offN // 16) / BLOCK_Q or 0.0
+end
+
+---What cover cell k is worth to fight from against a real threat, on the scale the blocks bake: its cover against it
+---(AAI_CoverMap.ValueAgainst, the formation set) raised to the set's terrain exponent, times the infantry factor.
+---@param k integer
+---@param cx number the cell's centre
+---@param cz number
+---@param tx number
+---@param tz number
+---@return number
+function AAI_CoverMap.CellWorth(k, cx, cz, tx, tz)
+	local params = AAI_CoverSearchParams_formation
+	local v = AAI_CoverMap.ValueAgainst(k, cx, cz, tx, tz, params)
+	if v <= 0.0 then return 0.0 end
+	return v ^ (params.terrainExponent or 1.0) * AAI_CoverMap.FightFactor(k, cx, cz, tx, tz, AAI_Personality.Strongpoint_Infantry)
+end
+
+---The block bake in one go, for the harness: a whole first pass from nothing, every queued block dropped.
+---@return integer blocks
+function AAI_CoverMap.BlockBakeAll()
+	local V = AAI_CoverMap_Var
+	local g = V.grid
+	if not g or V.fightPasses == 0 then return 0 end
+	V.blockGeom = nil
+	aai_cm_blockStep(V, g, true)
+	local G = V.blockGeom
+	return G and G.nbx * G.nbz or 0
+end
+
+---The queued blocks baked in one go, for the harness.
+function AAI_CoverMap.BlockFlush()
+	local V = AAI_CoverMap_Var
+	if V.grid and AAI_CoverMap.BlocksReady() then aai_cm_blockStep(V, V.grid, true) end
+end
+
+---Blocks waiting to be baked again after a change.
+---@return integer
+function AAI_CoverMap.BlocksPending()
+	local V = AAI_CoverMap_Var
+	return V.dirtyBlockTail - V.dirtyBlockHead + 1
+end
+
+--#endregion
+
+---Stamp one cover entity over the cells its radius reaches, keeping over each cell the strongest
+---and, among equals, the nearest -- a hedge line is many segments, and the one beside a cell is
+---the one that shelters it.
+local function aai_cm_stamp(V, g, pos, radius, value)
+	local stamping, sx, sz = V.stamping, V.stampingX, V.stampingZ
+	local cell, nz = g.cell, g.nz
+	local r = radius + cell * 0.5
+	local ix0, ix1 = max(0, floor((pos.x - r - g.ox) / cell)), min(g.nx - 1, floor((pos.x + r - g.ox) / cell))
+	local iz0, iz1 = max(0, floor((pos.z - r - g.oz) / cell)), min(nz - 1, floor((pos.z + r - g.oz) / cell))
+	local rSq = r * r
+	for ix = ix0, ix1 do
+		local cx = g.ox + (ix + 0.5) * cell
+		local dx = cx - pos.x
+		for iz = iz0, iz1 do
+			local cz = g.oz + (iz + 0.5) * cell
+			local dz = cz - pos.z
+			local dSq = dx * dx + dz * dz
+			if dSq <= rSq then
+				local k = ix * nz + iz
+				local was = stamping[k]
+				if not was or value > was
+						or (value == was and dSq < (sx[k] - cx) ^ 2 + (sz[k] - cz) ^ 2) then
+					stamping[k], sx[k], sz[k] = value, pos.x, pos.z
+				end
+			end
+		end
+	end
+end
+
+---Mark the cells a blocker covers: those whose centre lies within CoverMap_BlockRadiusShare of its
+---radius, and always the cell it stands in. The share because a radius is a circle round the whole
+---object and the engine blocks on its box, which for a wall is long and thin.
+local function aai_cm_stampBlock(cells, g, pos, radius, bpName)
+	local cell, nz = g.cell, g.nz
+	local ox, oz = floor((pos.x - g.ox) / cell), floor((pos.z - g.oz) / cell)
+	if ox >= 0 and oz >= 0 and ox < g.nx and oz < nz then cells[ox * nz + oz] = bpName end
+	local r = radius * AAI_Personality.CoverMap_BlockRadiusShare
+	local ix0, ix1 = max(0, floor((pos.x - r - g.ox) / cell)), min(g.nx - 1, floor((pos.x + r - g.ox) / cell))
+	local iz0, iz1 = max(0, floor((pos.z - r - g.oz) / cell)), min(nz - 1, floor((pos.z + r - g.oz) / cell))
+	local rSq = r * r
+	for ix = ix0, ix1 do
+		local dx = g.ox + (ix + 0.5) * cell - pos.x
+		for iz = iz0, iz1 do
+			local dz = g.oz + (iz + 0.5) * cell - pos.z
+			if dx * dx + dz * dz <= rSq then cells[ix * nz + iz] = bpName end
+		end
+	end
+end
+
+local cmCoverValue = {}
+local cmPos = World_Pos(0.0, 0.0, 0.0)
+
+---Read the terrain cover of `count` cells from `from`, wrapping round the lattice. With `minCover`, a cell that
+---becomes cover or stops being it has the strongpoint terms within reach of it queued (a crater).
+---@param V table AAI_CoverMap_Var
+---@param g table the lattice
+---@param from integer
+---@param count integer
+---@param minCover number?
+---@return integer the cell after the last one read
+local function aai_cm_readTerrain(V, g, from, count, minCover)
+	local total = g.nx * g.nz
+	local terrain, cell, nz = V.terrain, g.cell, g.nz
+	local k = from < total and from or 0
+	for _ = 1, count do
+		local ix, iz = floor(k / nz), k % nz
+		local x, z = g.ox + (ix + 0.5) * cell, g.oz + (iz + 0.5) * cell
+		cmPos.x, cmPos.z = x, z
+		local was = terrain[k]
+		local v = TEUtils.GetCoverValue(Terrain_GetCoverType_AsString(cmPos)) or 0.5
+		terrain[k] = v
+		if minCover and was and (was >= minCover) ~= (v >= minCover) then aai_cm_markNear(V, g, x, z, 0.0) end
+		k = k + 1
+		if k >= total then k = 0 end
+	end
+	return k
+end
+
+---An entity pass is in: queue the strongpoint terms within reach of every box the bake reads that this pass and the
+---last do not share -- cover destroyed, built or moved -- the last pass's boxes and then this one's, each in index
+---order. Without boxes to compare, every cell.
+---@param V table AAI_CoverMap_Var
+---@param g table the lattice
+---@param old AAI_CoverBoxes?
+---@param new AAI_CoverBoxes?
+local function aai_cm_boxChanges(V, g, old, new)
+	local P = AAI_Personality
+	if not P.Strongpoint_Enabled or (V.fightPasses == 0 and V.spotPasses == 0 and V.fightCursor == 0 and V.spotCursor == 0) then
+		return
+	end
+	if not old or not new or not P.CoverBox_BakeBoxes or not P.CoverBox_MapCover then
+		aai_cm_markAll(V, g)
+		return
+	end
+	local oc, nc = old.keyCount, new.keyCount
+	for i = 1, old.n do
+		local key = old.key[i]
+		if key and oc[key] ~= nc[key] then aai_cm_markNear(V, g, old.cx[i], old.cz[i], old.reach[i]) end
+	end
+	for i = 1, new.n do
+		local key = new.key[i]
+		if key and oc[key] ~= nc[key] then aai_cm_markNear(V, g, new.cx[i], new.cz[i], new.reach[i]) end
+	end
+end
+
+---One scheduler step: the next CoverMap_TerrainPerStep cells of the terrain pass until it has
+---covered the map once, then a slice a step read again so the whole map is read every
+---CoverMap_TerrainRefreshPeriod seconds -- shells lay crater cover all match -- and the entity
+---pass: every neutral entity, CoverMap_EntitiesPerStep a step, stamped into a fresh table that
+---replaces the last one when it completes, once every CoverMap_EntityPeriod seconds.
+---@return number cost
+function AAI_CoverMap.Update()
+	local P = AAI_Personality
+	if not P.CoverMap_Enabled then return 0.0 end
+	local V = AAI_CoverMap_Var
+	local now = World_GetGameTime()
+	if not V.grid then
+		V.started = now
+		if not aai_cm_grid() then return 0.1 end
+		return P.CoverMap_GridCost
+	end
+	local g = V.grid
+	local cost = 0.0
+	if not V.terrainDone then
+		local total = g.nx * g.nz
+		local stop = min(total, V.terrainCursor + P.CoverMap_TerrainPerStep)
+		aai_cm_readTerrain(V, g, V.terrainCursor, stop - V.terrainCursor)
+		cost = cost + (stop - V.terrainCursor) * P.CoverMap_TerrainCellCost
+		V.terrainCursor = stop
+		if stop >= total then
+			V.terrainDone = true
+			V.ready = now
+			if AAI_CombatLog then AAI_CombatLog_CoverMap("terrain", now - (V.started or now), total) end
+		end
+		return cost
+	end
+	local period = AAI_CoverMap.RefreshPeriod()
+	if period > 0.0 then
+		local total = g.nx * g.nz
+		local count = min(total, ceil(total * P.CoverMap_Interval / period))
+		-- Once the strongpoint bake has begun, a crater's cover changes what it baked near it.
+		local baking = P.Strongpoint_Enabled and (V.fightPasses > 0 or V.fightCursor > 0 or V.spotPasses > 0 or V.spotCursor > 0)
+		V.refreshCursor = aai_cm_readTerrain(V, g, V.refreshCursor, count, baking and P.CoverMap_MinCover or nil)
+		cost = cost + count * P.CoverMap_TerrainCellCost
+	end
+	cost = cost + aai_cm_fightStep(V, g, now)
+	cost = cost + aai_cm_spotStep(V, g--[[@as table]])
+	cost = cost + aai_cm_blockStep(V, g--[[@as table]])
+	if now < V.entityNext then
+		local lattice = g--[[@as table]]
+		aai_cb_scrub(ceil(lattice.nx * lattice.nz / 64))
+		return cost
+	end
+	local eg = EGroup_CreateIfNotFound("aai_covermap_neutral")
+	if V.entityCursor == 0 then
+		EGroup_Clear(eg)
+		World_GetAllNeutralEntities(eg)
+		V.neutralCount = EGroup_CountSpawned(eg)
+		-- Owned structures block shots too -- every HQ, bunker and emplacement -- and a garrisoned
+		-- building takes its garrison's owner. They give no cover stamp here, as before.
+		for p = 1, World_GetPlayerCount() do
+			EGroup_AddEGroup(eg, Player_GetEntities(World_GetPlayerAt(p)))
+		end
+		V.entityCount = EGroup_CountSpawned(eg)
+		local R = cbReuse
+		local emptied = R.cursor >= R.total
+		local S = emptied and R.stamps
+		if S then
+			V.stamping, V.stampingX, V.stampingZ, V.stampShot, V.stampFog = S[1], S[2], S[3], S[4], S[5]
+		else
+			V.stamping, V.stampingX, V.stampingZ = {}, {}, {}
+			V.stampShot, V.stampFog = {}, {}
+		end
+		V.boxStamp = P.CoverBox_Enabled and TE_BPBox and aai_cb_new() or nil
+		local T, A, B = emptied and R.tables, emptied and R.arrays, V.boxStamp
+		if T and B then B.cells, B.imp, B.shot, B.fog, B.cover, B.coverBox, B.coverD = T[1], T[2], T[3], T[4], T[5], T[6], T[7] end
+		if A and B then
+			for a = 1, #CB_ARRAYS do B[CB_ARRAYS[a]] = A[a] end
+		end
+		R.tables, R.stamps, R.arrays, R.arraysN, R.cursor, R.cells, R.total = nil, nil, nil, 0, 0, 0, 0
+		cost = cost + P.CoverMap_EnumerateCost
+	end
+	local boxes = V.boxStamp
+	-- The group is read over several steps and shrinks as entities despawn between them, so the
+	-- count taken at enumeration is only an upper bound: an index past the live count is a fatal
+	-- error, not a nil. A pass that misses a few is caught up by the next one.
+	V.entityCount = min(V.entityCount, EGroup_CountSpawned(eg))
+	local stop = min(V.entityCount, V.entityCursor + P.CoverMap_EntitiesPerStep)
+	for i = V.entityCursor + 1, stop do
+		local e = EGroup_GetSpawnedEntityAt(eg, i)
+		if e then
+			local bpName = BP_GetName(Entity_GetBlueprint(e))
+			local shot, fog = TE_BPShotBlock and TE_BPShotBlock[bpName], TE_BPLOS[bpName]
+			-- Read once and handed on: every position the engine hands back is a new object on the heap.
+			local pos, radius
+			if shot or fog then
+				pos, radius = Entity_GetPosition(e), Entity_GetRadius(e)
+				if shot then aai_cm_stampBlock(V.stampShot, g, pos, radius, bpName) end
+				if fog then aai_cm_stampBlock(V.stampFog, g, pos, radius, bpName) end
+			end
+			local value = nil
+			if i <= V.neutralCount then
+				value = cmCoverValue[bpName]
+				if value == nil then
+					value = TEUtils.GetCoverValue(TE_BPCoverType[bpName] or 'tp_defcover') or 0.5
+					cmCoverValue[bpName] = value
+				end
+				if value >= P.CoverMap_MinCover then
+					if not pos then pos, radius = Entity_GetPosition(e), Entity_GetRadius(e) end
+					aai_cm_stamp(V, g, pos, radius, value)
+				end
+			end
+			if boxes then aai_cb_add(boxes, g--[[@as table]], e, bpName, value, pos) end
+		end
+	end
+	cost = cost + (stop - V.entityCursor) * P.CoverMap_EntityCost
+	V.entityCursor = stop
+	if stop >= V.entityCount then
+		local oldE, oldX, oldZ, oldShot, oldFog = V.entity, V.entityX, V.entityZ, V.shot, V.fog
+		V.entity, V.entityX, V.entityZ = V.stamping, V.stampingX, V.stampingZ
+		V.stamping, V.stampingX, V.stampingZ = {}, {}, {}
+		V.shot, V.fog = V.stampShot, V.stampFog
+		V.stampShot, V.stampFog = {}, {}
+		local old = V.box
+		V.box, V.boxStamp = boxes, nil
+		aai_cm_boxChanges(V, g--[[@as table]], old, boxes)
+		local R = cbReuse
+		R.tables = old and { old.cells, old.imp, old.shot, old.fog, old.cover, old.coverBox, old.coverD } or nil
+		R.stamps = oldE and oldX and oldZ and oldShot and oldFog and { oldE, oldX, oldZ, oldShot, oldFog } or nil
+		R.arrays, R.arraysN = nil, 0
+		if old then
+			R.arrays = {}
+			for a = 1, #CB_ARRAYS do R.arrays[a] = old[CB_ARRAYS[a]] end
+			R.arraysN = old.n
+		end
+		local lattice = g--[[@as table]]
+		R.cursor, R.cells = 0, lattice.nx * lattice.nz
+		R.total = R.cells + R.arraysN
+		V.entityCursor = 0
+		V.entityNext = now + P.CoverMap_EntityPeriod
+		V.passes = V.passes + 1
+		if AAI_CombatLog and V.passes == 1 then
+			AAI_CombatLog_CoverMap("entities", now - (V.started or now), V.entityCount)
+			AAI_CombatLog_CoverMapGrid()
+		end
+	end
+	return cost
+end
+
+-- Same as AAI_Flank: a save hands this table's functions back without the file-scope locals
+-- they closed over.
+local aai_cm_freshMethods = {}
+for name, value in pairs(AAI_CoverMap) do
+	if type(value) == "function" then aai_cm_freshMethods[name] = value end
+end
+
+---The rule the bake runs on, by name so a save can restore it.
+function AAI_CoverMap_Step()
+	AAI_CoverMap.Update()
+end
+
+---A load rebuilds the map from nothing (the file scope above already reset its state) and takes
+---back this load's functions in place of the save's.
+function AAI_CoverMap_OnGameRestore()
+	for name, value in pairs(aai_cm_freshMethods) do AAI_CoverMap[name] = value end
+end

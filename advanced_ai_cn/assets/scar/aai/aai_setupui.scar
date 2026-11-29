@@ -1,0 +1,3105 @@
+-- The match setup screen: the panel every human sees between the match loading and play starting,
+-- built over the setup's state (AAI_Setup) and its settings (AAI_SetupDefs).
+--
+-- Everything here is one machine's view. A click never changes the match: it becomes a request to
+-- the setup, which broadcasts it so every machine applies it at the same tick, and the screen
+-- redraws from the state that comes back. The camera, the HQ marker, the open tab and the preset
+-- name being typed are this machine's alone.
+--
+-- Numbers never reach the XAML as numbers: a bound Lua integer crashes the game (docs/context/ui.md),
+-- so every value the panel shows is formatted into a string here.
+
+local floor = math.floor
+local sformat = string.format
+local sfind = string.find
+local smatch = string.match
+local supper = string.upper
+local tconcat = table.concat
+
+local TeamIndex = TEUtils.TeamIndex
+
+AAI_SetupUI = {
+	__skipsave = true,
+	Namespace = 'AAISetup',
+	-- How often the open screen checks the setup for changes, in seconds.
+	PollInterval = 0.25,
+	-- A fault guard, not a rule: a held slider whose let-go never arrived is let go after this many
+	-- seconds without moving.
+	HeldGuard = 5,
+	-- The most settings the open screen can show as sliders: each keeps a command of its own
+	-- (AAI_SetupUI_Slider<n>) for as long as the screen is open.
+	MaxSliders = 160,
+}
+
+--#region Layout constants
+
+-- Baked into the markup rather than bound (docs/context/ui.md). The panel sits on the right, where
+-- the hold has hidden the stock HUD, so the world and the minimap stay visible to its left; a
+-- focused base is put in the middle of that world (besidePanel).
+local ui_panelWidth = 880
+local ui_panelMarginSide = 24
+local ui_panelMarginTop = 56
+-- Level with the list of changes when that sits at the bottom, as the chat there would.
+local ui_panelMarginBottom = 20
+-- The stock chat sits at the top of the command panel's side while the unit control is at the
+-- bottom (hudpage.xaml: the top-right group's margin 20, ChatPanelHeight 230 and its margin 2); the
+-- panel starts this far below it, so people can talk over the settings.
+local ui_chatTop = 20
+local ui_chatHeight = 230
+local ui_chatBottom = ui_chatTop + ui_chatHeight + 2
+local ui_chatGap = 12
+-- The list of changes takes whichever chat spot the chat is not in: the top of the command panel's
+-- side, or the bottom between the minimap (hudpage.xaml: MiniMapCradleWidth 398) and the panel. The
+-- hold hides the unit control that otherwise stands in the free one. Each spot has more room than
+-- the chat uses: on top the panel's width, at the bottom up to the minimap's top; it keeps the
+-- chat's gap to the panel.
+local ui_listBottomWidth = 580
+local ui_listBottomHeight = 330
+local ui_listBesidePanel = ui_panelMarginSide + ui_panelWidth + ui_chatGap
+-- A replay keeps its playback controls and the taskbar beside them (hudresources.xaml: the stack is
+-- HUDCommandCardHeight 268 tall, HUDCommandCardButtonSize 64 collapsed), and caster mode puts a team
+-- header in each top corner (castermode/teamheader.xaml: 162 tall) with the balance panel between
+-- them (balancepanel.xaml: 118). The panel and the countdown keep clear of them.
+local ui_replayBarHeight = 268
+local ui_replayBarCollapsed = 64
+local ui_casterHeaderHeight = 162
+-- One grid, in the game's own spacings: content 20 in from the panel's edge and 20 between
+-- sections, 10 between cards and in from a row's edge.
+local ui_inset = 20
+local ui_gap = 10
+-- A row is the game's option row (SettingsOptionsBorderStyle) made shorter, so a card of handicaps
+-- fits beside another: its label, the control (a dropdown, or a slider between its arrows with the
+-- value it stands at), and the take-back button with the vote count. Player cards sit two to a
+-- row; the lobby's settings get the full width, their controls one column at the row's right.
+local ui_rowHeight = 40
+local ui_rowGap = 4
+-- A row of two lines or of raised buttons, and a row of a table.
+local ui_tallRowHeight = 44
+local ui_tableRowHeight = 32
+-- FrontEndComboBox's.
+local ui_controlHeight = 36
+local ui_labelWidth = 170
+local ui_readoutWidth = 64
+local ui_wideControlWidth = 420
+-- SettingsSliderControlTemplate's value column.
+local ui_wideReadoutWidth = 70
+-- A full-width row's dropdown whose entries are all short (Off / On): no longer than
+-- ui_shortChoiceChars characters, it is the game's setting width (SettingsComboboxWidth). A
+-- longer one fills the control's column.
+local ui_shortChoiceWidth = 220
+local ui_shortChoiceChars = 16
+-- Indent of a setting shown under the one it depends on (AI General's own).
+local ui_subIndent = 20
+local ui_stepSize = 22
+local ui_stepGap = 4
+local ui_resetSize = 28
+local ui_votesWidth = 34
+local ui_trailGap = 4
+local ui_trailInset = 6
+-- A player card's header: the faction's icon, the name over the lobby's name backer, the ready mark.
+local ui_cardHeader = 56
+local ui_cardIcon = 56
+local ui_factionIcon = 40
+local ui_checkSize = 28
+local ui_checkSmall = 20
+-- A tab's caption in sentence case at the game's dropdown size, so the six tabs' full names and their
+-- counts fit the width.
+local ui_tabHeight = 36
+local ui_tabMinWidth = 90
+local ui_tabPadding = 14
+local ui_tabFont = 20
+-- SubRadioButtonStyle's.
+local ui_subTabHeight = 28
+local ui_subTabWidth = 155
+local ui_subTabFont = 18
+-- A player card stops this far short of the scroll area's right edge.
+local ui_cardInset = 2
+-- Tooltips: opened after this many milliseconds, so wide (a help text of named items) and padded.
+local ui_tipDelay = 100
+local ui_tipWidth = 440
+local ui_tipWide = 900
+local ui_tipPadding = '20,14'
+local ui_tipGap = 10
+-- A player name's hover: how much of the tabs' hover white lies over it.
+local ui_nameHover = 0.08
+-- Between buttons in a row, and the footer's (ButtonStackSpacing). The presets' buttons are as wide
+-- in every row whatever they say, so they line up.
+local ui_buttonGap = 5
+local ui_buttonStack = 14
+local ui_loadWidth = 100
+local ui_autoWidth = 170
+local ui_deleteWidth = 120
+local ui_presetNameWidth = 300
+-- The countdown box: how far below the top of the screen, clear of the ticket bar.
+local ui_countdownTop = 96
+-- Settings named in the note that saved presets disagree, before "N more".
+local ui_clashListed = 3
+local ui_bonusCellWidth = 64
+-- The AI difficulty tab: a label, then a cell per difficulty, whose first column holds the chance
+-- to react in the dodging tables.
+local ui_helpCellWidth = 140
+local ui_helpCellAWidth = 56
+local ui_helpCellBWidth = 80
+-- The screen's height in layout units, which scale with the height.
+local ui_screenHeight = 1080
+-- The game camera's vertical field of view as the tangent of its half, measured in game.
+local cameraTanHalfFov = 0.44
+
+--#endregion Layout constants
+
+--#region Tones
+
+-- How a value reads, which the markup turns into the game's own brushes (a hex here would be a colour of our own):
+-- gold once it differs from the lobby's, red where the local player is outvoted or a change is contested, grey where
+-- it does not apply.
+local tone_plain = 'plain'
+local tone_changed = 'changed'
+local tone_bad = 'bad'
+local tone_dim = 'dim'
+
+--#endregion Tones
+
+--#region The setup's state
+
+-- Short names for the setup's API (aai_setup.scar, loaded before this file), with the local
+-- player's own clicks laid over it.
+
+---This machine's player. The screen is drawn for them; nothing else reads it.
+---@return integer
+local function localIndex()
+	return World_GetPlayerIndex(Game_GetLocalPlayer())
+end
+
+-- A click reaches the setup about two ticks after it is made, through the command stream. Until it
+-- does, the screen shows it as it will be: `values` holds what this machine sent last for each
+-- setting (`withdrawn` for none), and `ready` its ready. Once the setup has taken everything this
+-- machine sent (AAI_Setup.Settled), its state says the same and the overlay goes.
+local withdrawn = {}
+local pending = {
+	values = {}, ---@type table<string, AAI_SetupValue|table>
+	ready = nil, ---@type boolean?
+}
+
+local function clearPending()
+	pending.values, pending.ready = {}, nil
+end
+
+---@return boolean
+local function hasPending()
+	return pending.ready ~= nil or next(pending.values) ~= nil
+end
+
+-- A slider held under the pointer: its setting, and the polls since it last moved. While one is held
+-- the screen does not redraw: a redraw puts each slider's bound value back on its thumb, and a drag's
+-- steps reach the script after the thumb has moved on, so any redraw -- a step's own, a message
+-- landing, the poll -- pulled the thumb back under the hand. What arrives meanwhile is drawn once it
+-- is let go. This machine's alone, and never sent: the value goes out once, when it is let go.
+---@type {id: string, quiet: integer}?
+local held = nil
+
+---@param id string
+---@return AAI_SetupValue?
+local function effective(id)
+	local mine = pending.values[id]
+	if mine == nil then return AAI_Setup.Effective(id) end
+	return AAI_Setup.Preview(id, localIndex(), mine ~= withdrawn and mine --[[@as AAI_SetupValue]] or nil)
+end
+---@param id string
+---@return AAI_SetupValue?
+local function lobbyValue(id) return AAI_Setup.LobbyValue(id) end
+---The local player's own opinion on a setting, nil for none.
+---@param id string
+---@return AAI_SetupValue?
+local function myOpinion(id)
+	local mine = pending.values[id]
+	if mine == nil then return AAI_Setup.Opinion(localIndex(), id) end
+	if mine == withdrawn then return nil end
+	return mine --[[@as AAI_SetupValue]]
+end
+---Every present human's opinion on a setting in player order, the local player's as last sent.
+---@param id string
+---@return {player: integer, value: AAI_SetupValue}[]
+local function opinions(id)
+	local list = AAI_Setup.Opinions(id)
+	if pending.values[id] == nil then return list end
+	local me, mine = localIndex(), myOpinion(id)
+	local out = {}
+	for i = 1, #list do
+		local o = list[i]
+		if mine ~= nil and o.player > me then
+			out[#out + 1] = { player = me, value = mine }
+			mine = nil
+		end
+		if o.player ~= me then out[#out + 1] = o end
+	end
+	if mine ~= nil then out[#out + 1] = { player = me, value = mine } end
+	return out
+end
+---@param playerIndex integer
+---@param id string
+---@return boolean
+local function canEdit(playerIndex, id) return AAI_Setup.CanEdit(playerIndex, id, effective) end
+---@return integer[]
+local function humans() return AAI_Setup.Humans() end
+---@param playerIndex integer
+---@return boolean
+local function isReady(playerIndex)
+	if playerIndex == localIndex() and pending.ready ~= nil then return pending.ready end
+	return AAI_Setup.Ready(playerIndex)
+end
+---Seconds left before the match starts, nil while no countdown runs.
+---@return number?
+local function countdown() return AAI_Setup.CountdownRemaining() end
+---@return integer
+local function revision() return AAI_Setup.Revision() end
+---@return boolean
+local function readOnly() return AAI_Setup.ReadOnly() end
+
+--#endregion The setup's state
+
+--#region Players
+
+-- The game's names for its races (locale 11154247, 11180058, 11154248, 11181964) and their icons.
+local raceLabels = {
+	americans = '美国部队',
+	british_africa = '英军',
+	germans = '国防军',
+	afrika_korps = '非洲军团',
+}
+local raceIcons = {
+	americans = 'american',
+	british_africa = 'british',
+	germans = 'german',
+	afrika_korps = 'afrika_korps',
+}
+
+---@param playerIndex integer
+---@return string
+local function playerName(playerIndex)
+	local s = Loc_ToAnsi(Player_GetDisplayName(World_GetPlayerAt(playerIndex))); if s:find('[\128-\255]') then return sformat('玩家 %d', playerIndex) end; return s
+end
+
+---@param playerIndex integer
+---@return string
+local function playerColour(playerIndex)
+	local ok, colour = pcall(Player_GetUIColour, World_GetPlayerAt(playerIndex))
+	if ok and type(colour) == 'table' then
+		local ok2, s = pcall(UI_GetColourAsString, colour)
+		if ok2 then return s end
+	end
+	return '#FFFFFFFF'
+end
+
+---@param playerIndex integer
+---@return string label
+---@return string icon pack URI
+local function playerRace(playerIndex)
+	local race = Player_GetRaceName(World_GetPlayerAt(playerIndex))
+	local icon = raceIcons[race] or 'empty_faction'
+	return raceLabels[race] or tostring(race),
+		sformat('pack://application:,,,/WPFGUI;component/icons/common/factions/%s_mipped.png', icon)
+end
+
+---Players by team, each team in player order.
+---@return integer[][]
+local function playersByTeam()
+	local teams = { {}, {} }
+	for i = 1, World_GetPlayerCount() do
+		local t = TeamIndex(World_GetPlayerAt(i))
+		if teams[t] then teams[t][#teams[t] + 1] = i end
+	end
+	return teams
+end
+
+--#endregion Players
+
+--#region Local view state
+
+-- Not saved: a load reopens the screen from the setup's state.
+local view = {
+	tab = 'players',
+	focus = nil, ---@type integer?
+	confirmDelete = nil, ---@type string? the preset whose Delete was clicked once
+	open = false,
+	shownRevision = -1,
+	shownCountdown = '',
+	home = nil, ---@type {zoom: number?, orbit: number?, declination: number?}? the camera as the match opened
+	wentHome = false, -- the camera went back to the base as the countdown came up
+	panelLeft = false, -- the panel is on the left: a player button last said so (SetupFocus)
+	facing = nil, ---@type boolean? the camera turned towards the enemy, as followCamera last left it
+	cmd = nil, ---@type table? every button's command
+	saveCmd = nil, ---@type table? the Save button's
+	sliderIds = {}, ---@type string[] the setting each slider command is for, by its number
+	sliderNums = {}, ---@type table<string, integer> the number of each setting's slider command
+	helpKind = 'Current', ---@type '当前版'|'经典版'|'原版' which AI the difficulty information shows
+	sliderCmds = {}, ---@type table[] the sliders' commands, made once each
+	sliderLiveCmds = {}, ---@type table[] the commands a slider calls while it is dragged
+	reticule = nil, ---@type integer?
+	highlight = nil, ---@type string? the setting a disputed entry was clicked for, marked on its tab
+}
+
+local tabs = {
+	{ id = 'players', title = '玩家' },
+	{ id = 'teams', title = 'AI 加成' },
+	{ id = 'handicaps', title = '优劣势调整' },
+	{ id = 'lobby', title = '大厅设置' },
+	-- Not settings: shown at the right of the tab bar.
+	{ id = 'difficulties', title = 'AI 难度说明', right = true },
+	{ id = 'presets', title = '预设', right = true },
+}
+
+---Each tab's title, and the tab each section's settings are shown on.
+local tabTitle, sectionTab = {}, {}
+for i = 1, #tabs do tabTitle[tabs[i].id] = tabs[i].title end
+for i = 1, #AAI_SetupDefs.Sections do
+	local s = AAI_SetupDefs.Sections[i]
+	sectionTab[s.id] = s.tab
+end
+
+--#endregion Local view state
+
+--#region Camera
+
+---The camera's zoom, orbit and tilt as the match opened it over the local player's base. Read at the
+---screen's first poll rather than at Open: the game places the camera after PreStart, as it hands
+---out the starting resources.
+local function saveHome()
+	if view.home then return end
+	local home = {}
+	local okZ, zoom = pcall(Camera_GetZoomDist)
+	if okZ and type(zoom) == 'number' then home.zoom = zoom end
+	local okO, orbit = pcall(Camera_GetOrbit)
+	if okO and type(orbit) == 'number' then home.orbit = orbit end
+	local okD, declination = pcall(Camera_GetDeclination)
+	if okD and type(declination) == 'number' then home.declination = declination end
+	view.home = home
+end
+
+local function clearMarker()
+	if view.reticule then
+		pcall(UI_DestroyReticule, view.reticule)
+		view.reticule = nil
+	end
+end
+
+---The camera back over the local player's base as the match opened it, whatever was looked at or
+---moved to since.
+local function goHome()
+	clearMarker()
+	view.focus = nil
+	local home = view.home
+	if home then
+		if home.orbit then pcall(Camera_SetOrbit, home.orbit) end
+		if home.declination then pcall(Camera_SetDeclination, home.declination) end
+		if home.zoom then pcall(Camera_SetZoomDist, home.zoom) end
+	end
+	pcall(function() Camera_FocusOnPosition(Player_GetStartingPosition(Game_GetLocalPlayer())) end)
+end
+
+---Where the camera looks to show a position in the middle of the world beside the panel: half the
+---panel's reach from its edge, turned into metres at the camera's zoom and added towards the panel.
+---@param pos Position
+---@return Position
+local function besidePanel(pos)
+	local okZ, zoom = pcall(Camera_GetZoomDist)
+	local okO, orbit = pcall(Camera_GetOrbit)
+	if not okZ or not okO or type(zoom) ~= 'number' or type(orbit) ~= 'number' then return pos end
+	local shift = (ui_panelMarginSide + ui_panelWidth) / ui_screenHeight * cameraTanHalfFov * zoom
+	if view.panelLeft then shift = -shift end
+	local a = math.rad(orbit)
+	-- Screen-left is (cos orbit, -sin orbit) in x, z (probed at orbit 180).
+	return World_Pos(pos.x - shift * math.cos(a), pos.y, pos.z + shift * math.sin(a))
+end
+
+---Shows a player's base: the camera on their start position and a ring around it.
+---@param playerIndex integer
+local function focusPlayer(playerIndex)
+	if playerIndex < 1 or playerIndex > World_GetPlayerCount() then return end
+	view.focus = playerIndex
+	local pos = Player_GetStartingPosition(World_GetPlayerAt(playerIndex))
+	pcall(Camera_FocusOnPosition, besidePanel(pos))
+	clearMarker()
+	local ok, id = pcall(UI_CreateReticule, pos, 14.0, BP_GetReticuleBlueprint('ability_range_aura_default'))
+	if ok then view.reticule = id end
+end
+
+-- Global settings that act on this machine's camera as soon as the screen shows them (TE's zoom-out
+-- camera), each with the value it was last given.
+---@type {key: string, fn: fun(value: AAI_SetupValue?), last: AAI_SetupValue?}[]
+local shownWatchers = {}
+
+---Calls `fn` with a global setting's value as the screen shows it -- this machine's own click
+---included before it lands -- once the screen has the camera, and again whenever it changes while the
+---match is held. Only for what acts on this machine alone: nothing in the simulation may read it.
+---@param key string
+---@param fn fun(value: AAI_SetupValue?)
+function AAI_SetupUI.OnShown(key, fn)
+	shownWatchers[#shownWatchers + 1] = { key = key, fn = fn }
+end
+
+---This machine's camera as the screen shows the settings: turned towards the enemy while the local
+---player's camera_face is on, and whatever follows a shown value (AAI_SetupUI.OnShown). Only once the
+---game has placed the camera (view.home, read at the first poll); the camera going home keeps the turn.
+local function followCamera()
+	if not view.home or UI_IsLiveOrRecordedReplay() then return end
+	local face = AAI_SetupDefs.ByKey.camera_face
+	if face then
+		local on = effective(AAI_SetupDefs.Id(face, localIndex())) == 'on'
+		if on ~= view.facing then
+			view.facing = on
+			AAI_Camera.Turn(on)
+			local okO, orbit = pcall(Camera_GetOrbit)
+			if okO and type(orbit) == 'number' then view.home.orbit = orbit end
+		end
+	end
+	for i = 1, #shownWatchers do
+		local w = shownWatchers[i]
+		-- A setting the lobby does not offer shows nothing, as play starts with none.
+		local def = AAI_SetupDefs.ByKey[w.key]
+		local value = def and AAI_SetupDefs.Offered(def) and effective(w.key) or nil
+		if value ~= w.last then
+			w.last = value
+			w.fn(value)
+		end
+	end
+end
+
+--#endregion Camera
+
+--#region Tips
+
+-- A structured tooltip (tipBlocks in the markup): a heading, then the help in blocks. A help text is paragraphs; one
+-- whose first line is a short name with lines under it (a personality and what it does), and a line of
+-- `Name - text`, become the name in a column of its own beside its text.
+
+-- The longest line that still reads as a name, and a name's width in the tip's font: a character's, by its kind,
+-- and the room after the longest.
+local tip_nameChars = 28
+local tip_charNarrow, tip_charWide, tip_charUpper, tip_char = 4.5, 12, 10, 8
+local tip_nameGap = 14
+-- A tip of this many named items or more gets the wide tooltip.
+local tip_wideItems = 6
+
+---@param s string
+---@return number
+local function nameWidth(s)
+	local w = 0
+	for c in s:gmatch('.') do
+		w = w + (sfind(" ()ilIjtf.,:;!|'", c, 1, true) and tip_charNarrow or sfind('mwMW', c, 1, true) and tip_charWide
+			or smatch(c, '%u') and tip_charUpper or tip_char)
+	end
+	return w
+end
+
+---@param s string
+---@return boolean
+local function isName(s)
+	return #s > 0 and #s <= tip_nameChars and not smatch(s, '[%.:;,]$') and not sfind(s, '. ', 1, true)
+end
+
+---@param s string
+---@param sep string
+---@return string[]
+local function splitOn(s, sep)
+	local out, start = {}, 1
+	while true do
+		local i = sfind(s, sep, start, true)
+		if not i then
+			out[#out + 1] = s:sub(start)
+			return out
+		end
+		out[#out + 1] = s:sub(start, i - 1)
+		start = i + #sep
+	end
+end
+
+---A tip from blocks already made: each name's column as wide as the longest name.
+---@param head string?
+---@param blocks {IsItem: boolean, Name: string, Text: string, NameWidth: string?}[]
+---@return table
+local function tipFrom(head, blocks)
+	local longest, items = 0, 0
+	for i = 1, #blocks do
+		if blocks[i].IsItem then
+			longest = math.max(longest, nameWidth(tostring(blocks[i].Name)))
+			items = items + 1
+		end
+	end
+	-- A string: a bound number must not be an integer.
+	local width = sformat('%d', math.ceil(longest) + tip_nameGap)
+	for i = 1, #blocks do blocks[i].NameWidth = width end
+	return { Head = head or '', HasHead = head ~= nil, Blocks = blocks, Wide = items >= tip_wideItems }
+end
+
+---A help text as a tip, nil for none.
+---@param text string?
+---@param head string?
+---@return table?
+local function tipOf(text, head)
+	if not text or text == '' then return nil end
+	local blocks = {}
+	local function add(isItem, name, body)
+		if isItem then body = body:gsub('^%l', supper) end
+		blocks[#blocks + 1] = { IsItem = isItem, Name = name, Text = body }
+	end
+	local paragraphs = splitOn(text, '\n\n')
+	for p = 1, #paragraphs do
+		local lines = splitOn(paragraphs[p], '\n')
+		if #lines > 1 and isName(lines[1]) then
+			add(true, lines[1], tconcat(lines, '\n', 2))
+		else
+			local loose = {}
+			for i = 1, #lines do
+				local name, body = smatch(lines[i], '^(.-) %- (.+)$')
+				if name and isName(name) then
+					if #loose > 0 then add(false, '', tconcat(loose, '\n')) loose = {} end
+					add(true, name, body)
+				else
+					loose[#loose + 1] = lines[i]
+				end
+			end
+			if #loose > 0 then add(false, '', tconcat(loose, '\n')) end
+		end
+	end
+	return tipFrom(head, blocks)
+end
+
+--#endregion Tips
+
+--#region Rows
+
+---A setting's value as the screen shows it, and its tone: changed once it differs from the lobby's,
+---dim when the setting does not apply.
+---@param def AAI_SetupDef
+---@param id string
+---@param applies boolean
+---@return string text
+---@return string tone
+---@return boolean changed
+local function shownValue(def, id, applies)
+	local value = effective(id)
+	if not applies then return '-', tone_dim, false end
+	local changed = value ~= lobbyValue(id)
+	return AAI_SetupDefs.Format(def, value), changed and tone_changed or tone_plain, changed
+end
+
+---Opinions counted by value, most chosen first (the first chosen first among equals), and whether
+---the most chosen count is shared -- a tie, which keeps the lobby's value.
+---@param list {player: integer, value: AAI_SetupValue}[]
+---@return {value: AAI_SetupValue, count: integer}[]
+---@return boolean tie
+local function tally(list)
+	local out, at = {}, {}
+	for i = 1, #list do
+		local key = tostring(list[i].value)
+		local e = at[key]
+		if not e then
+			e = { value = list[i].value, count = 0 }
+			at[key] = e
+			out[#out + 1] = e
+		end
+		e.count = e.count + 1
+	end
+	for i = 2, #out do
+		local e, j = out[i], i - 1
+		while j >= 1 and out[j].count < e.count do
+			out[j + 1] = out[j]
+			j = j - 1
+		end
+		out[j + 1] = e
+	end
+	return out, #out > 1 and out[1].count == out[2].count
+end
+
+---Who wants what, for the tooltip of a setting more than one human has a say in.
+---@param def AAI_SetupDef
+---@param id string
+---@return string text shown beside the value: `2/3` for what applies, `tie`, or empty with no choices
+---@return table? tip who chose what, nil with no choices
+---@return boolean mine true when the local player holds an opinion
+---@return boolean outvoted true when the local player's opinion is not what applies
+---@return string tone bad when outvoted, dim for a tie, changed when a change applies
+local function voteSummary(def, id)
+	local list = opinions(id)
+	if #list == 0 then return '', nil, false, false, tone_dim end
+	local me = localIndex()
+	local blocks, mine, outvoted = {}, false, false
+	local value = effective(id)
+	for i = 1, #list do
+		local o = list[i]
+		blocks[#blocks + 1] = { IsItem = true, Name = playerName(o.player), Text = AAI_SetupDefs.Format(def, o.value) }
+		if o.player == me then
+			mine = true
+			outvoted = o.value ~= value
+		end
+	end
+	local counts, tie = tally(list)
+	local lobbyText = AAI_SetupDefs.Format(def, lobbyValue(id))
+	-- Only the outcome fits beside the value on a player card; who wants what is in the tooltip.
+	local text, state, tone
+	if tie then
+		text, tone = 'tie', tone_dim
+		state = sformat('票数持平，采用大厅默认值：%s。', lobbyText)
+	else
+		text = sformat('%d/%d', counts[1].count, #humans())
+		tone = outvoted and tone_bad or (value ~= lobbyValue(id) and tone_changed or tone_plain)
+		state = sformat('采用“%s”（共 %d / %d 名玩家选择）。', AAI_SetupDefs.Format(def, value),
+			counts[1].count, #humans())
+	end
+	blocks[#blocks + 1] = { IsItem = false, Name = '',
+		Text = sformat('采用得票最高的选项；若平票则保留大厅设置（%s）。', lobbyText) }
+	return text, tipFrom(state, blocks), mine, outvoted, outvoted and tone_bad or tone
+end
+
+local multiHuman = false
+
+---The command of a setting's slider. A slider let go hands over only its value, so the setting it
+---belongs to is told by which command it calls. A setting keeps its number while the screen is open:
+---numbered by position, a redraw between grabbing a slider and letting go could hand the value to
+---another setting.
+---@param id string
+---@return table? cmd called as it is let go
+---@return table? live called as it is dragged
+local function sliderCommand(id)
+	local n = view.sliderNums[id]
+	if not n then
+		n = #view.sliderIds + 1
+		if n > AAI_SetupUI.MaxSliders then return nil, nil end
+		view.sliderIds[n] = id
+		view.sliderNums[id] = n
+	end
+	local cmd, live = view.sliderCmds[n], view.sliderLiveCmds[n]
+	if not cmd then
+		cmd = UI_CreateCommand('AAI_SetupUI_Slider'..n)
+		live = UI_CreateCommand('AAI_SetupUI_SliderLive'..n)
+		view.sliderCmds[n], view.sliderLiveCmds[n] = cmd, live
+	end
+	return cmd, live
+end
+
+---A choice's dropdown entries: each carries the command it sends, so picking one needs nothing read
+---back from the control.
+---@param def AAI_SetupDef
+---@param id string
+---@param index integer?
+---@param current AAI_SetupValue?
+---@param cmd table
+---@return table[]
+local function choiceItems(def, id, index, current, cmd)
+	local items = {}
+	for i = 1, #def.items do
+		local key = def.items[i]
+		if AAI_SetupDefs.Available(def, key) and AAI_SetupDefs.ItemOffered(def, key, index, effective) then
+			items[#items + 1] = {
+				Cmd = cmd,
+				Text = AAI_SetupDefs.Format(def, key),
+				Param = 'set|'..id..'|'..key,
+				Current = key == current,
+			}
+		end
+	end
+	return items
+end
+
+---One setting's row: label, a dropdown for a choice or a slider for a number, the button that takes
+---the local player's change back, and the votes on it.
+---@param def AAI_SetupDef
+---@param index integer?
+---@param cmd table
+---@return table
+local function settingRow(def, index, cmd)
+	local id = AAI_SetupDefs.Id(def, index)
+	local applies = AAI_SetupDefs.Required(def, index, effective)
+	local text, tone = shownValue(def, id, applies)
+	local editable = applies and not readOnly() and canEdit(localIndex(), id)
+	local votes, votesTip, _, _, votesTone = voteSummary(def, id)
+	if multiHuman and def.decide == 'self' then
+		votes, votesTone = 'own', tone_dim
+		votesTip = tipOf(index == localIndex() and '此项仅由你决定，其他玩家的选择不会改变它。'
+			or sformat('此项仅由 %s 决定。', playerName(index --[[@as integer]])))
+	elseif not (multiHuman and def.decide == 'vote') then
+		votes, votesTip, votesTone = '', nil, tone_dim
+	end
+	local slider = def.type == 'int'
+	local sliderCmd, sliderLiveCmd
+	if slider then sliderCmd, sliderLiveCmd = sliderCommand(id) end
+	local lobbyText = AAI_SetupDefs.Format(def, lobbyValue(id))
+	local items = not slider and choiceItems(def, id, index, effective(id), cmd) or nil
+	local longest = 0
+	if items then
+		for i = 1, #items do longest = math.max(longest, #items[i].Text) end
+	end
+	return {
+		IsSlider = slider,
+		IsChoice = not slider,
+		Min = def.min or 0,
+		Max = def.max or 0,
+		Step = def.step or 1,
+		Num = tonumber(effective(id)) or def.min or 0,
+		Format = def.format,
+		SliderCmd = sliderCmd,
+		SliderLiveCmd = sliderLiveCmd,
+		Items = items,
+		ShortChoice = items ~= nil and longest <= ui_shortChoiceChars,
+		Multi = multiHuman,
+		Cmd = cmd,
+		Label = def.label,
+		HelpTip = tipOf(def.help, def.label),
+		Sub = def.sub == true,
+		Value = text,
+		ValueTone = tone,
+		Enabled = editable,
+		Minus = 'step|'..id..'|-1',
+		Plus = 'step|'..id..'|1',
+		Votes = votes,
+		VotesTip = votesTip,
+		VotesTone = votesTone,
+		HasVotes = votes ~= '',
+		Highlight = view.highlight == id,
+		Mine = myOpinion(id) ~= nil and editable,
+		Clear = 'clear|'..id,
+		ClearTip = multiHuman and sformat('撤回我的选择。\n若无人选择，则采用大厅设置：%s。', lobbyText)
+			or sformat('恢复为大厅设置：%s。', lobbyText),
+	}
+end
+
+--#endregion Rows
+
+--#region Tabs
+
+local handicapKeys = { 'hc_manpower', 'hc_munitions', 'hc_fuel', 'hc_upkeep', 'hc_start', 'hc_popcap', 'hc_received_acc' }
+
+---What else will apply to a player than the rows on their card: any handicap, and the team's AI
+---bonus strength when an AI plays them at other than full strength. Empty when there is none.
+---@param playerIndex integer
+---@param aiPlayed boolean
+---@return string
+local function cardNotes(playerIndex, aiPlayed)
+	local parts = {}
+	for c = 1, #handicapKeys do
+		local def = AAI_SetupDefs.ByKey[handicapKeys[c]]
+		local value = effective(AAI_SetupDefs.Id(def, playerIndex))
+		if value ~= nil and value ~= AAI_SetupDefs.Default(def, playerIndex) then
+			parts[#parts + 1] = sformat('%s %s', def.label, AAI_SetupDefs.Format(def, value))
+		end
+	end
+	local notes = #parts > 0 and ('优劣势调整：'..tconcat(parts, ', ')) or ''
+	if aiPlayed then
+		local def = AAI_SetupDefs.ByKey.team_bonus
+		local value = effective(AAI_SetupDefs.Id(def, TeamIndex(World_GetPlayerAt(playerIndex))))
+		if value ~= nil and value ~= 100 then
+			notes = notes..(notes ~= '' and '. ' or '')..sformat('%s强度下的 AI 加成', AAI_SetupDefs.Format(def, value))
+		end
+	end
+	return notes
+end
+
+---A card's title: a human's name, and for an AI player the game's own "CPU - <difficulty>" with the
+---difficulty it will play at, which the lobby's name stops saying once it is changed here.
+---@param p integer
+---@return string
+local function cardName(p)
+	if AAI_IsHuman(World_GetPlayerAt(p)) then return playerName(p) end
+	local def = AAI_SetupDefs.ByKey.ai_difficulty
+	local id = AAI_SetupDefs.Id(def, p)
+	local value = AAI_SetupDefs.Required(def, p, effective) and effective(id) or lobbyValue(id)
+	return sformat('电脑 - %s', AAI_SetupDefs.Format(def, value))
+end
+
+---Which AI plays a player, at which difficulty: the team table's second line.
+---@param p integer
+---@param difficulty string the difficulty's item key
+---@return string
+local function drivenBy(p, difficulty)
+	local level = AAI_SetupDefs.Format(AAI_SetupDefs.ByKey.ai_difficulty, difficulty)
+	if AAI_IsHuman(World_GetPlayerAt(p)) then
+		local kind = AAI_SetupDefs.ByKey.gm_kind
+		return sformat('AI 副官（%s，%s）', AAI_SetupDefs.Format(kind, effective(AAI_SetupDefs.Id(kind, p))), level)
+	end
+	local kind = AAI_SetupDefs.ByKey.ai_kind
+	return sformat('%s AI（%s）', AAI_SetupDefs.Format(kind, effective(AAI_SetupDefs.Id(kind, p))), level)
+end
+
+---A player's card: who they are -- colour, faction, what they are to the local player -- the rows
+---given, and a note under them.
+---@param p integer
+---@param me integer
+---@param rows table[]
+---@param cmd table
+---@param notes string
+---@param showReady boolean the game's check mark once this player is ready
+---@return table
+local function playerCard(p, me, rows, cmd, notes, showReady)
+	local race, icon = playerRace(p)
+	return {
+		Cmd = cmd,
+		Name = cardName(p),
+		Color = playerColour(p),
+		Icon = icon,
+		Detail = sformat('%s - %s', AAI_SetupStore.RelationLabel(me, p), race),
+		Notes = notes,
+		HasNotes = notes ~= '',
+		Focus = 'focus|'..p, FocusL = 'focus|'..p..'|L',
+		Focused = view.focus == p,
+		IsReady = showReady and isReady(p),
+		Rows = rows,
+	}
+end
+
+---@param cmd table
+---@return table[]
+local function buildPlayers(cmd)
+	local me = localIndex()
+	local present = {}
+	local list = humans()
+	for i = 1, #list do present[list[i]] = true end
+	local teams = playersByTeam()
+	local out = {}
+	for t = 1, 2 do
+		local cards = {}
+		for k = 1, #teams[t] do
+			local p = teams[t][k]
+			local rows = {}
+			local defs = AAI_SetupDefs.List
+			for i = 1, #defs do
+				local def = defs[i]
+				if def.scope == 'player' and (def.section == 'ai' or def.section == 'general' or def.section == 'ccmplayer'
+						or def.section == 'camera')
+						and AAI_SetupDefs.Offered(def) and AAI_SetupDefs.AppliesTo(def, p) then
+					if AAI_SetupDefs.Required(def, p, effective) then
+						rows[#rows + 1] = settingRow(def, p, cmd)
+					elseif def.key == 'ai_difficulty' then
+						local row = settingRow(def, p, cmd)
+						row.Value = AAI_SetupDefs.Format(def, lobbyValue(AAI_SetupDefs.Id(def, p)))
+						row.ValueTone = tone_dim
+						row.HelpTip = tipOf('游戏原生 AI 按大厅设定难度运行，载入对局后无法更改。', def.label)
+						rows[#rows + 1] = row
+					end
+				end
+			end
+			cards[#cards + 1] = playerCard(p, me, rows, cmd, cardNotes(p, AAI_Setup.CheatDifficulty(p, effective) ~= nil),
+				multiHuman and present[p] == true)
+		end
+		out[#out + 1] = { Title = sformat('队伍 %d', t), Cards = cards }
+	end
+	return out
+end
+
+---The bonus rows of the team tab, in the order the cheats are applied.
+local bonusColumns = {
+	{ key = 'manpower', head = 'MP', tip = '人力收入' },
+	{ key = 'munitions', head = '弹药', tip = '弹药收入' },
+	{ key = 'fuel', head = '油料', tip = '油料收入' },
+	{ key = 'command', head = 'CP', tip = '指挥点获取速率' },
+	{ key = 'xp', head = '老兵经验', tip = '老兵经验获取' },
+	{ key = 'starting_mp', head = '开局配置', tip = '额外初始人力', flat = true },
+	{ key = 'production_rate', head = '建造', tip = '生产速度' },
+	{ key = 'upkeep', head = '维护费', tip = '维护费：低于 100% 时，相同资源收入下 AI 可维持更多部队' },
+	{ key = 'popcap', head = '人口', tip = '额外人口上限', flat = true },
+	{ key = 'infantry_received_acc', head = '受击命中率', tip = '针对该步兵的火力命中率：低于 100% 时更难被击中' },
+}
+
+---@param cmd table
+---@return table[]
+local function buildTeams(cmd)
+	local def = AAI_SetupDefs.ByKey.team_bonus
+	local teams = playersByTeam()
+	local out = {}
+	local labels = AAI_SetupDefs.DifficultyItems
+	local heads = {}
+	for c = 1, #bonusColumns do heads[c] = { Text = bonusColumns[c].head, Tip = bonusColumns[c].tip } end
+	for t = 1, 2 do
+		local rows = {}
+		for k = 1, #teams[t] do
+			local p = teams[t][k]
+			local difficulty = AAI_Setup.CheatDifficulty(p, effective)
+			if difficulty then
+				local cells = {}
+				for c = 1, #bonusColumns do
+					local col = bonusColumns[c]
+					local v = AAI_Setup.CheatValue(col.key, p, effective)
+					local text = '-'
+					if v ~= nil then
+						text = col.flat and sformat('%+d', floor(v + 0.5)) or sformat('%d%%', floor(v * 100.0 + 0.5))
+					end
+					cells[c] = { Text = text }
+				end
+				rows[#rows + 1] = {
+					Cmd = cmd,
+					Name = cardName(p),
+					Color = playerColour(p),
+					Detail = drivenBy(p, labels[difficulty]),
+					Focus = 'focus|'..p, FocusL = 'focus|'..p..'|L',
+					Focused = view.focus == p,
+					Cells = cells,
+					Multi = multiHuman,
+				}
+			end
+		end
+		out[#out + 1] = {
+			Cmd = cmd,
+			Multi = multiHuman,
+			Title = sformat('队伍 %d', t),
+			Row = settingRow(def, t, cmd),
+			Rows = rows,
+			NoAI = #rows == 0,
+			Heads = heads,
+		}
+	end
+	return out
+end
+
+---The AI bonus settings for the whole match: the switch between each difficulty's and custom, and
+---the custom values while they apply.
+---@param cmd table
+---@return table[] switch
+---@return table[] custom
+local function buildBonus(cmd)
+	local switch, custom = {}, {}
+	local defs = AAI_SetupDefs.List
+	for i = 1, #defs do
+		local def = defs[i]
+		if def.section == 'aibonus' and def.scope == 'global' and AAI_SetupDefs.Offered(def)
+				and AAI_SetupDefs.Required(def, nil, effective) then
+			local rows = def.requires and custom or switch
+			rows[#rows + 1] = settingRow(def, nil, cmd)
+		end
+	end
+	return switch, custom
+end
+
+---What each difficulty changes (AAI_SetupHelp), with the settings as this screen shows them.
+---@param cmd table
+---@return table[] sections
+---@return table[] the AI versions to switch between, empty with only one
+local function buildDifficulties(cmd)
+	local heads, subHeads = {}, {}
+	local items = AAI_SetupDefs.DifficultyItems
+	for d = 1, #items do
+		heads[d] = { Text = AAI_SetupDefs.Format(AAI_SetupDefs.ByKey.ai_difficulty, items[d]) }
+		subHeads[d] = { A = '反应频率', B = '反应延迟' }
+	end
+	if view.helpKind == 'Classic' and not AAI_SetupHelp.HasClassic() then view.helpKind = 'Current' end
+	local kinds = { { Cmd = cmd, Title = '当前版', Param = 'helpkind|Current', Selected = view.helpKind == 'Current' } }
+	if AAI_SetupHelp.HasClassic() then
+		kinds[#kinds + 1] = { Cmd = cmd, Title = '经典版', Param = 'helpkind|Classic', Selected = view.helpKind == 'Classic' }
+	end
+	kinds[#kinds + 1] = { Cmd = cmd, Title = '原版', Param = 'helpkind|Vanilla', Selected = view.helpKind == '原版' }
+	local sections = AAI_SetupHelp.Difficulties(effective, view.helpKind)
+	for i = 1, #sections do
+		local s = sections[i]
+		s.Multi = multiHuman
+		for r = 1, #s.Rows do
+			local row = s.Rows[r]
+			row.Multi = multiHuman
+			row.HelpTip = tipOf(row.Help, row.Label)
+		end
+		s.HasNote = (s.Note or '') ~= ''
+		s.Heads = heads
+		s.Split = s.Split == true
+		s.SubHeads = subHeads
+	end
+	return sections, kinds
+end
+
+---@param cmd table
+---@return table[]
+local function buildHandicaps(cmd)
+	local me = localIndex()
+	local teams = playersByTeam()
+	local out = {}
+	for t = 1, 2 do
+		local cards = {}
+		for k = 1, #teams[t] do
+			local p = teams[t][k]
+			local rows = {}
+			for c = 1, #handicapKeys do
+				rows[c] = settingRow(AAI_SetupDefs.ByKey[handicapKeys[c]], p, cmd)
+			end
+			cards[#cards + 1] = playerCard(p, me, rows, cmd, '', false)
+		end
+		out[#out + 1] = { Title = sformat('队伍 %d', t), Cards = cards }
+	end
+	return out
+end
+
+---The lobby tab's sections, in the order the definitions list them.
+---@param cmd table
+---@return table[]
+local function buildLobby(cmd)
+	local sections = {}
+	for k = 1, #AAI_SetupDefs.Sections do
+		local section = AAI_SetupDefs.Sections[k]
+		if section.tab == 'lobby' then
+			local rows = {}
+			local defs = AAI_SetupDefs.List
+			for i = 1, #defs do
+				local def = defs[i]
+				if def.section == section.id and def.scope == 'global' and not def.hidden and AAI_SetupDefs.Offered(def) then
+					rows[#rows + 1] = settingRow(def, nil, cmd)
+				end
+			end
+			if #rows > 0 then
+				sections[#sections + 1] = { Title = section.title, Rows = rows }
+			end
+		end
+	end
+	return sections
+end
+
+---@return boolean
+local function lobbyAllowsSavedSetups()
+	local option = AAI_Options.setup_overrides
+	return AAI_SetupDefs.EnumKey(option, { 'off', 'on' }) == 'on'
+end
+
+---What happens to the local player's start preset when a match opens, said for this lobby.
+---@param allowed boolean the lobby's Saved setups option
+---@param autoApply boolean the player's own switch
+---@param auto string? the start preset's name
+---@return string
+local function startNote(allowed, autoApply, auto)
+	if not allowed then
+		return '当前大厅的“已保存的设置”选项设为“不允许”，因此开局时不会自动加载启动预设，但你仍可手动加载任意预设。'
+	end
+	if not autoApply then
+		return '当前大厅允许使用已保存的设置，但“加载我的启动预设”处于关闭状态，因此开局时不会为你自动加载预设。'
+	end
+	if not auto then
+		return '当前大厅允许使用已保存的设置。将某个预设设为“启动预设”后，开局时将为你自动加载该预设。'
+	end
+	return sformat('在此类大厅开启对局时，将为你自动加载“%s”。若跳过设置界面且房间内有其他玩家，则仅加载你个人的设置（AI 副官、作弊菜单）。', auto)
+end
+
+---@param cmd table
+---@return table
+local function buildPresets(cmd)
+	local names = AAI_SetupStore.Names()
+	local auto = AAI_SetupStore.Auto()
+	local list = {}
+	for i = 1, #names do
+		local isAuto = names[i] == auto
+		local confirm = view.confirmDelete == names[i]
+		list[i] = {
+			Cmd = cmd,
+			Name = names[i],
+			IsAuto = isAuto,
+			AutoLabel = isAuto and '取消启动预设' or '设为启动预设',
+			AutoTip = isAuto and '每次开启对局时都会为你自动加载此预设；点击可取消自动加载。'
+				or '每次开启对局时自动加载此预设（效果等同于点击“加载”），每次仅可指定一个预设。',			Load = 'pload|'..i,
+			Delete = 'pdelete|'..i,
+			DeleteLabel = confirm and '确认' or '删除',
+			DeleteTip = confirm and '再次点击以删除此预设' or '删除此预设（需再次确认）',
+			Auto = 'pauto|'..i,
+			CanLoad = not readOnly(),
+			Multi = multiHuman,
+		}
+	end
+	local allowed = lobbyAllowsSavedSetups()
+	local autoApply = AAI_SetupStore.AutoApply()
+	local current = autoApply and 'on' or 'off'
+	return {
+		List = list,
+		Empty = #list == 0,
+		Multi = multiHuman,
+		-- A row of its own in the wide row's shape, so it looks and works like every other choice.
+		AutoRow = {
+			Cmd = cmd,
+			IsChoice = true,
+			IsSlider = false,
+			Min = 0, Max = 0, Step = 1, Num = 0, Format = 'enum',
+			ShortChoice = true,
+			Multi = false,
+			Label = '加载我的启动预设',
+			HelpTip = tipOf('开启：开局时自动加载你设为“启动预设”的预设（效果等同于点击“加载”）。关闭：不自动加载预设。该功能还需大厅的“已保存的设置”选项设为“允许”。', '加载我的启动预设'),
+			Sub = false,
+			Value = autoApply and '开启' or '关闭',
+			ValueTone = tone_plain,
+			Enabled = true,
+			Items = {
+				{ Cmd = cmd, Text = '关闭', Param = 'autoapply|off', Current = current == 'off' },
+				{ Cmd = cmd, Text = '开启', Param = 'autoapply|on', Current = current == 'on' },
+			},
+			Minus = '', Plus = '', Clear = '', ClearTip = '',
+			Votes = '', VotesTone = tone_dim, HasVotes = false, Mine = false,
+		},
+		LobbyNote = startNote(allowed, autoApply, auto),
+		Location = sformat('预设仅保存在本机，路径为 %s。重装系统或更换电脑时，复制该文件即可保留预设。',
+			AAI_SetupStore.Location()),
+		NameHint = sformat('预设名称。留空则默认保存为“%s”。', AAI_SetupStore.FreeName()),	}
+end
+
+--#endregion Tabs
+
+--#region Footer
+
+local withdrawTip = "撤回你的所有选择：若无人要求修改，则采用大厅默认值"
+
+---@param cmd table
+---@return table
+local function buildFooter(cmd)
+	local list = humans()
+	local me = localIndex()
+	local people = {}
+	local waiting = {}
+	local readyCount = 0
+	local meHuman = false
+	for i = 1, #list do
+		local p = list[i]
+		local ready = isReady(p)
+		if ready then readyCount = readyCount + 1 else waiting[#waiting + 1] = playerName(p) end
+		if p == me then meHuman = true end
+		people[#people + 1] = {
+			Cmd = cmd,
+			Focus = 'focus|'..p, FocusL = 'focus|'..p..'|L',
+			Name = playerName(p),
+			Color = playerColour(p),
+			State = ready and '已准备' or '调整中',
+			IsReady = ready,
+		}
+	end
+	local left = countdown()
+	local status
+	if readOnly() then
+		status = '玩家正在调整对局设置。'
+	elseif left then
+		status = sformat('%d 秒后开始', math.max(1, floor(left + 0.999)))
+		if #waiting > 0 then status = status..sformat('- 正在等待 %s', tconcat(waiting, ', ')) end
+	elseif #list <= 1 then
+		status = '设置好玩家与对局选项后即可开始。'
+	elseif readyCount == 0 then
+		status = '任何会影响其他玩家对局体验的改动都将进入投票表决。'
+	else
+		status = sformat('正在等待 %s', tconcat(waiting, ', '))
+	end
+	local myReady = isReady(me)
+	local single = #list <= 1
+	return {
+		Cmd = cmd,
+		People = people,
+		ShowPeople = not single,
+		Status = status,
+		ReadyLabel = myReady and (single and '取消' or '未准备') or (single and '开局配置' or '已准备'),
+		CanReady = meHuman and not readOnly(),
+		CanReset = meHuman and not readOnly(),
+		ResetLabel = single and '全部重置' or '撤回我的选择',
+		ResetTip = single and "将所有设置恢复为大厅默认值"
+			or withdrawTip,
+	}
+end
+
+--#endregion Footer
+
+--#region Data context
+
+__AAI_SetupUIDataContext = {
+	Visible = false,
+}
+
+---Floats every integer the context holds, the setup's commands apart, so a binding can never meet
+---one (docs/context/ui.md).
+---@param t table
+local function noIntegers(t)
+	if t.__Type ~= nil then return end
+	for k, v in pairs(t) do
+		local kind = type(v)
+		if kind == 'table' then
+			noIntegers(v)
+		elseif kind == 'number' and math.type(v) == 'integer' then
+			t[k] = v + 0.0
+		end
+	end
+end
+
+---True once every human is ready, the local player's own click counted at once: the short
+---countdown is on or about to be.
+---@return boolean
+local function everyoneReady()
+	local list = humans()
+	if #list == 0 then return false end
+	for i = 1, #list do
+		if not isReady(list[i]) then return false end
+	end
+	return true
+end
+
+---Where a setting is: its tab, then the player or team.
+---@param def AAI_SetupDef
+---@param index integer
+---@return string
+local function settingPlace(def, index)
+	local parts = { tabTitle[sectionTab[def.section]] or def.section }
+	if def.scope == 'player' then
+		parts[#parts + 1] = AAI_SetupStore.RelationLabel(localIndex(), index)
+	elseif def.scope == 'team' then
+		parts[#parts + 1] = sformat('队伍 %d', index)
+	end
+	return tconcat(parts, ' > ')
+end
+
+---Where a setting is, the setting included.
+---@param def AAI_SetupDef
+---@param index integer
+---@return string
+local function settingPath(def, index)
+	return settingPlace(def, index)..' > '..def.label
+end
+
+---What a setting is being changed to: the most chosen value that is not the lobby's, nil when nobody
+---chose anything else.
+---@param counts {value: AAI_SetupValue, count: integer}[] from tally
+---@param lobby AAI_SetupValue?
+---@return AAI_SetupValue?
+local function proposed(counts, lobby)
+	for k = 1, #counts do
+		if counts[k].value ~= lobby then return counts[k].value end
+	end
+	return nil
+end
+
+---Every setting the people present chose differently on, for the countdown: where it is and how the
+---choices split. A link opens it.
+---@param cmd table
+---@return table[]
+local function disputes(cmd)
+	local out = {}
+	local n = World_GetPlayerCount()
+	local defs = AAI_SetupDefs.List
+	for d = 1, #defs do
+		local def = defs[d]
+		local last = def.scope == 'team' and 2 or (def.scope == 'player' and n or 1)
+		for index = 1, last do
+			local id = AAI_SetupDefs.Id(def, def.scope ~= 'global' and index or nil)
+			local counts, tie = tally(opinions(id))
+			if #counts > 1 then
+				local split = {}
+				for k = 1, #counts do
+					split[k] = sformat('%s %d', AAI_SetupDefs.Format(def, counts[k].value), counts[k].count)
+				end
+				out[#out + 1] = {
+					Cmd = cmd,
+					Param = 'goto|'..id,
+					Text = sformat('%s: %s%s', settingPath(def, index), tconcat(split, ', '),
+						tie and '（平票时采用大厅默认值）' or ''),
+				}
+			end
+		end
+	end
+	return out
+end
+
+---Whether to offer the local player to withdraw their choices because saved presets disagree, and
+---what to say: offered to everyone with a preset loaded who still has a choice in, whether or not a
+---setting of theirs is among those disputed.
+---@return boolean
+---@return string
+local function presetClash()
+	local me = localIndex()
+	if readOnly() or not AAI_Setup.LoadedPreset(me) then return false, '' end
+	local ids = AAI_Setup.PresetClashes()
+	if #ids == 0 then return false, '' end
+	local mine = false
+	local n = World_GetPlayerCount()
+	local defs = AAI_SetupDefs.List
+	for d = 1, #defs do
+		local def = defs[d]
+		local last = def.scope == 'team' and 2 or (def.scope == 'player' and n or 1)
+		for index = 1, last do
+			if myOpinion(AAI_SetupDefs.Id(def, index)) ~= nil then mine = true break end
+		end
+		if mine then break end
+	end
+	if not mine then return false, '' end
+	local names = {}
+	for i = 1, math.min(#ids, ui_clashListed) do
+		local def, index = AAI_SetupDefs.Parse(ids[i])
+		names[i] = def and settingPath(def, index or 0) or ids[i]
+	end
+	if #ids > ui_clashListed then names[#names + 1] = sformat('还差 %d 人', #ids - ui_clashListed) end
+	return true, sformat('已保存的预设在“%s”上存在分歧；撤回你的选择即可将这些设置交由其他玩家决定。',
+		tconcat(names, ', '))
+end
+
+---Every voted setting someone changed from the lobby's, for the list under the tabs, so that nobody
+---misses a change made by someone else: where it is, what it becomes and who chose that, how it
+---stands, the setting's own row to change it right there (no tab can be scrolled to a row), and
+---the local player's Agree (take the change) and Disagree (vote for the lobby's value). Also how
+---many of them each tab holds, for its title.
+---@param cmd table
+---@return table[] entries
+---@return table<string, integer> count by tab id
+local function changes(cmd)
+	local out, perTab = {}, {}
+	local me, n = localIndex(), World_GetPlayerCount()
+	local editing = not readOnly()
+	local defs = AAI_SetupDefs.List
+	for d = 1, #defs do
+		local def = defs[d]
+		if def.decide == 'vote' and AAI_SetupDefs.Offered(def) then
+			local last = def.scope == 'team' and 2 or (def.scope == 'player' and n or 1)
+			for index = 1, last do
+				local at = def.scope ~= 'global' and index or nil
+				local id = AAI_SetupDefs.Id(def, at)
+				local list = opinions(id)
+				if #list > 0 and (def.scope ~= 'player' or AAI_SetupDefs.AppliesTo(def, index))
+						and AAI_SetupDefs.Required(def, at, effective) then
+					local lobby = lobbyValue(id)
+					local counts = tally(list)
+					local value = proposed(counts, lobby)
+					if value ~= nil then
+						-- Who chose it, each in their colour; how it stands is the row's own vote box.
+						local by = {}
+						for k = 1, #list do
+							local p = list[k].player
+							if list[k].value == value then by[#by + 1] = { Name = playerName(p), Color = playerColour(p) } end
+						end
+						local contested = #counts > 1
+						local mine = myOpinion(id)
+						local can = editing and canEdit(me, id)
+						local tab = sectionTab[def.section]
+						if tab then perTab[tab] = (perTab[tab] or 0) + 1 end
+						out[#out + 1] = {
+							Cmd = cmd,
+							Goto = 'goto|'..id,
+							Place = settingPlace(def, index),
+							Value = AAI_SetupDefs.Format(def, value),
+							By = by,
+							Row = settingRow(def, at, cmd),
+							Contested = contested,
+							Agree = 'agree|'..id,
+							Disagree = 'disagree|'..id,
+							CanAgree = can and mine ~= value,
+							CanDisagree = can and mine ~= lobby,
+						}
+					end
+				end
+			end
+		end
+	end
+	return out, perTab
+end
+
+---@return table
+local function build()
+	local cmd = view.cmd --[[@as table]]
+	multiHuman = #humans() > 1
+	-- Everyone ready: the panel gives way to the countdown over the base. A majority's countdown
+	-- keeps it, since the others are still choosing.
+	local starting = everyoneReady()
+	local left = countdown()
+	if starting and not left then left = AAI_Setup.CountdownAll end
+	local me = localIndex()
+	local ctx = {
+		Visible = view.open,
+		PanelShown = not starting,
+		-- Read by a row's trailing room that sits in the root's own context (the Save row's).
+		Multi = multiHuman,
+		Cmd = cmd,
+		SaveCmd = view.saveCmd,
+		Title = '对局设置',
+		Subtitle = AAI_Setup.Watching()
+			and "各位玩家当前的选择。点击玩家可查看其基地；将鼠标悬停在设置名称上可查看说明。"
+			or sformat("你当前为 %s（队伍 %d）。点击玩家可查看其基地；将鼠标悬停在设置名称上可查看说明。",
+				playerName(me), TeamIndex(Game_GetLocalPlayer())),
+		Tabs = {},
+		Countdown = left and sformat('%d', math.max(1, floor(left + 0.999))) or '',
+		CountCentre = left ~= nil and starting,
+		CountBeside = left ~= nil and not starting,
+		CanCancel = isReady(me) and not readOnly(),
+		CountNote = starting and '所有玩家均已准备就绪。'
+			or '大多数玩家已准备就绪。若任意设置的投票结果发生变化，倒计时将会停止。',
+		VoteNote = '所有设置均通过投票决定：采用得票最多的选项，平票则保留大厅设置。'
+			..'设置旁的数字统计了选择了当前生效选项的玩家人数；“个人”设置仅归属单名玩家。',
+		ShowVoteNote = multiHuman,
+	}
+	ctx.Disputes = left and disputes(cmd) or {}
+	ctx.HasDisputes = #ctx.Disputes > 0
+	ctx.PresetClash, ctx.PresetClashText = presetClash()
+	local perTab = {}
+	if multiHuman then ctx.Changes, perTab = changes(cmd) else ctx.Changes = {} end
+	ctx.ShowChanges = #ctx.Changes > 0 and not starting and not AAI_Setup.Watching()
+	ctx.ChangesTitle = '与大厅设置不同'
+	ctx.TabsRight = {}
+	for i = 1, #tabs do
+		local tab = tabs[i]
+		local count = perTab[tab.id]
+		local list = tab.right and ctx.TabsRight or ctx.Tabs
+		list[#list + 1] = { Cmd = cmd, Title = count and sformat('%s (%d)', tab.title, count) or tab.title,
+			Param = 'tab|'..tab.id, Selected = view.tab == tab.id }
+		ctx['Show_'..tab.id] = view.tab == tab.id
+	end
+	if view.tab == 'players' then ctx.Players = buildPlayers(cmd) end
+	if view.tab == 'teams' then
+		ctx.Bonus, ctx.BonusCustom = buildBonus(cmd)
+		ctx.Teams = buildTeams(cmd)
+	end
+	if view.tab == 'difficulties' then
+		ctx.Difficulties, ctx.HelpKinds = buildDifficulties(cmd)
+		local intros = {
+			Current = '各难度在本局中对“当前版” AI 产生的调整。',
+			Classic = '各难度在本局中对“经典版” AI 产生的调整：仅影响其加成与技能规避。',
+			Vanilla = 'The game\'s own AI plays its own difficulty, with this mod\'s bonuses in place of the game\'s. The game\'s own bonuses follow for reference.',
+		}
+		ctx.HelpIntro = intros[view.helpKind]
+	end
+	if view.tab == 'handicaps' then ctx.Handicaps = buildHandicaps(cmd) end
+	if view.tab == 'lobby' then ctx.Lobby = buildLobby(cmd) end
+	if view.tab == 'presets' then ctx.Presets = buildPresets(cmd) end
+	ctx.Footer = buildFooter(cmd)
+	noIntegers(ctx)
+	return ctx
+end
+
+local function push()
+	if not view.open or held then return end
+	local ctx = build()
+	__AAI_SetupUIDataContext = ctx
+	UI_SetDataContext(AAI_SetupUI.Namespace, ctx)
+	followCamera()
+	view.shownRevision = revision()
+	view.shownCountdown = ctx.Countdown
+	if ctx.PanelShown then
+		-- Back from a cancelled countdown: the base beside the panel again, as it opened.
+		if view.wentHome then focusPlayer(localIndex()) end
+		view.wentHome = false
+	elseif not view.wentHome then
+		view.wentHome = true
+		goHome()
+	end
+end
+
+--#endregion Data context
+
+--#region Commands
+
+---Sends the local player's choice for a setting, nil withdrawing it, and shows it at once. Choosing
+---the lobby's value alone in the match withdraws the choice instead, so nothing is left marked as
+---changed that is not.
+---@param id string
+---@param value AAI_SetupValue?
+local function choose(id, value)
+	if value ~= nil and not multiHuman and value == lobbyValue(id) then value = nil end
+	if value == myOpinion(id) then return end
+	if AAI_Setup.Send(id, value) > 0 then
+		pending.values[id] = value == nil and withdrawn or value
+	end
+end
+
+---Shows every choice of the local player's withdrawn while the message is on its way.
+local function showMineWithdrawn()
+	local defs = AAI_SetupDefs.List
+	local n = World_GetPlayerCount()
+	for d = 1, #defs do
+		local def = defs[d]
+		local last = def.scope == 'team' and 2 or (def.scope == 'player' and n or 1)
+		for index = 1, last do
+			local id = AAI_SetupDefs.Id(def, index)
+			if myOpinion(id) ~= nil then pending.values[id] = withdrawn end
+		end
+	end
+end
+
+---Every button on the screen lands here, with the parameter it carries: `tab|<id>`,
+---`step|<setting>|<steps>`, `set|<setting>|<value>`, `clear|<setting>`, `focus|<player>`, `ready`,
+---`reset`, `pload|<n>`, `pdelete|<n>`, `pauto|<n>`, `autoapply|on|off`, `goto|<setting>`,
+---`agree|<setting>`, `disagree|<setting>`.
+---@param param string?
+function AAI_SetupUI_Command(param)
+	if type(param) ~= 'string' or not view.open then return end
+	local verb, a, b = smatch(param, '^(%w+)|?([^|]*)|?(.*)$')
+	if verb ~= 'pdelete' then view.confirmDelete = nil end
+	if verb == 'tab' then
+		held = nil
+		view.tab = a
+		view.highlight = nil
+	elseif verb == 'goto' then
+		local def = AAI_SetupDefs.Parse(a)
+		local tab = def and sectionTab[def.section]
+		if tab then
+			-- From the countdown that hid the panel: back to the setup to change it.
+			if everyoneReady() and isReady(localIndex()) and not readOnly()
+					and AAI_Setup.SendReady(false) > 0 then
+				pending.ready = false
+			end
+			held = nil
+			view.tab = tab
+			view.highlight = a
+		end
+	elseif verb == 'helpkind' then
+		if a == '当前版' or a == '经典版' or a == '原版' then view.helpKind = a end
+	elseif verb == 'focus' then
+		local p = tonumber(a)
+		if p then
+			view.panelLeft = b == 'L'
+			focusPlayer(floor(p))
+		end
+	elseif readOnly() then
+		return
+	elseif verb == 'agree' then
+		if AAI_SetupDefs.Parse(a) and canEdit(localIndex(), a) then
+			local value = proposed(tally(opinions(a)), lobbyValue(a))
+			if value ~= nil then choose(a, value) end
+		end
+	elseif verb == 'disagree' then
+		if AAI_SetupDefs.Parse(a) and canEdit(localIndex(), a) then choose(a, lobbyValue(a)) end
+	elseif verb == 'set' then
+		local def = AAI_SetupDefs.Parse(a)
+		if def and canEdit(localIndex(), a) then
+			local value = AAI_SetupDefs.Clamp(def, b)
+			if value ~= nil then choose(a, value) end
+		end
+	elseif verb == 'step' then
+		local def = AAI_SetupDefs.Parse(a)
+		local n = tonumber(b)
+		if def and n and canEdit(localIndex(), a) then
+			local value = effective(a)
+			local dir = n < 0 and -1 or 1
+			for _ = 1, math.abs(floor(n)) do value = AAI_SetupDefs.Step(def, value, dir) end
+			if value ~= nil then choose(a, value) end
+		end
+	elseif verb == 'clear' then
+		choose(a, nil)
+	elseif verb == 'ready' then
+		local ready = not isReady(localIndex())
+		if AAI_Setup.SendReady(ready) > 0 then pending.ready = ready end
+	elseif verb == 'reset' then
+		if AAI_Setup.SendClearMine() > 0 then showMineWithdrawn() end
+	elseif verb == 'pload' then
+		local name = AAI_SetupStore.Names()[tonumber(a) or 0]
+		local list = name and AAI_SetupStore.PresetOpinions(name, localIndex())
+		if list and AAI_Setup.SendPreset(list) > 0 then
+			showMineWithdrawn()
+			for i = 1, #list do
+				local e = list[i]
+				pending.values[e.id] = e.value == nil and withdrawn or e.value
+			end
+		end
+	elseif verb == 'pdelete' then
+		local name = AAI_SetupStore.Names()[tonumber(a) or 0]
+		-- A second click deletes: the first only asks.
+		if name and view.confirmDelete == name then
+			AAI_SetupStore.DeletePreset(name)
+			view.confirmDelete = nil
+		elseif name then
+			view.confirmDelete = name
+		end
+	elseif verb == 'pauto' then
+		local name = AAI_SetupStore.Names()[tonumber(a) or 0]
+		if name then AAI_SetupStore.SetAuto(AAI_SetupStore.Auto() ~= name and name or nil) end
+	elseif verb == 'autoapply' then
+		AAI_SetupStore.SetAutoApply(a == 'on')
+	end
+	push()
+end
+
+---A slider moved or let go, its setting told by the command's number. While it is dragged it is held:
+---the screen sends nothing and draws nothing. Let go, its value is sent, only when that is a change, and
+---on through the setup like any click, and the screen is drawn again.
+---@param n integer
+---@param raw any the slider's value
+---@param dragging boolean
+local function sliderSet(n, raw, dragging)
+	if not view.open or readOnly() then return end
+	local id = view.sliderIds[n]
+	local def = id and AAI_SetupDefs.Parse(id)
+	local v = tonumber(raw)
+	if not (def and v and canEdit(localIndex(), id)) then return end
+	local value = AAI_SetupDefs.Clamp(def, v)
+	if value == nil then return end
+	if dragging then
+		-- A pointer passing over a slider moves nothing: a drag is a value the setting does not have, or
+		-- the slider already held.
+		if not (held and held.id == id) and value == effective(id) then return end
+		held = { id = id, quiet = 0 }
+		return
+	end
+	held = nil
+	if value ~= effective(id) then choose(id, value) end
+	push()
+end
+
+for n = 1, AAI_SetupUI.MaxSliders do
+	_G['AAI_SetupUI_Slider'..n] = function(value) sliderSet(n, value, false) end
+	_G['AAI_SetupUI_SliderLive'..n] = function(value) sliderSet(n, value, true) end
+end
+
+---The Save button: its parameter is the name typed beside it, or nothing when the box could not
+---hand it over, which saves under a free name.
+---@param name string?
+function AAI_SetupUI_SavePreset(name)
+	if not view.open then return end
+	AAI_SetupStore.SavePreset(type(name) == 'string' and name or '', localIndex(), effective)
+	push()
+end
+
+---Redraws when the setup's state or the countdown's second has moved on.
+function AAI_SetupUI_Poll()
+	if not view.open then return end
+	if held then
+		held.quiet = held.quiet + 1
+		if held.quiet * AAI_SetupUI.PollInterval < AAI_SetupUI.HeldGuard then return end
+		held = nil
+	end
+	if not view.home then
+		saveHome()
+		followCamera()
+		focusPlayer(localIndex())
+		push()
+		return
+	end
+	-- A message the setup turned away leaves no revision behind, so the overlay is checked here too.
+	if hasPending() and AAI_Setup.Settled() then
+		clearPending()
+		push()
+		return
+	end
+	local left = countdown()
+	local shown = left and sformat('%d', math.max(1, floor(left + 0.999))) or ''
+	if revision() ~= view.shownRevision or shown ~= view.shownCountdown then
+		push()
+	end
+end
+
+--#endregion Commands
+
+--#region Setup screen XAML
+
+-- Built from the game's own pieces (COH3UI/ui): the rows are the custom game options' (SettingsOptionsBorderStyle,
+-- SettingsLabelTextBlockStyle, FrontEndComboBox's parts, SettingSlider and the lobby's arrow buttons), the tabs the
+-- in-match stats pages' (SecondaryTabRadioButtonTextStyle) and the sub-tabs the sub radio buttons
+-- (SubRadioButtonStyle), drawn as Buttons lit by the screen's own state, since nothing here may be selected by a push.
+-- A player card is a lobby slot (TeamSlotBackgroundBrush, LobbyPlayerNameBackground, CheckMarkIcon), and every button
+-- the game's own (SecondarySmallRaisedTextButton, RefreshButton, the footer's raised buttons).
+
+---Fills a XAML template's @@name@@ slots; a slot without a value is an error, not an empty string.
+---@param t string
+---@param vars table<string, string|number>
+---@return string
+local function fill(t, vars)
+	return (t:gsub('@@(%w+)@@', function(k)
+		local v = vars[k]
+		assert(v ~= nil, 'setup screen XAML: no value for ' .. k)
+		return tostring(v)
+	end))
+end
+
+-- On every element with a tooltip: it opens almost at once and stays while the pointer rests, as the game's own
+-- settings' do.
+local tipTimes = fill(' ToolTipService.InitialShowDelay="@@delay@@" ToolTipService.ShowDuration="86400000"',
+	{ delay = ui_tipDelay })
+
+---A tooltip in the screen's one look holding a structured tip (tipOf) bound to `key`; none shows for a nil one.
+---@param key string
+---@return string
+local function tipBlocks(key)
+	return fill([[<ToolTip Style="{StaticResource SetupTip}" ContentTemplate="{StaticResource SetupTipBlocks}" Content="{Binding [@@key@@]}"
+								 DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}" />]], { key = key })
+end
+
+---The room a setting row's take-back button and vote count keep, for a row without them (a table's, a preset's), so
+---that its last column ends where every control does. Its context carries `Multi` as a setting row's does.
+---@param column integer
+---@return string
+local function trailSpacer(column)
+	return fill([[
+								<StackPanel Grid.Column="@@column@@" Orientation="Horizontal" Margin="@@trailGap@@,0,0,0">
+									<Border Width="@@resetSize@@" />
+									<Border Width="@@votesWidth@@" Visibility="{Binding [Multi], Converter={StaticResource BoolToVis}}" />
+								</StackPanel>]], {
+		column = column, trailGap = ui_trailGap, resetSize = ui_resetSize, votesWidth = ui_votesWidth,
+	})
+end
+
+---A tone's brushes for a text bound to `key` (tone_changed, tone_bad, tone_dim), as style triggers.
+---@param key string
+---@return string
+local function toneTriggers(key)
+	return fill([[
+				<Style.Triggers>
+					<DataTrigger Binding="{Binding [@@key@@]}" Value="]]..tone_changed..[[">
+						<Setter Property="Foreground" Value="{DynamicResource AnvilPrimeBrightBrush}" />
+					</DataTrigger>
+					<DataTrigger Binding="{Binding [@@key@@]}" Value="]]..tone_bad..[[">
+						<Setter Property="Foreground" Value="{DynamicResource WarningTextBrush}" />
+					</DataTrigger>
+					<DataTrigger Binding="{Binding [@@key@@]}" Value="]]..tone_dim..[[">
+						<Setter Property="Foreground" Value="{DynamicResource AltWhiteForegroundBrush}" />
+					</DataTrigger>
+				</Style.Triggers>]], { key = key })
+end
+
+---One setting row: its label, then a dropdown for a choice or a slider between the arrows for a number with the
+---value it stands at, then the button that takes the local player's change back and, where more than one human has
+---a say, how many want a change.
+---
+---A slider binds one way and hands its value over as text: a two-way binding holds the thumb still, and a number
+---given as a command's parameter never reaches the script. Its readout and parameter go through the game's
+---CastToIntOperator, since a binding's own number format is ignored.
+---
+---Every control of a card or a tab starts and ends at the same x: the label column and the trailing slot (the
+---take-back button, and the vote count where more than one human plays) keep their room whether shown or not, and
+---a dropdown fills the control's column, or in a full-width row sits at its right edge when its entries are short.
+---@param labelWidth string a width, or '*' for the column that takes what is left
+---@param controlWidth string
+---@param readoutWidth integer
+---@param shortChoiceWidth string a dropdown's width when its entries are all short, 'Auto' to fill
+---@return string
+local function rowTemplate(labelWidth, controlWidth, readoutWidth, shortChoiceWidth)
+	return fill([[
+			<Border Height="@@rowHeight@@" Margin="0,0,0,@@rowGap@@">
+				<Border.Style>
+					<Style TargetType="Border" BasedOn="{StaticResource SettingsOptionsBorderStyle}">
+						<Setter Property="HorizontalAlignment" Value="Stretch" />
+						<Style.Triggers>
+							<DataTrigger Binding="{Binding [Highlight]}" Value="True">
+								<Setter Property="Background">
+									<Setter.Value>
+										<ImageBrush ImageSource="pack://application:,,,/WPFGUI;component/images/buttons/common/fe_list_selected_background.png"
+													Stretch="UniformToFill" />
+									</Setter.Value>
+								</Setter>
+							</DataTrigger>
+						</Style.Triggers>
+					</Style>
+				</Border.Style>
+				<Grid Margin="@@gap@@,0,@@trailInset@@,0">
+					<Grid.ColumnDefinitions>
+						<ColumnDefinition Width="@@labelWidth@@" />
+						<ColumnDefinition Width="@@controlWidth@@" />
+						<ColumnDefinition Width="Auto" />
+					</Grid.ColumnDefinitions>
+					<TextBlock Grid.Column="0" Text="{Binding [Label]}" Background="Transparent"@@tips@@>
+						<TextBlock.ToolTip>
+							@@helpTip@@
+						</TextBlock.ToolTip>
+						<TextBlock.Style>
+							<Style TargetType="TextBlock" BasedOn="{StaticResource SetupLabel}">
+								<Style.Triggers>
+									<DataTrigger Binding="{Binding [Sub]}" Value="True">
+										<Setter Property="Margin" Value="@@subIndent@@,0,@@gap@@,0" />
+									</DataTrigger>
+								</Style.Triggers>
+							</Style>
+						</TextBlock.Style>
+					</TextBlock>
+					<ComboBox x:Name="Choice" Grid.Column="1" ItemsSource="{Binding [Items]}" IsEnabled="{Binding [Enabled]}"
+							  Visibility="{Binding [IsChoice], Converter={StaticResource BoolToVis}}">
+						<ComboBox.Style>
+							<Style TargetType="ComboBox" BasedOn="{StaticResource SetupChoice}">
+								<Style.Triggers>
+									<DataTrigger Binding="{Binding [ShortChoice]}" Value="True">
+										<Setter Property="HorizontalAlignment" Value="@@shortAlign@@" />
+										<Setter Property="Width" Value="@@shortWidth@@" />
+									</DataTrigger>
+								</Style.Triggers>
+							</Style>
+						</ComboBox.Style>
+						<ComboBox.Triggers>
+							<esActions:CallCommandTrigger Command="{Binding [Cmd]}" RoutedEvent="ComboBox.SelectionChanged"
+														  CommandParameter="{Binding SelectedItem[Param], ElementName=Choice}" />
+							<!-- Then nothing stays selected: a push never selects, so after a take-back the entry picked
+							     before was still held, and picking it again was no change and sent nothing. The second
+							     SelectionChanged this raises sends no parameter, which the command ignores. -->
+							<esActions:SetPropertyTrigger RoutedEvent="ComboBox.SelectionChanged" PropertyName="SelectedIndex">
+								<esActions:SetPropertyTrigger.Value>
+									<sys:Int32>-1</sys:Int32>
+								</esActions:SetPropertyTrigger.Value>
+							</esActions:SetPropertyTrigger>
+						</ComboBox.Triggers>
+					</ComboBox>
+					<Grid Grid.Column="1" Visibility="{Binding [IsSlider], Converter={StaticResource BoolToVis}}">
+						<Grid.ColumnDefinitions>
+							<ColumnDefinition Width="Auto" />
+							<ColumnDefinition Width="*" />
+							<ColumnDefinition Width="Auto" />
+							<ColumnDefinition Width="@@readoutWidth@@" />
+						</Grid.ColumnDefinitions>
+						<Button Grid.Column="0" Style="{StaticResource SetupStepDown}"
+								Command="{Binding [Cmd]}" CommandParameter="{Binding [Minus]}" IsEnabled="{Binding [Enabled]}" />
+						<Slider x:Name="Slide" Grid.Column="1" Margin="@@stepGap@@,0,@@stepGap@@,0" Style="{StaticResource SetupSlider}" VerticalAlignment="Center"
+								Minimum="{Binding [Min]}" Maximum="{Binding [Max]}" Value="{Binding [Num], Mode=TwoWay, UpdateSourceTrigger=Explicit}"
+								TickFrequency="{Binding [Step]}" SmallChange="{Binding [Step]}" LargeChange="{Binding [Step]}"
+								IsSnapToTickEnabled="True" IsMoveToPointEnabled="True" IsEnabled="{Binding [Enabled]}">
+							<Slider.Triggers>
+								<esActions:CallCommandTrigger Command="{Binding [SliderCmd]}" RoutedEvent="Slider.PreviewMouseLeftButtonUp"
+															  CommandParameter="{Binding Text, ElementName=SlideValue}" />
+								<esActions:CallCommandTrigger Command="{Binding [SliderLiveCmd]}" RoutedEvent="Mouse.MouseMove"
+															  CommandParameter="{Binding Text, ElementName=SlideValue}" />
+							</Slider.Triggers>
+						</Slider>
+						<Button Grid.Column="2" Style="{StaticResource SetupStepUp}"
+								Command="{Binding [Cmd]}" CommandParameter="{Binding [Plus]}" IsEnabled="{Binding [Enabled]}" />
+						<TextBlock x:Name="SlideValue" Visibility="Collapsed"
+								   Text="{Binding Value, ElementName=Slide, Converter={StaticResource CastToIntOperator}, StringFormat={}{0}}" />
+						<StackPanel Grid.Column="3" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" IsHitTestVisible="False">
+							<TextBlock Text="+">
+								<TextBlock.Style>
+									<Style TargetType="TextBlock" BasedOn="{StaticResource SetupValue}">
+										<Setter Property="Visibility" Value="Collapsed" />
+										<Style.Triggers>
+											<MultiDataTrigger>
+												<MultiDataTrigger.Conditions>
+													<Condition Binding="{Binding [Format]}" Value="signed" />
+													<Condition Binding="{Binding Value, ElementName=Slide, Converter={StaticResource GreaterCompare}, ConverterParameter=0}" Value="True" />
+												</MultiDataTrigger.Conditions>
+												<Setter Property="Visibility" Value="Visible" />
+											</MultiDataTrigger>
+										</Style.Triggers>
+									</Style>
+								</TextBlock.Style>
+							</TextBlock>
+							<TextBlock Text="{Binding Value, ElementName=Slide, Converter={StaticResource CastToIntOperator}, StringFormat={}{0}}">
+								<TextBlock.Style>
+									<Style TargetType="TextBlock" BasedOn="{StaticResource SetupValue}">
+										<Style.Triggers>
+											<MultiDataTrigger>
+												<MultiDataTrigger.Conditions>
+													<Condition Binding="{Binding [Format]}" Value="vps" />
+													<Condition Binding="{Binding Value, ElementName=Slide, Converter={StaticResource EqualityCompare}, ConverterParameter=0}" Value="True" />
+												</MultiDataTrigger.Conditions>
+												<Setter Property="Visibility" Value="Collapsed" />
+											</MultiDataTrigger>
+										</Style.Triggers>
+									</Style>
+								</TextBlock.Style>
+							</TextBlock>
+							<TextBlock Text="Annihilate">
+								<TextBlock.Style>
+									<Style TargetType="TextBlock" BasedOn="{StaticResource SetupValue}">
+										<Setter Property="Visibility" Value="Collapsed" />
+										<Style.Triggers>
+											<MultiDataTrigger>
+												<MultiDataTrigger.Conditions>
+													<Condition Binding="{Binding [Format]}" Value="vps" />
+													<Condition Binding="{Binding Value, ElementName=Slide, Converter={StaticResource EqualityCompare}, ConverterParameter=0}" Value="True" />
+												</MultiDataTrigger.Conditions>
+												<Setter Property="Visibility" Value="Visible" />
+											</MultiDataTrigger>
+										</Style.Triggers>
+									</Style>
+								</TextBlock.Style>
+							</TextBlock>
+							<TextBlock Text="%">
+								<TextBlock.Style>
+									<Style TargetType="TextBlock" BasedOn="{StaticResource SetupValue}">
+										<Setter Property="Visibility" Value="Collapsed" />
+										<Style.Triggers>
+											<DataTrigger Binding="{Binding [Format]}" Value="percent">
+												<Setter Property="Visibility" Value="Visible" />
+											</DataTrigger>
+										</Style.Triggers>
+									</Style>
+								</TextBlock.Style>
+							</TextBlock>
+						</StackPanel>
+					</Grid>
+					<StackPanel Grid.Column="2" Orientation="Horizontal" Margin="@@trailGap@@,0,0,0" VerticalAlignment="Center">
+						<Button Style="{StaticResource SetupReset}" ToolTip="{Binding [ClearTip]}"
+								Command="{Binding [Cmd]}" CommandParameter="{Binding [Clear]}" />
+						<TextBlock Width="@@votesWidth@@" Text="{Binding [Votes]}" Background="Transparent"@@tips@@>
+							<TextBlock.ToolTip>
+								@@votesTip@@
+							</TextBlock.ToolTip>
+							<TextBlock.Style>
+								<Style TargetType="TextBlock" BasedOn="{StaticResource SetupVotes}">
+									<Setter Property="Visibility" Value="Collapsed" />
+									<Style.Triggers>
+										<DataTrigger Binding="{Binding [Multi]}" Value="True">
+											<Setter Property="Visibility" Value="Hidden" />
+										</DataTrigger>
+										<DataTrigger Binding="{Binding [HasVotes]}" Value="True">
+											<Setter Property="Visibility" Value="Visible" />
+										</DataTrigger>
+									</Style.Triggers>
+								</Style>
+							</TextBlock.Style>
+						</TextBlock>
+					</StackPanel>
+				</Grid>
+			</Border>]], {
+		rowHeight = ui_rowHeight, rowGap = ui_rowGap, gap = ui_gap, trailInset = ui_trailInset, labelWidth = labelWidth,
+		controlWidth = controlWidth, subIndent = ui_subIndent, shortAlign = shortChoiceWidth == 'Auto' and 'Stretch' or 'Right',
+		shortWidth = shortChoiceWidth, readoutWidth = readoutWidth, stepGap = ui_stepGap, trailGap = ui_trailGap,
+		votesWidth = ui_votesWidth, tips = tipTimes, helpTip = tipBlocks('HelpTip'), votesTip = tipBlocks('VotesTip'),
+	})
+end
+
+---Player cards team by team, the players tab's and the handicaps tab's: the teams side by side, or one after the
+---other with each card the panel's width (`stacked`, the handicaps', whose sliders want the room). A card is a lobby
+---slot whose header shows the player's base when clicked. The cards stop short of the scroll area's right edge, which
+---cut off a highlighted card's border there.
+---@param listKey string
+---@param showKey string
+---@param intro string? a line above the cards
+---@param stacked boolean?
+---@return string
+local function cardsTab(listKey, showKey, intro, stacked)
+	local introXaml = ''
+	if intro then
+		introXaml = fill([[<TextBlock Text="@@intro@@" Style="{StaticResource SetupNote}" Margin="0,0,0,@@gap@@" />]],
+			{ intro = intro, gap = ui_gap })
+	end
+	return fill([[
+				<ScrollViewer Style="{StaticResource FrontEndScrollViewer}" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+							  Visibility="{Binding [@@showKey@@], Converter={StaticResource BoolToVis}}">
+					<StackPanel>
+						@@intro@@
+						<ItemsControl ItemsSource="{Binding [@@listKey@@]}" Margin="@@margin@@">
+							<ItemsControl.ItemsPanel>
+								<ItemsPanelTemplate>
+									@@panel@@
+								</ItemsPanelTemplate>
+							</ItemsControl.ItemsPanel>
+							<ItemsControl.ItemTemplate>
+								<DataTemplate>
+									<StackPanel Margin="@@teamMargin@@">
+										<TextBlock Text="{Binding [Title]}" Style="{StaticResource SetupSection}" Margin="0,0,0,@@gap@@" />
+										<ItemsControl ItemsSource="{Binding [Cards]}">
+											<ItemsControl.ItemTemplate>
+												<DataTemplate>
+													<Border x:Name="Card" Margin="0,0,0,@@gap@@" Background="{DynamicResource TeamSlotBackgroundBrush}"
+															BorderThickness="1" BorderBrush="{DynamicResource TeamSlotDefaultBorderBrush}">
+														<StackPanel>
+															<Button Style="{StaticResource SetupFocus}" Command="{Binding [Cmd]}">
+																<Grid Height="@@cardHeader@@" Background="Transparent">
+																	<Grid.ColumnDefinitions>
+																		<ColumnDefinition Width="@@cardIcon@@" />
+																		<ColumnDefinition Width="*" />
+																		<ColumnDefinition Width="Auto" />
+																	</Grid.ColumnDefinitions>
+																	<Border Grid.Column="1" Grid.ColumnSpan="2" VerticalAlignment="Center">
+																		<Border.Background>
+																			<ImageBrush ImageSource="{DynamicResource LobbyPlayerNameBackground}" Stretch="UniformToFill" />
+																		</Border.Background>
+																		<StackPanel Margin="@@gap@@,4,@@gap@@,4">
+																			<TextBlock Text="{Binding [Name]}" Foreground="{Binding [Color]}" TextTrimming="CharacterEllipsis"
+																					   Style="{StaticResource ModalHeaderTextStyle}" />
+																			<TextBlock Text="{Binding [Detail]}" Style="{StaticResource SetupNote}" TextWrapping="NoWrap"
+																					   TextTrimming="CharacterEllipsis" />
+																		</StackPanel>
+																	</Border>
+																	<Image Grid.Column="0" Width="@@factionIcon@@" Height="@@factionIcon@@" Source="{Binding [Icon]}" Stretch="Uniform" />
+																	<Image Grid.Column="2" Width="@@checkSize@@" Height="@@checkSize@@" Margin="0,0,@@gap@@,0" Source="{StaticResource CheckMarkIcon}"
+																		   Visibility="{Binding [IsReady], Converter={StaticResource BoolToVis}}" />
+																</Grid>
+															</Button>
+															<ItemsControl ItemsSource="{Binding [Rows]}" ItemTemplate="{StaticResource SetupRow}" Margin="@@gap@@,0,@@gap@@,@@cardFoot@@" />
+															<TextBlock Text="{Binding [Notes]}" Foreground="{DynamicResource AnvilPrimeBrightBrush}" Margin="@@gap@@,0,@@gap@@,@@gap@@"
+																	   Style="{StaticResource SetupNote}" Visibility="{Binding [HasNotes], Converter={StaticResource BoolToVis}}" />
+														</StackPanel>
+													</Border>
+													<DataTemplate.Triggers>
+														<DataTrigger Binding="{Binding [Focused]}" Value="True">
+															<Setter TargetName="Card" Property="BorderBrush" Value="{DynamicResource TeamSlotHighlightBorderBrush}" />
+														</DataTrigger>
+													</DataTemplate.Triggers>
+												</DataTemplate>
+											</ItemsControl.ItemTemplate>
+										</ItemsControl>
+									</StackPanel>
+								</DataTemplate>
+							</ItemsControl.ItemTemplate>
+						</ItemsControl>
+					</StackPanel>
+				</ScrollViewer>]], {
+		showKey = showKey, listKey = listKey, gap = ui_gap, cardHeader = ui_cardHeader, cardIcon = ui_cardIcon,
+		factionIcon = ui_factionIcon, checkSize = ui_checkSize, cardFoot = ui_gap - ui_rowGap, intro = introXaml,
+		panel = stacked and '<StackPanel />' or '<UniformGrid Rows="1" />',
+		margin = stacked and fill('0,0,@@inset@@,0', { inset = ui_cardInset })
+			or fill('0,0,-@@back@@,0', { back = ui_gap - ui_cardInset }),
+		teamMargin = fill(stacked and '0,0,0,@@gap@@' or '0,0,@@gap@@,0', { gap = ui_gap }),
+	})
+end
+
+local function buildXaml()
+	-- Saved presets disagree: the offer to withdraw, in the changes list and the countdown alike.
+	local clashXaml = fill([[<StackPanel Margin="0,@@gap@@,0,0" MaxWidth="560" HorizontalAlignment="Left"
+						Visibility="{Binding [PresetClash], Converter={StaticResource BoolToVis}}">
+				<TextBlock Text="{Binding [PresetClashText]}" Foreground="{DynamicResource WarningTextBrush}" Style="{StaticResource SetupNote}" />
+				<Button Style="{StaticResource SetupButton}" Content="撤回我的选择" HorizontalAlignment="Left" Margin="0,@@gap@@,0,0"
+						Command="{Binding [Cmd]}" CommandParameter="reset" ToolTip="@@tip@@" />
+			</StackPanel>]], { gap = ui_gap, tip = withdrawTip })
+
+	-- Step buttons: the lobby's arrow (custommatchresources.xaml, PreviousArrowButton / NextArrowButton) at row size.
+	local function step(key, base)
+		return fill([[
+		<Style x:Key="@@key@@" TargetType="Button" BasedOn="{StaticResource @@base@@}">
+			<Setter Property="Width" Value="@@size@@" />
+			<Setter Property="Height" Value="@@size@@" />
+			<Setter Property="VerticalAlignment" Value="Center" />
+		</Style>]], { key = key, base = base, size = ui_stepSize })
+	end
+
+	local resources = fill([[
+	<Grid.Resources>
+		<Style x:Key="SetupLabel" TargetType="TextBlock" BasedOn="{StaticResource SettingsLabelTextBlockStyle}">
+			<Setter Property="VerticalAlignment" Value="Center" />
+			<Setter Property="TextWrapping" Value="NoWrap" />
+			<Setter Property="TextTrimming" Value="CharacterEllipsis" />
+			<!-- A margin, not padding: the game draws a long label up to its control past the padding. -->
+			<Setter Property="Margin" Value="0,0,@@gap@@,0" />
+		</Style>
+		<Style x:Key="SetupSection" TargetType="TextBlock" BasedOn="{StaticResource AnvilSubtitleAltTextBlockStyle}">
+			<Setter Property="Foreground" Value="{DynamicResource AltWhiteForegroundBrush}" />
+		</Style>
+		<Style x:Key="SetupHead" TargetType="TextBlock" BasedOn="{StaticResource AnvilBaseTextBlockStyle}">
+			<Setter Property="Foreground" Value="{DynamicResource AltWhiteForegroundBrush}" />
+			<Setter Property="TextAlignment" Value="Right" />
+			<Setter Property="TextWrapping" Value="NoWrap" />
+			<Setter Property="VerticalAlignment" Value="Bottom" />
+		</Style>
+		<Style x:Key="SetupTipHead" TargetType="TextBlock" BasedOn="{StaticResource AnvilBaseTextBlockStyle}">
+			<Setter Property="TextWrapping" Value="Wrap" />
+			<Setter Property="Margin" Value="0,0,0,@@tipGap@@" />
+		</Style>
+		<Style x:Key="SetupTipName" TargetType="TextBlock" BasedOn="{StaticResource AnvilBaseTextBlockStyle}">
+			<Setter Property="TextWrapping" Value="Wrap" />
+			<Setter Property="Margin" Value="0,0,@@gap@@,0" />
+		</Style>
+		<Style x:Key="SetupTipBody" TargetType="TextBlock" BasedOn="{StaticResource HUDSelectionCardBodyTextStyle}">
+			<Setter Property="TextWrapping" Value="Wrap" />
+		</Style>
+		<DataTemplate x:Key="SetupTipText">
+			<TextBlock Text="{Binding}" Style="{StaticResource SetupTipBody}" />
+		</DataTemplate>
+		<!-- A structured tip (tipOf): its heading, then blocks; a block that has a name shows it in a column of its own. -->
+		<DataTemplate x:Key="SetupTipBlocks">
+			<StackPanel>
+				<TextBlock Text="{Binding [Head]}" Style="{StaticResource SetupTipHead}"
+						   Visibility="{Binding [HasHead], Converter={StaticResource BoolToVis}}" />
+				<ItemsControl ItemsSource="{Binding [Blocks]}">
+					<ItemsControl.ItemTemplate>
+						<DataTemplate>
+							<Grid Margin="0,0,0,@@tipGap@@">
+								<Grid.ColumnDefinitions>
+									<ColumnDefinition Width="Auto" />
+									<ColumnDefinition Width="*" />
+								</Grid.ColumnDefinitions>
+								<TextBlock Width="{Binding [NameWidth]}" Text="{Binding [Name]}" Style="{StaticResource SetupTipName}"
+										   Visibility="{Binding [IsItem], Converter={StaticResource BoolToVis}}" />
+								<TextBlock Grid.Column="1" Text="{Binding [Text]}" Style="{StaticResource SetupTipBody}" />
+							</Grid>
+						</DataTemplate>
+					</ItemsControl.ItemTemplate>
+				</ItemsControl>
+			</StackPanel>
+		</DataTemplate>
+		<Style x:Key="SetupNote" TargetType="TextBlock" BasedOn="{StaticResource AnvilBodyTextBlockStyle}">
+			<Setter Property="Foreground" Value="{DynamicResource AltWhiteForegroundBrush}" />
+			<Setter Property="TextWrapping" Value="Wrap" />
+		</Style>
+		<!-- The game's watermark box (WatermarkTextBoxStyle, its template as stock) with the hint in the grey of secondary
+		     text: in the text's own colour, as stock, an empty box reads as one already filled in. -->
+		<Style x:Key="SetupNameBox" TargetType="esControls:WatermarkTextBox" BasedOn="{StaticResource WatermarkTextBoxStyle}">
+			<Setter Property="Template">
+				<Setter.Value>
+					<ControlTemplate TargetType="esControls:WatermarkTextBox">
+						<Grid>
+							<Border x:Name="Border" Height="{TemplateBinding Height}" Background="{TemplateBinding Background}"
+									BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" Effect="{StaticResource DropShadowButtonStyle}" />
+							<Border x:Name="HighlightBorder" Height="{TemplateBinding Height}" BorderThickness="1" Visibility="Collapsed"
+									BorderBrush="{DynamicResource WatermarkTextEntryBorderHoveredBrush}" />
+							<Grid>
+								<Grid.ColumnDefinitions>
+									<ColumnDefinition />
+									<ColumnDefinition Width="30" />
+								</Grid.ColumnDefinitions>
+								<ScrollViewer x:Name="PART_ContentHost" Margin="10,0,0,0" VerticalAlignment="Center"
+											  HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Hidden" />
+								<TextBlock x:Name="Watermark" Margin="10,0,0,0" VerticalAlignment="Center" Style="{StaticResource SearchTextBlockStyle}"
+										   Foreground="{DynamicResource AltWhiteForegroundBrush}" Text="{TemplateBinding Watermark}"
+										   IsHitTestVisible="False" Visibility="Hidden" />
+							</Grid>
+						</Grid>
+						<ControlTemplate.Triggers>
+							<MultiTrigger>
+								<MultiTrigger.Conditions>
+									<Condition Property="Text" Value="" />
+									<Condition Property="IsFocused" Value="False" />
+								</MultiTrigger.Conditions>
+								<Setter TargetName="Watermark" Property="Visibility" Value="Visible" />
+							</MultiTrigger>
+							<Trigger Property="IsMouseOver" Value="True">
+								<Setter TargetName="HighlightBorder" Property="Visibility" Value="Visible" />
+							</Trigger>
+							<Trigger Property="IsFocused" Value="True">
+								<Setter Property="BorderBrush" Value="{DynamicResource WatermarkTextEntryBorderHoveredBrush}" />
+							</Trigger>
+						</ControlTemplate.Triggers>
+					</ControlTemplate>
+				</Setter.Value>
+			</Setter>
+		</Style>
+		<Style x:Key="SetupText" TargetType="TextBlock" BasedOn="{StaticResource AnvilBaseTextBlockStyle}">
+			<Setter Property="VerticalAlignment" Value="Center" />
+			<Setter Property="TextWrapping" Value="NoWrap" />
+			<Setter Property="TextTrimming" Value="CharacterEllipsis" />
+		</Style>
+		<Style x:Key="SetupCell" TargetType="TextBlock" BasedOn="{StaticResource AnvilBaseAltTextBlockStyle}">
+			<Setter Property="VerticalAlignment" Value="Center" />
+			<Setter Property="TextAlignment" Value="Right" />
+			<Setter Property="TextWrapping" Value="NoWrap" />
+		</Style>
+		<Style x:Key="SetupValue" TargetType="TextBlock" BasedOn="{StaticResource SetupCell}">@@valueTones@@
+		</Style>
+		<Style x:Key="SetupVotes" TargetType="TextBlock" BasedOn="{StaticResource SetupCell}">@@votesTones@@
+		</Style>
+		@@stepDown@@
+		@@stepUp@@
+		<Style x:Key="SetupButton" TargetType="Button" BasedOn="{StaticResource SecondarySmallRaisedTextButton}">
+			<Setter Property="VerticalAlignment" Value="Center" />
+		</Style>
+		<Style x:Key="SetupReset" TargetType="Button" BasedOn="{StaticResource RefreshButton}">
+			<Setter Property="Width" Value="@@resetSize@@" />
+			<Setter Property="Height" Value="@@resetSize@@" />
+			<Setter Property="Visibility" Value="Hidden" />
+			<Style.Triggers>
+				<DataTrigger Binding="{Binding [Mine]}" Value="True">
+					<Setter Property="Visibility" Value="Visible" />
+				</DataTrigger>
+			</Style.Triggers>
+		</Style>
+		<Style x:Key="SetupSlider" TargetType="Slider" BasedOn="{StaticResource SettingSlider}">
+			<!-- A focused slider is scrolled fully into sight, which nudged the tab as one was dragged. -->
+			<Setter Property="Focusable" Value="False" />
+			<Style.Triggers>
+				<Trigger Property="IsEnabled" Value="False">
+					<Setter Property="Opacity" Value="{DynamicResource DisabledOpacity}" />
+				</Trigger>
+			</Style.Triggers>
+		</Style>
+		<Style x:Key="SetupChoice" TargetType="ComboBox">
+			<Setter Property="OverridesDefaultStyle" Value="true" />
+			<Setter Property="Focusable" Value="False" />
+			<Setter Property="Height" Value="@@controlHeight@@" />
+			<Setter Property="ItemContainerStyle" Value="{StaticResource FrontEndComboBoxItem}" />
+			<Setter Property="ItemTemplate">
+				<Setter.Value>
+					<DataTemplate>
+						<TextBlock Text="{Binding [Text]}" VerticalAlignment="Center">
+							<TextBlock.Style>
+								<Style TargetType="TextBlock" BasedOn="{StaticResource ComboBoxListTextStyle}">
+									<Setter Property="Foreground" Value="{DynamicResource ComboBoxDefaultTextBrush}" />
+									<Style.Triggers>
+										<DataTrigger Binding="{Binding [Current]}" Value="True">
+											<Setter Property="Foreground" Value="{DynamicResource SecondaryTabPressedForegroundBrush}" />
+										</DataTrigger>
+									</Style.Triggers>
+								</Style>
+							</TextBlock.Style>
+						</TextBlock>
+					</DataTemplate>
+				</Setter.Value>
+			</Setter>
+			<Setter Property="Template">
+				<Setter.Value>
+					<ControlTemplate TargetType="ComboBox">
+						<Grid>
+							<ToggleButton x:Name="Toggle" ClickMode="Press" Focusable="False"
+										  Background="{DynamicResource ComboBoxDefaultBackgroundBrush}"
+										  IsChecked="{Binding Path=IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"
+										  Template="{StaticResource FrontEndComboBoxToggleButton}" />
+							<TextBlock x:Name="Shown" Margin="8,0,30,0" VerticalAlignment="Center" IsHitTestVisible="False"
+									   TextTrimming="CharacterEllipsis" Text="{Binding [Value]}">
+								<TextBlock.Style>
+									<Style TargetType="TextBlock" BasedOn="{StaticResource ComboBoxListTextStyle}">
+										<Setter Property="Foreground" Value="{DynamicResource ComboBoxDefaultTextBrush}" />@@shownTones@@
+									</Style>
+								</TextBlock.Style>
+							</TextBlock>
+							<Popup AllowsTransparency="True" Focusable="False" Placement="Bottom" IsOpen="{TemplateBinding IsDropDownOpen}">
+								<Grid MinWidth="{TemplateBinding ActualWidth}" MaxHeight="350">
+									<Border Background="{DynamicResource ComboBoxPopupBackgroundBrush}"
+											BorderBrush="{DynamicResource ComboBoxDefaultBorderBrush}" BorderThickness="1" />
+									<ScrollViewer Margin="1" Style="{StaticResource FrontEndScrollViewer}">
+										<StackPanel IsItemsHost="True" />
+									</ScrollViewer>
+								</Grid>
+							</Popup>
+						</Grid>
+						<ControlTemplate.Triggers>
+							<Trigger Property="IsEnabled" Value="False">
+								<Setter TargetName="Shown" Property="Opacity" Value="{DynamicResource DisabledOpacity}" />
+							</Trigger>
+						</ControlTemplate.Triggers>
+					</ControlTemplate>
+				</Setter.Value>
+			</Setter>
+		</Style>
+		<!-- A tab: a plain cell in the stats pages' tab edge (SecondaryTabRadioButtonTextStyle's brushes), the open one
+		     with its gold bar and caption. -->
+		<Style x:Key="SetupTabCaption" TargetType="TextBlock" BasedOn="{StaticResource AnvilBaseTextBlockStyle}">
+			<Setter Property="FontSize" Value="@@tabFont@@" />
+			<Setter Property="TextWrapping" Value="NoWrap" />
+			<Setter Property="VerticalAlignment" Value="Center" />
+			<Setter Property="HorizontalAlignment" Value="Center" />
+			<Setter Property="Margin" Value="@@tabPadding@@,0" />
+		</Style>
+		<Style x:Key="SetupTab" TargetType="Button">
+			<Setter Property="Height" Value="@@tabHeight@@" />
+			<Setter Property="MinWidth" Value="@@tabMinWidth@@" />
+			<Setter Property="Margin" Value="0,0,3,0" />
+			<Setter Property="Template">
+				<Setter.Value>
+					<ControlTemplate TargetType="Button">
+						<Border x:Name="Edge" Background="{DynamicResource SettingsListBoxItemBackerDefaultBrush}"
+								BorderBrush="{DynamicResource SecondaryTabDefaultBorderBrush}" BorderThickness="1">
+							<Grid Background="Transparent">
+								<Border x:Name="Bar" Width="4" HorizontalAlignment="Left" Background="{DynamicResource AnvilPrimeBrightBrush}"
+										Visibility="Collapsed" />
+								<TextBlock x:Name="Caption" Style="{StaticResource SetupTabCaption}" Text="{TemplateBinding Content}"
+										   Foreground="{DynamicResource SecondaryTabDefaultForegroundBrush}" />
+							</Grid>
+						</Border>
+						<ControlTemplate.Triggers>
+							<Trigger Property="IsMouseOver" Value="True">
+								<Setter TargetName="Edge" Property="BorderBrush" Value="{DynamicResource SecondaryTabHighlightBorderBrush}" />
+							</Trigger>
+							<DataTrigger Binding="{Binding [Selected]}" Value="True">
+								<Setter TargetName="Bar" Property="Visibility" Value="Visible" />
+								<Setter TargetName="Caption" Property="Foreground" Value="{DynamicResource SecondaryTabPressedForegroundBrush}" />
+							</DataTrigger>
+						</ControlTemplate.Triggers>
+					</ControlTemplate>
+				</Setter.Value>
+			</Setter>
+		</Style>
+		<!-- The AI version switch: the sub radio button's cells (SubRadioButtonStyle's brushes). Each reads as a choice,
+		     a pointer over one only brightens its edge, and the open one is black with a gold edge and caption. -->
+		<Style x:Key="SetupSubTab" TargetType="Button">
+			<Setter Property="Height" Value="@@subTabHeight@@" />
+			<Setter Property="Width" Value="@@subTabWidth@@" />
+			<Setter Property="Margin" Value="0,0,4,0" />
+			<Setter Property="Template">
+				<Setter.Value>
+					<ControlTemplate TargetType="Button">
+						<Grid Background="{DynamicResource SubRadioButtonBackgroundDefaultBrush}">
+							<Border x:Name="Lit" Background="{DynamicResource SubRadioButtonBackgroundHighlightBrush}"
+									BorderBrush="{DynamicResource SubRadioButtonBorderHighlightBrush}" BorderThickness="1" Visibility="Collapsed" />
+							<Border x:Name="Hover" BorderBrush="{DynamicResource SecondaryTabHighlightBorderBrush}" BorderThickness="1" Visibility="Collapsed" />
+							<TextBlock x:Name="Caption" Style="{StaticResource SetupTabCaption}" FontSize="@@subTabFont@@" Margin="0"
+									   Text="{TemplateBinding Content}" Foreground="{DynamicResource SecondaryTabDefaultForegroundBrush}" />
+						</Grid>
+						<ControlTemplate.Triggers>
+							<Trigger Property="IsMouseOver" Value="True">
+								<Setter TargetName="Hover" Property="Visibility" Value="Visible" />
+							</Trigger>
+							<DataTrigger Binding="{Binding [Selected]}" Value="True">
+								<Setter TargetName="Lit" Property="Visibility" Value="Visible" />
+								<Setter TargetName="Hover" Property="Visibility" Value="Collapsed" />
+								<Setter TargetName="Caption" Property="Foreground" Value="{DynamicResource SubRadioButtonForegroundHighlightBrush}" />
+							</DataTrigger>
+						</ControlTemplate.Triggers>
+					</ControlTemplate>
+				</Setter.Value>
+			</Setter>
+		</Style>
+		<!-- Every tooltip: the HUD's own tooltip frame (StaticTooltipStyle, as the unit stats panel's), a white heading
+		     and names over grey text. A plain text tooltip takes it implicitly; a structured one (tipBlocks) names it. -->
+		<Style x:Key="SetupTip" TargetType="ToolTip">
+			<Setter Property="OverridesDefaultStyle" Value="True" />
+			<Setter Property="HasDropShadow" Value="False" />
+			<Setter Property="MaxWidth" Value="@@tipWidth@@" />
+			<Setter Property="Template">
+				<Setter.Value>
+					<ControlTemplate TargetType="ToolTip">
+						<ContentControl Style="{StaticResource StaticTooltipStyle}" Padding="@@tipPadding@@" HorizontalAlignment="Left">
+							<ContentPresenter Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}" />
+						</ContentControl>
+					</ControlTemplate>
+				</Setter.Value>
+			</Setter>
+			<Style.Triggers>
+				<Trigger Property="Content" Value="{x:Null}">
+					<Setter Property="Visibility" Value="Collapsed" />
+				</Trigger>
+				<DataTrigger Binding="{Binding Content[Wide], RelativeSource={RelativeSource Self}}" Value="True">
+					<Setter Property="MaxWidth" Value="@@tipWide@@" />
+				</DataTrigger>
+			</Style.Triggers>
+		</Style>
+		<Style TargetType="ToolTip" BasedOn="{StaticResource SetupTip}">
+			<Setter Property="ContentTemplate" Value="{StaticResource SetupTipText}" />
+		</Style>
+		<Style x:Key="SetupPlain" TargetType="Button">
+			<Setter Property="Template">
+				<Setter.Value>
+					<ControlTemplate TargetType="Button">
+						<Border Background="Transparent">
+							<ContentPresenter />
+						</Border>
+					</ControlTemplate>
+				</Setter.Value>
+			</Setter>
+		</Style>
+		<!-- A player button says which side the command panel docks to, which scar cannot read: the
+		     camera then shows the base beside the panel on either side. -->
+		<Style x:Key="SetupFocus" TargetType="Button" BasedOn="{StaticResource SetupPlain}">
+			<Setter Property="CommandParameter" Value="{Binding [Focus]}" />
+			<!-- A pointer over a name lights it faintly (the tabs' hover white, mostly see-through): it can be clicked. -->
+			<Setter Property="Template">
+				<Setter.Value>
+					<ControlTemplate TargetType="Button">
+						<Grid Background="Transparent">
+							<ContentPresenter />
+							<Border x:Name="Lit" Background="{DynamicResource SecondaryTabHighlightBorderBrush}" Opacity="@@nameHover@@"
+									IsHitTestVisible="False" Visibility="Collapsed" />
+						</Grid>
+						<ControlTemplate.Triggers>
+							<Trigger Property="IsMouseOver" Value="True">
+								<Setter TargetName="Lit" Property="Visibility" Value="Visible" />
+							</Trigger>
+						</ControlTemplate.Triggers>
+					</ControlTemplate>
+				</Setter.Value>
+			</Setter>
+			<Style.Triggers>
+				<DataTrigger Binding="{Binding LayoutCommandPanelDockPosition, @@hud@@}" Value="{x:Static Dock.Left}">
+					<Setter Property="CommandParameter" Value="{Binding [FocusL]}" />
+				</DataTrigger>
+			</Style.Triggers>
+		</Style>
+		<DataTemplate x:Key="SetupCountdown">
+			<ContentControl Template="{StaticResource ModalBackgroundTexturedStyle}">
+				<StackPanel Margin="40,@@inset@@,40,@@inset@@" HorizontalAlignment="Center">
+					<TextBlock Text="距离开局" HorizontalAlignment="Center" Style="{StaticResource AnvilTitleTextBlockStyle}" />
+					<TextBlock Text="{Binding [Countdown]}" HorizontalAlignment="Center" Style="{StaticResource AnvilHeaderTextBlockStyle}" />
+					<TextBlock Text="{Binding [CountNote]}" HorizontalAlignment="Center" TextAlignment="Center" MaxWidth="560"
+							   Style="{StaticResource SetupNote}" />
+					<StackPanel Margin="0,@@inset@@,0,0" MaxWidth="560" Visibility="{Binding [HasDisputes], Converter={StaticResource BoolToVis}}">
+						<TextBlock Text="存在分歧的设置（点击任意项进行修改）：" Style="{StaticResource AnvilBaseTextBlockStyle}" Margin="0,0,0,4" />
+						<ItemsControl ItemsSource="{Binding [Disputes]}">
+							<ItemsControl.ItemTemplate>
+								<DataTemplate>
+									<Button Style="{StaticResource SetupPlain}" Command="{Binding [Cmd]}" CommandParameter="{Binding [Param]}"
+											ToolTip="打开此项设置" HorizontalAlignment="Left" Margin="0,2,0,0">
+										<TextBlock Text="{Binding [Text]}" Foreground="{DynamicResource AnvilPrimeBrightBrush}" TextWrapping="Wrap"
+												   Background="Transparent" Style="{StaticResource AnvilBaseTextBlockStyle}" />
+									</Button>
+								</DataTemplate>
+							</ItemsControl.ItemTemplate>
+						</ItemsControl>
+					</StackPanel>
+					@@clash@@
+					<Button Style="{StaticResource SetupButton}" Content="取消" HorizontalAlignment="Center" Margin="0,@@inset@@,0,0"
+							Command="{Binding [Cmd]}" CommandParameter="ready" ToolTip="返回对局设置"
+							Visibility="{Binding [CanCancel], Converter={StaticResource BoolToVis}}" />
+				</StackPanel>
+			</ContentControl>
+		</DataTemplate>
+		<DataTemplate x:Key="SetupRow">@@row@@
+		</DataTemplate>
+		<DataTemplate x:Key="SetupWideRow">@@wideRow@@
+		</DataTemplate>
+	</Grid.Resources>]], {
+		valueTones = toneTriggers('ValueTone'), votesTones = toneTriggers('VotesTone'), shownTones = toneTriggers('ValueTone'), gap = ui_gap,
+		stepDown = step('SetupStepDown', 'PreviousArrowButton'), stepUp = step('SetupStepUp', 'NextArrowButton'),
+		resetSize = ui_resetSize, controlHeight = ui_controlHeight, tabHeight = ui_tabHeight, tabMinWidth = ui_tabMinWidth, tabPadding = ui_tabPadding,
+		subTabHeight = ui_subTabHeight, subTabWidth = ui_subTabWidth, tabFont = ui_tabFont, subTabFont = ui_subTabFont,
+		nameHover = ui_nameHover, tipWidth = ui_tipWidth, tipWide = ui_tipWide, tipPadding = ui_tipPadding, tipGap = ui_tipGap, hud = AAI_HUDModelSource, inset = ui_inset, clash = clashXaml,
+		row = rowTemplate(tostring(ui_labelWidth), '*', ui_readoutWidth, 'Auto'),
+		wideRow = rowTemplate('*', tostring(ui_wideControlWidth), ui_wideReadoutWidth, tostring(ui_shortChoiceWidth)),
+	})
+
+	local playersTab = cardsTab('Players', 'Show_players')
+
+	-- The bonus table's columns: a player's name, then a cell per bonus, ending where the setting rows' controls do;
+	-- and the cells' panel, one row of equal cells.
+	local bonusGrid = fill([[
+								<Grid.ColumnDefinitions>
+									<ColumnDefinition Width="*" />
+									<ColumnDefinition Width="@@cells@@" />
+									<ColumnDefinition Width="Auto" />
+								</Grid.ColumnDefinitions>]], { cells = ui_bonusCellWidth * #bonusColumns })
+	local cellsInRow = fill([[
+									<ItemsControl.ItemsPanel>
+										<ItemsPanelTemplate>
+											<UniformGrid Rows="1" />
+										</ItemsPanelTemplate>
+									</ItemsControl.ItemsPanel>]], {})
+	local teamsTab = fill([[
+				<ScrollViewer Style="{StaticResource FrontEndScrollViewer}" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+							  Visibility="{Binding [Show_teams], Converter={StaticResource BoolToVis}}">
+					<StackPanel>
+						<TextBlock Style="{StaticResource SetupNote}" Margin="0,0,0,@@gap@@"
+								   Text="加成来源为各 AI 自身难度，或此处设定的自定义数值；由各队“AI 加成强度”缩放：100% 为满额，0% 为无加成（等同真人玩家经济），200% 为双倍。" />
+						<TextBlock Text="AI 加成" Style="{StaticResource SetupSection}" Margin="0,0,0,@@gap@@" />
+						<ItemsControl ItemsSource="{Binding [Bonus]}" ItemTemplate="{StaticResource SetupWideRow}" />
+						<ItemsControl ItemsSource="{Binding [BonusCustom]}" ItemTemplate="{StaticResource SetupRow}" Margin="0,0,-@@gap@@,0">
+							<ItemsControl.ItemsPanel>
+								<ItemsPanelTemplate>
+									<UniformGrid Columns="2" />
+								</ItemsPanelTemplate>
+							</ItemsControl.ItemsPanel>
+							<ItemsControl.ItemContainerStyle>
+								<Style TargetType="ContentPresenter">
+									<Setter Property="Margin" Value="0,0,@@gap@@,0" />
+								</Style>
+							</ItemsControl.ItemContainerStyle>
+						</ItemsControl>
+						<ItemsControl ItemsSource="{Binding [Teams]}">
+							<ItemsControl.ItemTemplate>
+								<DataTemplate>
+									<StackPanel Margin="0,@@inset@@,0,0">
+										<TextBlock Text="{Binding [Title]}" Style="{StaticResource SetupSection}" Margin="0,0,0,@@gap@@" />
+										<ContentControl Content="{Binding [Row]}" ContentTemplate="{StaticResource SetupWideRow}" />
+										<TextBlock Text="此队伍中没有 AI 玩家。" Style="{StaticResource SetupNote}" Margin="@@gap@@,0,0,0"
+												   Visibility="{Binding [NoAI], Converter={StaticResource BoolToVis}}" />
+										<Grid Margin="@@gap@@,@@gap@@,@@trailInset@@,4" Visibility="{Binding [NoAI], Converter={StaticResource InvBoolToVis}}">@@columns@@
+											<TextBlock Text="AI 玩家" Style="{StaticResource SetupHead}" TextAlignment="Left" />
+											<ItemsControl Grid.Column="1" ItemsSource="{Binding [Heads]}">@@cellsPanel@@
+												<ItemsControl.ItemTemplate>
+													<DataTemplate>
+														<TextBlock Text="{Binding [Text]}" ToolTip="{Binding [Tip]}" Background="Transparent" Style="{StaticResource SetupHead}" />
+													</DataTemplate>
+												</ItemsControl.ItemTemplate>
+											</ItemsControl>@@spacer@@
+										</Grid>
+										<ItemsControl ItemsSource="{Binding [Rows]}">
+											<ItemsControl.ItemTemplate>
+												<DataTemplate>
+													<Border x:Name="BonusRow" Height="@@tallRow@@" Margin="0,0,0,@@rowGap@@" BorderThickness="1"
+															Background="{DynamicResource SettingsListBoxItemBackerDefaultBrush}" BorderBrush="{DynamicResource TeamSlotDefaultBorderBrush}">
+														<Grid Margin="@@gap@@,0,@@trailInset@@,0">@@columns@@
+															<!-- Out to the row's edge and its full height, so the hover lights the cell, not a box round the
+															     words; the row's inset moves onto the name. -->
+															<Button Style="{StaticResource SetupFocus}" Command="{Binding [Cmd]}" Margin="-@@gap@@,0,0,0">
+																<StackPanel Background="Transparent" Margin="@@gap@@,0,@@gap@@,0" VerticalAlignment="Center">
+																	<TextBlock Text="{Binding [Name]}" Foreground="{Binding [Color]}" Style="{StaticResource SetupText}" />
+																	<TextBlock Text="{Binding [Detail]}" Style="{StaticResource SetupNote}" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" />
+																</StackPanel>
+															</Button>
+															<ItemsControl Grid.Column="1" ItemsSource="{Binding [Cells]}" VerticalAlignment="Center">@@cellsPanel@@
+																<ItemsControl.ItemTemplate>
+																	<DataTemplate>
+																		<TextBlock Text="{Binding [Text]}" Style="{StaticResource SetupCell}" />
+																	</DataTemplate>
+																</ItemsControl.ItemTemplate>
+															</ItemsControl>@@spacer@@
+														</Grid>
+													</Border>
+													<DataTemplate.Triggers>
+														<DataTrigger Binding="{Binding [Focused]}" Value="True">
+															<Setter TargetName="BonusRow" Property="BorderBrush" Value="{DynamicResource TeamSlotHighlightBorderBrush}" />
+														</DataTrigger>
+													</DataTemplate.Triggers>
+												</DataTemplate>
+											</ItemsControl.ItemTemplate>
+										</ItemsControl>
+									</StackPanel>
+								</DataTemplate>
+							</ItemsControl.ItemTemplate>
+						</ItemsControl>
+					</StackPanel>
+				</ScrollViewer>]], {
+		gap = ui_gap, inset = ui_inset, rowGap = ui_rowGap, tallRow = ui_tallRowHeight, columns = bonusGrid,
+		cellsPanel = cellsInRow, trailInset = ui_trailInset, spacer = trailSpacer(2),
+	})
+
+	-- The help tables: a label, then a cell per difficulty; a split cell holds the chance to react and the delay.
+	local helpGrid = fill([[
+								<Grid.ColumnDefinitions>
+									<ColumnDefinition Width="*" />
+									<ColumnDefinition Width="@@cells@@" />
+									<ColumnDefinition Width="Auto" />
+								</Grid.ColumnDefinitions>]], { cells = ui_helpCellWidth * #AAI_SetupDefs.DifficultyItems })
+	local difficultiesTab = fill([[
+				<Grid Visibility="{Binding [Show_difficulties], Converter={StaticResource BoolToVis}}">
+					<Grid.RowDefinitions>
+						<RowDefinition Height="Auto" />
+						<RowDefinition Height="*" />
+					</Grid.RowDefinitions>
+					<ItemsControl ItemsSource="{Binding [HelpKinds]}" Margin="0,0,0,@@gap@@">
+						<ItemsControl.ItemsPanel>
+							<ItemsPanelTemplate>
+								<StackPanel Orientation="Horizontal" />
+							</ItemsPanelTemplate>
+						</ItemsControl.ItemsPanel>
+						<ItemsControl.ItemTemplate>
+							<DataTemplate>
+								<Button Style="{StaticResource SetupSubTab}" Content="{Binding [Title]}" Command="{Binding [Cmd]}" CommandParameter="{Binding [Param]}" />
+							</DataTemplate>
+						</ItemsControl.ItemTemplate>
+					</ItemsControl>
+					<ScrollViewer Grid.Row="1" Style="{StaticResource FrontEndScrollViewer}" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+						<StackPanel>
+							<TextBlock Text="{Binding [HelpIntro]}" Style="{StaticResource SetupNote}" />
+							<ItemsControl ItemsSource="{Binding [Difficulties]}">
+								<ItemsControl.ItemTemplate>
+									<DataTemplate>
+										<StackPanel Margin="0,@@inset@@,0,0">
+											<TextBlock Text="{Binding [Title]}" Style="{StaticResource SetupSection}" Margin="0,0,0,4" />
+											<TextBlock Text="{Binding [Note]}" Style="{StaticResource SetupNote}" Margin="0,0,0,4"
+													   Visibility="{Binding [HasNote], Converter={StaticResource BoolToVis}}" />
+											<Grid Margin="@@gap@@,4,@@trailInset@@,4">@@columns@@
+												<ItemsControl Grid.Column="1" ItemsSource="{Binding [Heads]}">@@cellsPanel@@
+													<ItemsControl.ItemTemplate>
+														<DataTemplate>
+															<TextBlock Text="{Binding [Text]}" Style="{StaticResource SetupHead}" />
+														</DataTemplate>
+													</ItemsControl.ItemTemplate>
+												</ItemsControl>@@spacer@@
+											</Grid>
+											<Grid Margin="@@gap@@,0,@@trailInset@@,4" Visibility="{Binding [Split], Converter={StaticResource BoolToVis}}">@@columns@@
+												<ItemsControl Grid.Column="1" ItemsSource="{Binding [SubHeads]}">@@cellsPanel@@
+													<ItemsControl.ItemTemplate>
+														<DataTemplate>
+															<StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+																<TextBlock Width="@@cellA@@" Text="{Binding [A]}" Style="{StaticResource SetupHead}" />
+																<TextBlock Width="@@cellB@@" Text="{Binding [B]}" Style="{StaticResource SetupHead}" />
+															</StackPanel>
+														</DataTemplate>
+													</ItemsControl.ItemTemplate>
+												</ItemsControl>@@spacer@@
+											</Grid>
+											<ItemsControl ItemsSource="{Binding [Rows]}">
+												<ItemsControl.ItemTemplate>
+													<DataTemplate>
+														<Border Height="@@tableRow@@" Margin="0,0,0,@@rowGap@@" Background="{DynamicResource SettingsListBoxItemBackerDefaultBrush}"@@tips@@>
+															<Border.ToolTip>
+																@@helpTip@@
+															</Border.ToolTip>
+															<Grid Margin="@@gap@@,0,@@trailInset@@,0">@@columns@@
+																<TextBlock Text="{Binding [Label]}" Style="{StaticResource SetupLabel}" />
+																<ItemsControl Grid.Column="1" ItemsSource="{Binding [Cells]}" VerticalAlignment="Center">@@cellsPanel@@
+																	<ItemsControl.ItemTemplate>
+																		<DataTemplate>
+																			<Grid>
+																				<TextBlock Text="{Binding [Full]}" Style="{StaticResource SetupCell}"
+																						   Visibility="{Binding [IsFull], Converter={StaticResource BoolToVis}}" />
+																				<StackPanel Orientation="Horizontal" HorizontalAlignment="Right"
+																							Visibility="{Binding [IsFull], Converter={StaticResource InvBoolToVis}}">
+																					<TextBlock Width="@@cellA@@" Text="{Binding [A]}" Style="{StaticResource SetupCell}" />
+																					<TextBlock Width="@@cellB@@" Text="{Binding [B]}" Style="{StaticResource SetupCell}" />
+																				</StackPanel>
+																			</Grid>
+																		</DataTemplate>
+																	</ItemsControl.ItemTemplate>
+																</ItemsControl>@@spacer@@
+															</Grid>
+														</Border>
+													</DataTemplate>
+												</ItemsControl.ItemTemplate>
+											</ItemsControl>
+										</StackPanel>
+									</DataTemplate>
+								</ItemsControl.ItemTemplate>
+							</ItemsControl>
+						</StackPanel>
+					</ScrollViewer>
+				</Grid>]], {
+		gap = ui_gap, inset = ui_inset, rowGap = ui_rowGap, tableRow = ui_tableRowHeight, columns = helpGrid,
+		cellsPanel = cellsInRow, cellA = ui_helpCellAWidth, cellB = ui_helpCellBWidth, trailInset = ui_trailInset,
+		spacer = trailSpacer(2), tips = tipTimes, helpTip = tipBlocks('HelpTip'),
+	})
+
+	local handicapsTab = cardsTab('Handicaps', 'Show_handicaps',
+		'针对单个玩家（含 AI）的优劣势调整：涵盖资源收入、开局初始资源占比与额外人口上限，在大厅设置与 AI 加成基础上叠加。',
+		true)
+
+	local lobbyTab = fill([[
+				<ScrollViewer Style="{StaticResource FrontEndScrollViewer}" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+							  Visibility="{Binding [Show_lobby], Converter={StaticResource BoolToVis}}">
+					<StackPanel>
+						<TextBlock Style="{StaticResource SetupNote}"
+								   Text="大厅设置，对局开始前仍可修改；显示为金色的数值表示与大厅原始设置不同。" />
+						<ItemsControl ItemsSource="{Binding [Lobby]}" Margin="0,@@sectionGap@@,0,0">
+							<ItemsControl.ItemTemplate>
+								<DataTemplate>
+									<StackPanel Margin="0,0,0,@@inset@@">
+										<TextBlock Text="{Binding [Title]}" Style="{StaticResource SetupSection}" Margin="0,0,0,@@gap@@" />
+										<ItemsControl ItemsSource="{Binding [Rows]}" ItemTemplate="{StaticResource SetupWideRow}" />
+									</StackPanel>
+								</DataTemplate>
+							</ItemsControl.ItemTemplate>
+						</ItemsControl>
+					</StackPanel>
+				</ScrollViewer>]], { gap = ui_gap, inset = ui_inset, sectionGap = ui_gap })
+
+	local presetsTab = fill([[
+				<ScrollViewer Style="{StaticResource FrontEndScrollViewer}" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+							  Visibility="{Binding [Show_presets], Converter={StaticResource BoolToVis}}">
+					<StackPanel>
+						<TextBlock Text="保存当前设置" Style="{StaticResource SetupSection}" Margin="0,0,0,@@gap@@" />
+						<Border Height="@@tallRow@@" Background="{DynamicResource SettingsListBoxItemBackerDefaultBrush}">
+							<Grid Margin="@@gap@@,0,@@trailInset@@,0">
+								<Grid.ColumnDefinitions>
+									<ColumnDefinition Width="*" />
+									<ColumnDefinition Width="Auto" />
+									<ColumnDefinition Width="Auto" />
+								</Grid.ColumnDefinitions>
+								<!-- Its hint goes once it is clicked in or typed in. -->
+								<esControls:WatermarkTextBox x:Name="PresetName" Style="{StaticResource SetupNameBox}" Watermark="Preset name"
+															 Text="" MaxLength="32" Height="@@controlHeight@@" VerticalAlignment="Center"
+															 CaretBrush="{DynamicResource HUDTitleBrush}" ToolTip="{Binding [Presets][NameHint]}" />
+								<Button Grid.Column="1" Style="{StaticResource SetupButton}" Content="Save"  Width="@@deleteWidth@@" Margin="@@gap@@,0,0,0"
+										Command="{Binding [SaveCmd]}" CommandParameter="{Binding Text, ElementName=PresetName}"
+										ToolTip="将当前相对于大厅的改动保存为此预设" />@@spacer2@@
+							</Grid>
+						</Border>
+						<TextBlock Style="{StaticResource SetupNote}" Margin="@@gap@@,@@gap@@,@@gap@@,0"
+								   Text="预设仅记录与当前大厅不同的设置；在其他大厅加载时，仅修改那些差异项，且仅在目标大厅数值不同时生效。" />
+						<TextBlock Text="已保存的预设" Style="{StaticResource SetupSection}" Margin="0,@@inset@@,0,@@gap@@" />
+						<TextBlock Text="尚无已保存的内容。" Style="{StaticResource SetupNote}" Margin="@@gap@@,0,0,@@gap@@"
+								   Visibility="{Binding [Presets][Empty], Converter={StaticResource BoolToVis}}" />
+						<ItemsControl ItemsSource="{Binding [Presets][List]}">
+							<ItemsControl.ItemTemplate>
+								<DataTemplate>
+									<Border Height="@@tallRow@@" Margin="0,0,0,@@rowGap@@" Background="{DynamicResource SettingsListBoxItemBackerDefaultBrush}">
+										<Grid Margin="@@gap@@,0,@@trailInset@@,0">
+											<Grid.ColumnDefinitions>
+												<ColumnDefinition Width="*" />
+												<ColumnDefinition Width="Auto" />
+												<ColumnDefinition Width="Auto" />
+												<ColumnDefinition Width="Auto" />
+												<ColumnDefinition Width="Auto" />
+											</Grid.ColumnDefinitions>
+											<StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+												<TextBlock Text="{Binding [Name]}" MaxWidth="@@nameWidth@@" Style="{StaticResource SetupText}" />
+												<TextBlock Text="启动预设" Margin="@@gap@@,0,0,0" Foreground="{DynamicResource AnvilPrimeBrightBrush}"
+														   Style="{StaticResource SetupText}" Visibility="{Binding [IsAuto], Converter={StaticResource BoolToVis}}" />
+											</StackPanel>
+											<Button Grid.Column="1" Style="{StaticResource SetupButton}" Content="加载" Width="@@loadWidth@@" Margin="@@buttonGap@@,0,0,0"
+													Command="{Binding [Cmd]}" CommandParameter="{Binding [Load]}" IsEnabled="{Binding [CanLoad]}"
+													ToolTip="撤回你的全部选择，并改为采用此预设的设置" />
+											<Button Grid.Column="2" Style="{StaticResource SetupButton}" Content="{Binding [AutoLabel]}" Width="@@autoWidth@@" Margin="@@buttonGap@@,0,0,0"
+													Command="{Binding [Cmd]}" CommandParameter="{Binding [Auto]}" ToolTip="{Binding [AutoTip]}" />
+											<Button Grid.Column="3" Style="{StaticResource SetupButton}" Content="{Binding [DeleteLabel]}" Width="@@deleteWidth@@" Margin="@@buttonGap@@,0,0,0"
+													Command="{Binding [Cmd]}" CommandParameter="{Binding [Delete]}" ToolTip="{Binding [DeleteTip]}" />@@spacer4@@
+										</Grid>
+									</Border>
+								</DataTemplate>
+							</ItemsControl.ItemTemplate>
+						</ItemsControl>
+						<ContentControl Content="{Binding [Presets][AutoRow]}" ContentTemplate="{StaticResource SetupWideRow}" Margin="0,@@inset@@,0,0" />
+						<TextBlock Text="{Binding [Presets][LobbyNote]}" Style="{StaticResource SetupNote}" Margin="@@gap@@,0,@@gap@@,@@gap@@" />
+						<TextBlock Text="{Binding [Presets][Location]}" Style="{StaticResource SetupNote}" Margin="@@gap@@,0,@@gap@@,@@gap@@" />
+						<TextBlock Style="{StaticResource SetupNote}" Margin="@@gap@@,0,@@gap@@,0"
+								   Text="预设按相对你的身份（你、友方/敌方真人、友方/敌方 AI）及大厅顺序记录玩家，因此无论出生点如何，都能适配相同阵容结构的对局。" />
+					</StackPanel>
+				</ScrollViewer>]], {
+		gap = ui_gap, inset = ui_inset, rowGap = ui_rowGap, tallRow = ui_tallRowHeight, trailInset = ui_trailInset,
+		controlHeight = ui_controlHeight, nameWidth = ui_presetNameWidth, buttonGap = ui_buttonGap,
+		spacer2 = trailSpacer(2), spacer4 = trailSpacer(4),
+		loadWidth = ui_loadWidth, autoWidth = ui_autoWidth, deleteWidth = ui_deleteWidth,
+	})
+
+	local footer = fill([[
+			<Grid Grid.Row="3" Margin="0,@@inset@@,0,0">
+				<Grid.ColumnDefinitions>
+					<ColumnDefinition Width="*" />
+					<ColumnDefinition Width="Auto" />
+				</Grid.ColumnDefinitions>
+				<StackPanel Grid.Column="0" VerticalAlignment="Center">
+					<ItemsControl ItemsSource="{Binding [Footer][People]}" Visibility="{Binding [Footer][ShowPeople], Converter={StaticResource BoolToVis}}">
+						<ItemsControl.ItemsPanel>
+							<ItemsPanelTemplate>
+								<WrapPanel Orientation="Horizontal" />
+							</ItemsPanelTemplate>
+						</ItemsControl.ItemsPanel>
+						<ItemsControl.ItemTemplate>
+							<DataTemplate>
+								<Button Style="{StaticResource SetupFocus}" Command="{Binding [Cmd]}" Margin="0,0,@@inset@@,2">
+									<StackPanel Orientation="Horizontal" Background="Transparent">
+										<TextBlock Text="{Binding [Name]}" Foreground="{Binding [Color]}" Style="{StaticResource SetupText}" Margin="0,0,6,0" />
+										<Image Width="@@checkSmall@@" Height="@@checkSmall@@" Source="{StaticResource CheckMarkIcon}" VerticalAlignment="Center"
+											   Visibility="{Binding [IsReady], Converter={StaticResource BoolToVis}}" />
+										<TextBlock Text="{Binding [State]}" Style="{StaticResource SetupNote}" VerticalAlignment="Center"
+												   Visibility="{Binding [IsReady], Converter={StaticResource InvBoolToVis}}" />
+									</StackPanel>
+								</Button>
+							</DataTemplate>
+						</ItemsControl.ItemTemplate>
+					</ItemsControl>
+					<TextBlock Text="{Binding [Footer][Status]}" Style="{StaticResource SetupNote}" />
+				</StackPanel>
+				<StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+					<Button Style="{StaticResource SecondaryRaisedTextButton}" Content="{Binding [Footer][ResetLabel]}" ToolTip="{Binding [Footer][ResetTip]}"
+							Margin="0,0,@@buttonStack@@,0" Command="{Binding [Cmd]}" CommandParameter="reset"
+							Visibility="{Binding [Footer][CanReset], Converter={StaticResource BoolToVis}}" />
+					<Button Style="{StaticResource PrimaryRaisedTextButton}" Content="{Binding [Footer][ReadyLabel]}"
+							Command="{Binding [Cmd]}" CommandParameter="ready"
+							Visibility="{Binding [Footer][CanReady], Converter={StaticResource BoolToVis}}" />
+				</StackPanel>
+			</Grid>]], { inset = ui_inset, checkSmall = ui_checkSmall, buttonStack = ui_buttonStack })
+
+	local tabItems = [[
+					<ItemsControl.ItemsPanel>
+						<ItemsPanelTemplate>
+							<StackPanel Orientation="Horizontal" />
+						</ItemsPanelTemplate>
+					</ItemsControl.ItemsPanel>
+					<ItemsControl.ItemTemplate>
+						<DataTemplate>
+							<Button Style="{StaticResource SetupTab}" Content="{Binding [Title]}"
+									Command="{Binding [Cmd]}" CommandParameter="{Binding [Param]}" />
+						</DataTemplate>
+					</ItemsControl.ItemTemplate>]]
+	-- Extra room under the caster headers, unless the chat already took the panel lower; and over
+	-- the replay's playback bar, less when its expander has collapsed it to one row.
+	local casterTop = ui_casterHeaderHeight + ui_chatGap
+	local clearCaster = fill([[<Grid.Style>
+		<Style TargetType="{x:Type Grid}">
+			<Style.Triggers>
+				<DataTrigger Binding="{Binding Caster.IsCasterEnabled, @@hud@@}" Value="True">
+					<Setter Property="Margin" Value="0,@@top@@,0,0" />
+				</DataTrigger>
+				<MultiDataTrigger>
+					<MultiDataTrigger.Conditions>
+						<Condition Binding="{Binding Caster.IsCasterEnabled, @@hud@@}" Value="True" />
+						<Condition Binding="{Binding GUCPosition, @@hud@@}" Value="{x:Static hudModel:GUCPositionEnum.BottomLeft}" />
+					</MultiDataTrigger.Conditions>
+					<Setter Property="Margin" Value="0,0,0,0" />
+				</MultiDataTrigger>
+			</Style.Triggers>
+		</Style>
+	</Grid.Style>]], { hud = AAI_HUDModelSource, top = casterTop - ui_panelMarginTop })
+	local clearReplay = fill([[<Grid.Style>
+		<Style TargetType="{x:Type Grid}">
+			<Style.Triggers>
+				<DataTrigger Binding="{Binding IsLiveOrRecordedReplay, @@hud@@}" Value="True">
+					<Setter Property="Margin" Value="0,0,0,@@bar@@" />
+				</DataTrigger>
+				<MultiDataTrigger>
+					<MultiDataTrigger.Conditions>
+						<Condition Binding="{Binding IsLiveOrRecordedReplay, @@hud@@}" Value="True" />
+						<Condition Binding="{Binding Replay.IsMinimized, @@hud@@}" Value="True" />
+					</MultiDataTrigger.Conditions>
+					<Setter Property="Margin" Value="0,0,0,@@collapsed@@" />
+				</MultiDataTrigger>
+			</Style.Triggers>
+		</Style>
+	</Grid.Style>]], {
+		hud = AAI_HUDModelSource, bar = ui_replayBarHeight + ui_chatGap - ui_panelMarginBottom,
+		collapsed = ui_replayBarCollapsed + ui_chatGap - ui_panelMarginBottom,
+	})
+
+	-- The list of changes, in the chat spot the chat is not in: by default at the top of the command
+	-- panel's side; with the unit control at the bottom left (the chat then on top) at the bottom,
+	-- beside the panel. Docked left, both are mirrored.
+	local summaryXaml = fill([[
+	<ContentControl Template="{StaticResource ModalBackgroundTexturedStyle}"
+					Visibility="{Binding [ShowChanges], Converter={StaticResource BoolToVis}}">
+		<ContentControl.Style>
+			<Style TargetType="{x:Type ContentControl}">
+				<Setter Property="Width" Value="@@panelWidth@@" />
+				<Setter Property="Height" Value="@@chatHeight@@" />
+				<Setter Property="HorizontalAlignment" Value="Right" />
+				<Setter Property="VerticalAlignment" Value="Top" />
+				<Setter Property="Margin" Value="0,@@chatTop@@,@@side@@,0" />
+				<Style.Triggers>
+					<DataTrigger Binding="{Binding GUCPosition, @@hud@@}" Value="{x:Static hudModel:GUCPositionEnum.BottomLeft}">
+						<Setter Property="Width" Value="@@listWidth@@" />
+						<Setter Property="Height" Value="@@listHeight@@" />
+						<Setter Property="VerticalAlignment" Value="Bottom" />
+						<Setter Property="Margin" Value="0,0,@@beside@@,@@bottom@@" />
+					</DataTrigger>
+					<DataTrigger Binding="{Binding LayoutCommandPanelDockPosition, @@hud@@}" Value="{x:Static Dock.Left}">
+						<Setter Property="HorizontalAlignment" Value="Left" />
+						<Setter Property="Margin" Value="@@side@@,@@chatTop@@,0,0" />
+					</DataTrigger>
+					<MultiDataTrigger>
+						<MultiDataTrigger.Conditions>
+							<Condition Binding="{Binding LayoutCommandPanelDockPosition, @@hud@@}" Value="{x:Static Dock.Left}" />
+							<Condition Binding="{Binding GUCPosition, @@hud@@}" Value="{x:Static hudModel:GUCPositionEnum.BottomLeft}" />
+						</MultiDataTrigger.Conditions>
+						<Setter Property="Margin" Value="@@beside@@,0,0,@@bottom@@" />
+					</MultiDataTrigger>
+				</Style.Triggers>
+			</Style>
+		</ContentControl.Style>
+		<Grid Margin="@@inset@@">
+			<Grid.RowDefinitions>
+				<RowDefinition Height="Auto" />
+				<RowDefinition Height="*" />
+			</Grid.RowDefinitions>
+			<StackPanel>
+				<TextBlock Text="{Binding [ChangesTitle]}" Style="{StaticResource SetupSection}" />
+				@@clash@@
+			</StackPanel>
+			<ScrollViewer Grid.Row="1" Margin="0,@@gap@@,0,0" Style="{StaticResource FrontEndScrollViewer}"
+						  VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+				<ItemsControl ItemsSource="{Binding [Changes]}" Margin="0,0,-@@gap@@,0">
+					<ItemsControl.Style>
+						<Style TargetType="ItemsControl">
+							<Setter Property="ItemsPanel">
+								<Setter.Value>
+									<ItemsPanelTemplate>
+										<UniformGrid Columns="2" />
+									</ItemsPanelTemplate>
+								</Setter.Value>
+							</Setter>
+							<Style.Triggers>
+								<DataTrigger Binding="{Binding GUCPosition, @@hud@@}" Value="{x:Static hudModel:GUCPositionEnum.BottomLeft}">
+									<Setter Property="ItemsPanel">
+										<Setter.Value>
+											<ItemsPanelTemplate>
+												<StackPanel />
+											</ItemsPanelTemplate>
+										</Setter.Value>
+									</Setter>
+								</DataTrigger>
+							</Style.Triggers>
+						</Style>
+					</ItemsControl.Style>
+					<ItemsControl.ItemTemplate>
+						<DataTemplate>
+							<StackPanel Margin="0,0,@@gap@@,@@gap@@">
+								<Grid Margin="0,0,0,4">
+									<Grid.ColumnDefinitions>
+										<ColumnDefinition Width="*" />
+										<ColumnDefinition Width="Auto" />
+										<ColumnDefinition Width="Auto" />
+									</Grid.ColumnDefinitions>
+									<Button Style="{StaticResource SetupPlain}" Command="{Binding [Cmd]}" CommandParameter="{Binding [Goto]}"
+											ToolTip="打开对应标签页" HorizontalAlignment="Left" VerticalAlignment="Center">
+										<WrapPanel Background="Transparent">
+											<TextBlock Text="{Binding [Place]}" Style="{StaticResource SetupNote}" TextWrapping="NoWrap" VerticalAlignment="Center" Margin="0,0,@@gap@@,0" />
+											<TextBlock Text="{Binding [Value]}" Margin="0,0,@@gap@@,0">
+												<TextBlock.Style>
+													<Style TargetType="TextBlock" BasedOn="{StaticResource SetupText}">
+														<Setter Property="Foreground" Value="{DynamicResource AnvilPrimeBrightBrush}" />
+														<Style.Triggers>
+															<DataTrigger Binding="{Binding [Contested]}" Value="True">
+																<Setter Property="Foreground" Value="{DynamicResource WarningTextBrush}" />
+															</DataTrigger>
+														</Style.Triggers>
+													</Style>
+												</TextBlock.Style>
+											</TextBlock>
+											<ItemsControl ItemsSource="{Binding [By]}">
+												<ItemsControl.ItemsPanel>
+													<ItemsPanelTemplate>
+														<WrapPanel />
+													</ItemsPanelTemplate>
+												</ItemsControl.ItemsPanel>
+												<ItemsControl.ItemTemplate>
+													<DataTemplate>
+														<TextBlock Text="{Binding [Name]}" Foreground="{Binding [Color]}" Margin="0,0,@@gap@@,0" Style="{StaticResource SetupText}" />
+													</DataTemplate>
+												</ItemsControl.ItemTemplate>
+											</ItemsControl>
+										</WrapPanel>
+									</Button>
+									<Button Grid.Column="1" Style="{StaticResource SetupButton}" Content="同意" Margin="@@buttonGap@@,0,0,0"
+											Command="{Binding [Cmd]}" CommandParameter="{Binding [Agree]}" ToolTip="同时采纳此项改动"
+											Visibility="{Binding [CanAgree], Converter={StaticResource BoolToVis}}" />
+									<Button Grid.Column="2" Style="{StaticResource SetupButton}" Content="不同意" Margin="@@buttonGap@@,0,0,0"
+											Command="{Binding [Cmd]}" CommandParameter="{Binding [Disagree]}" ToolTip="投票采用大厅默认值"
+											Visibility="{Binding [CanDisagree], Converter={StaticResource BoolToVis}}" />
+								</Grid>
+								<ContentControl Content="{Binding [Row]}" ContentTemplate="{StaticResource SetupRow}" />
+							</StackPanel>
+						</DataTemplate>
+					</ItemsControl.ItemTemplate>
+				</ItemsControl>
+			</ScrollViewer>
+		</Grid>
+	</ContentControl>]], {
+		hud = AAI_HUDModelSource, panelWidth = ui_panelWidth, chatHeight = ui_chatHeight, chatTop = ui_chatTop,
+		side = ui_panelMarginSide, listWidth = ui_listBottomWidth, listHeight = ui_listBottomHeight, beside = ui_listBesidePanel,
+		bottom = ui_panelMarginBottom, inset = ui_inset, gap = ui_gap, clash = clashXaml, buttonGap = ui_buttonGap,
+	})
+
+	return fill([[<Grid
+		xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+		xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+		xmlns:esActions="clr-namespace:WPFGUI.Shared.Actions;assembly=EngineUI"
+		xmlns:esControls="clr-namespace:WPFGUI.Shared.Controls;assembly=EngineUI"
+		xmlns:sys="clr-namespace:System;assembly=mscorlib"
+		@@xmlns@@
+		HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
+		Visibility="{Binding [Visible], Converter={StaticResource BoolToVis}}">
+@@resources@@
+	<Grid>
+	@@clearCaster@@
+	<Grid>
+	@@clearReplay@@
+	<ContentControl Template="{StaticResource ModalBackgroundTexturedStyle}" Width="@@panelWidth@@" VerticalAlignment="Stretch"
+					Visibility="{Binding [PanelShown], Converter={StaticResource BoolToVis}}">
+		<ContentControl.Style>
+			<Style TargetType="{x:Type ContentControl}">
+				<Setter Property="HorizontalAlignment" Value="Right" />
+				<Setter Property="Margin" Value="@@side@@,@@top@@,@@side@@,@@bottom@@" />
+				<Style.Triggers>
+					<DataTrigger Binding="{Binding LayoutCommandPanelDockPosition, @@hud@@}" Value="{x:Static Dock.Left}">
+						<Setter Property="HorizontalAlignment" Value="Left" />
+					</DataTrigger>
+					<DataTrigger Binding="{Binding GUCPosition, @@hud@@}" Value="{x:Static hudModel:GUCPositionEnum.BottomLeft}">
+						<Setter Property="Margin" Value="@@side@@,@@underChat@@,@@side@@,@@bottom@@" />
+					</DataTrigger>
+					<DataTrigger Binding="{Binding [ShowChanges]}" Value="True">
+						<Setter Property="Margin" Value="@@side@@,@@underChat@@,@@side@@,@@bottom@@" />
+					</DataTrigger>
+				</Style.Triggers>
+			</Style>
+		</ContentControl.Style>
+		<Grid Margin="@@inset@@">
+			<Grid.RowDefinitions>
+				<RowDefinition Height="Auto" />
+				<RowDefinition Height="Auto" />
+				<RowDefinition Height="*" />
+				<RowDefinition Height="Auto" />
+			</Grid.RowDefinitions>
+			<StackPanel Grid.Row="0" Margin="0,0,0,@@gap@@">
+				<TextBlock Text="{Binding [Title]}" Style="{StaticResource CampaignModalHeaderTextStyle}" />
+				<TextBlock Text="{Binding [Subtitle]}" Style="{StaticResource SetupNote}" />
+				<TextBlock Text="{Binding [VoteNote]}" Style="{StaticResource SetupNote}" Margin="0,4,0,0"
+						   Visibility="{Binding [ShowVoteNote], Converter={StaticResource BoolToVis}}" />
+			</StackPanel>
+			<Grid Grid.Row="1" Margin="0,0,0,@@inset@@">
+				<ItemsControl ItemsSource="{Binding [Tabs]}" HorizontalAlignment="Left">@@tabItems@@
+				</ItemsControl>
+				<ItemsControl ItemsSource="{Binding [TabsRight]}" HorizontalAlignment="Right" Margin="0,0,-3,0">@@tabItems@@
+				</ItemsControl>
+			</Grid>
+			<Grid Grid.Row="2">
+@@playersTab@@
+@@teamsTab@@
+@@difficultiesTab@@
+@@handicapsTab@@
+@@lobbyTab@@
+@@presetsTab@@
+			</Grid>
+@@footer@@
+		</Grid>
+	</ContentControl>
+	</Grid>
+	</Grid>
+@@summary@@
+	<ContentControl Content="{Binding}" ContentTemplate="{StaticResource SetupCountdown}"
+					HorizontalAlignment="Center" VerticalAlignment="Top"
+					Visibility="{Binding [CountCentre], Converter={StaticResource BoolToVis}}">
+		<ContentControl.Style>
+			<Style TargetType="{x:Type ContentControl}">
+				<Setter Property="Margin" Value="0,@@countTop@@,0,0" />
+				<Style.Triggers>
+					<DataTrigger Binding="{Binding Caster.IsCasterEnabled, @@hud@@}" Value="True">
+						<Setter Property="Margin" Value="0,@@casterTop@@,0,0" />
+					</DataTrigger>
+				</Style.Triggers>
+			</Style>
+		</ContentControl.Style>
+	</ContentControl>
+	<ContentControl Content="{Binding}" ContentTemplate="{StaticResource SetupCountdown}"
+					HorizontalAlignment="Center" VerticalAlignment="Top"
+					Visibility="{Binding [CountBeside], Converter={StaticResource BoolToVis}}">
+		<ContentControl.Style>
+			<Style TargetType="{x:Type ContentControl}">
+				<Setter Property="Margin" Value="0,@@countTop@@,@@besideCount@@,0" />
+				<Style.Triggers>
+					<DataTrigger Binding="{Binding LayoutCommandPanelDockPosition, @@hud@@}" Value="{x:Static Dock.Left}">
+						<Setter Property="Margin" Value="@@besideCount@@,@@countTop@@,0,0" />
+					</DataTrigger>
+					<DataTrigger Binding="{Binding Caster.IsCasterEnabled, @@hud@@}" Value="True">
+						<Setter Property="Margin" Value="0,@@casterTop@@,@@besideCount@@,0" />
+					</DataTrigger>
+					<MultiDataTrigger>
+						<MultiDataTrigger.Conditions>
+							<Condition Binding="{Binding Caster.IsCasterEnabled, @@hud@@}" Value="True" />
+							<Condition Binding="{Binding LayoutCommandPanelDockPosition, @@hud@@}" Value="{x:Static Dock.Left}" />
+						</MultiDataTrigger.Conditions>
+						<Setter Property="Margin" Value="@@besideCount@@,@@casterTop@@,0,0" />
+					</MultiDataTrigger>
+				</Style.Triggers>
+			</Style>
+		</ContentControl.Style>
+	</ContentControl>
+</Grid>]], {
+		xmlns = AAI_HUDModelXmlns, resources = resources, clearCaster = clearCaster, clearReplay = clearReplay,
+		panelWidth = ui_panelWidth, side = ui_panelMarginSide, top = ui_panelMarginTop, bottom = ui_panelMarginBottom,
+		hud = AAI_HUDModelSource, underChat = ui_chatBottom + ui_chatGap, inset = ui_inset, gap = ui_gap, tabItems = tabItems,
+		playersTab = playersTab, teamsTab = teamsTab, difficultiesTab = difficultiesTab, handicapsTab = handicapsTab,
+		lobbyTab = lobbyTab, presetsTab = presetsTab, footer = footer, summary = summaryXaml, countTop = ui_countdownTop,
+		casterTop = casterTop, besideCount = ui_panelWidth + ui_panelMarginSide,
+	})
+end
+
+---The screen's markup, every attribute tooltip given the screen's tooltip timing.
+---@return string
+function AAI_SetupUI.BuildXaml()
+	-- After a line break as well as a space: an attribute on a line of its own missed it.
+	return (buildXaml():gsub('(%s)ToolTip="', function(ws) return tipTimes..ws..'ToolTip="' end))
+end
+
+--#endregion Setup screen XAML
+
+--#region Opening and closing
+
+local registered = false
+
+---Puts the screen up. Called by the setup when the match opens on it, on every machine; a viewer of
+---a replay gets it read only.
+function AAI_SetupUI.Open()
+	if view.open then
+		push()
+		return
+	end
+	view.open = true
+	view.cmd = view.cmd or UI_CreateCommand('AAI_SetupUI_Command')
+	view.saveCmd = view.saveCmd or UI_CreateCommand('AAI_SetupUI_SavePreset')
+	view.tab = 'players'
+	view.focus = nil
+	view.wentHome = false
+	view.shownRevision = -1
+	view.sliderIds, view.sliderNums = {}, {}
+	view.facing = nil
+	for i = 1, #shownWatchers do shownWatchers[i].last = nil end
+	held = nil
+	clearPending()
+	if not registered then
+		local ctx = build()
+		__AAI_SetupUIDataContext = ctx
+		UI_AddChild('', 'XamlPresenter', AAI_SetupUI.Namespace,
+			{ Xaml = AAI_SetupUI.BuildXaml(), DataContext = UI_CreateDataContext(ctx) })
+		registered = true
+	end
+	push()
+	if not Rule_Exists(AAI_SetupUI_Poll) then
+		Rule_AddInterval(AAI_SetupUI_Poll, AAI_SetupUI.PollInterval)
+	end
+end
+
+---Takes the screen down and the camera back to the base, unless the countdown already took it
+---there and the player has looked elsewhere since. Called by the setup as the match starts.
+function AAI_SetupUI.Close()
+	if not view.open then return end
+	view.open = false
+	if view.wentHome then clearMarker() else goHome() end
+	clearPending()
+	view.focus = nil
+	if registered then
+		-- An emptied context first: a presenter removed with its context still bound has leaked.
+		UI_SetDataContext(AAI_SetupUI.Namespace, { Visible = false })
+		UI_Remove(AAI_SetupUI.Namespace)
+		registered = false
+	end
+	if Rule_Exists(AAI_SetupUI_Poll) then
+		Rule_Remove(AAI_SetupUI_Poll)
+	end
+end
+
+---Puts the open screen's presenter back, built by AAI_SetupUI.BuildXaml: what tools/ui_reload.py
+---calls once it has replaced the XAML builders from source (--region "Setup screen XAML").
+function AAI_SetupUI_ReloadXaml()
+	if not view.open then return end
+	if registered then UI_Remove(AAI_SetupUI.Namespace) end
+	UI_AddChild('', 'XamlPresenter', AAI_SetupUI.Namespace,
+		{ Xaml = AAI_SetupUI.BuildXaml(), DataContext = UI_CreateDataContext(__AAI_SetupUIDataContext) })
+	registered = true
+	push()
+end
+
+---Redraws now, rather than at the next poll: the setup calls it with each message it takes. Once
+---it has taken every one this machine sent, the overlay of this machine's own clicks goes.
+function AAI_SetupUI.Refresh()
+	if hasPending() and AAI_Setup.Settled() then clearPending() end
+	push()
+end
+
+---@return boolean
+function AAI_SetupUI.IsOpen()
+	return view.open
+end
+
+--#endregion Opening and closing

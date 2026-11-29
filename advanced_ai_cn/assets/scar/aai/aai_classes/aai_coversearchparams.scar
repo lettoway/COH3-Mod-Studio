@@ -1,0 +1,246 @@
+---@diagnostic disable: missing-fields
+
+---@class AAI_C_CoverDataRefreshParams : class
+---@field precision number?
+---@field entitySearchRadiusMult number?
+---@field heightMod number?
+---@field distanceMult number?
+---@field distanceExponent number?
+---@field terrainMult number?
+---@field terrainExponent number? widens the gap between cover grades; absent means linear
+---@field enemyAvoidRadius number?
+---@field enemyAvoidMod number?
+---@field enemyAvoidMod_Vehicle number?
+---@field friendlyAvoidRadius number?
+---@field friendlyAvoidMod number?
+---@field friendlyAvoidMod_Vehicle number?
+---@field friendlyCrowdMod number? divides instead of subtracting, so crowded cells keep their order
+---@field gunCrowdMod number? the crowding in full where a known machine gun's arc covers the cell; nil keeps friendlyCrowdMod
+---@field friendlyCrowdFloor number? m, a friend closer than this counts as this far away
+---@field friendlyCrowdMax number? the crowd sum is capped here, so a crowded cell keeps 1/(1+max) of its score
+---@field distanceFromOriginMult number?
+---@field directionTowardsEnemyMult number?
+---@field directionTowardsEnemyExponent number?
+---@field directionSimilarityMult number?
+---@field directionSimilarityExponent number?
+---@field directionSimilarityMod number?
+---@field directionSimilarityThreshold number?
+---@field directionBreakThreshold number?
+---@field directionBreakMod number?
+---@field coverNoDirectionMult number?
+---@field movementDirectionMod number?
+---@field movementDirectionRamp number? m past the first cell over which the move-direction term grows to full, so the squad's own cell carries none of it
+---@field totalCoverMult number?
+---@field maxCoverMult number?
+---@field impass number? what a cell keeps where a vaultable object stands; 1 for a squad's own searches, since that is where the game gives it the object's cover
+---@field inLOS number?
+---@field noLOS number?
+---@field preferCQC_inLOS number?
+---@field preferCQC_noLOS number?
+---@field gunAvoidMod number? what a cell keeps at the heart of a gun the team's plan says to keep clear of
+---@field gunAvoidTaper number? the share of that gun's range over which the loss tapers to nothing at the edge
+---@field stayTime number? s; when set, distance costs the share of this stay spent walking instead of distanceMult over the radius
+---@field walkExposure number? how much worse a second walking in the open is than a second holding
+---@field stayAnchored boolean? the stay's walk is measured from the search centre, not the squad: a slot another layer chose is where the squad is going, so every metre off it is walked
+---@field shotBlockers boolean? test each cell's line to every enemy against the baked map's shot blockers too, not only the search's own sight blockers
+---@field exposureReach number? m; when set, every enemy this far beyond the circle is read for each cell's exposure (GetCoverExposureAt), which the approach pathfinder charges
+---@field snapShare number? the engine's final cover snap (Squad_FindCover) reaches this share of precision
+---@field lineThreat boolean? a line's slot: the search's threat holds CoverSearch_LineThreatShare of the side read
+---@field strongpoint string? "inf" or "gun": each cell is multiplied by its fighting value against the target (AAI_CoverMap.FightFactor) on that weight set; nil leaves it out
+---@field grid boolean? the search fills the grid whatever CoverSearch_Spots says: its caller reads the grid itself (the approach's route, the wire and sandbag placements)
+AAI_CoverSearchParams = {
+	__skipsave = true,
+
+	precision = 1.25,
+	snapShare = 0.75,
+	baseValue = 0.25,
+	entitySearchRadiusMult = 0.1,
+	heightMod = 0.5,
+	distanceMult = 0.85,
+	distanceExponent = 1.0,
+	terrainMult = 0.5,
+	enemyAvoidRadius = 7.65,
+	enemyAvoidMod = 0.02,
+	enemyAvoidMod_Vehicle = 4.5,
+	friendlyAvoidRadius = 5.8,
+	friendlyAvoidMod = 0.25,
+	friendlyAvoidMod_Vehicle = 0.0,
+	friendlyCrowdMod = 0.0,
+	friendlyCrowdFloor = 2.5,
+	friendlyCrowdMax = 1.0,
+	preferCQC_enemyRadius = 20.0,
+	preferCQC_enemyPreferenceMod = 1.1,
+	distanceFromOriginMult = 0.25,
+	directionTowardsEnemyMult = 0.85,
+	directionTowardsEnemyExponent = 0.6,
+	directionSimilarityMult = 0.5,
+	directionSimilarityExponent = 1.0,
+	directionSimilarityMod = 0.55,
+	directionSimilarityThreshold = 0.835,
+	directionBreakThreshold = -0.05,
+	directionBreakMod = 0.5,
+	coverNoDirectionMult = 0.15,
+	movementDirectionMod = 0.45,
+	movementDirectionRamp = 3.0,
+	totalCoverMult = 0.5,
+	maxCoverMult = 1.0,
+	impass = 1.0,
+	inLOS = 1.0,
+	losCountScaling = 0.7, -- How much los modifiers are affected by the total percentage of the nearby enemy units that have los on a cell
+	noLOS = 0.5,
+	preferCQC_inLOS= 1.0,
+	preferCQC_noLOS = 1.0,
+	mgarc = 85.0,
+	mgarc_min = 55.0,
+	mgarcMod = 0.2,
+	-- What a cell keeps when it lies at the heart of a gun the team's plan says to keep clear of.
+	-- 1.0 leaves the plan out of the search entirely, which is what every search but a fighting
+	-- squad's wants: a line settling on ground is placed by its detachment, not by a gun's reach.
+	gunAvoidMod = 1.0,
+	-- The share of the range over which that loss tapers back to nothing at the edge.
+	gunAvoidTaper = 0.4,
+}
+
+---@param t AAI_C_CoverDataRefreshParams
+---@return AAI_C_CoverDataRefreshParams
+function AAI_CoverSearchParams:new(t)
+	t.__index = self
+	setmetatable(t, t)
+	return t
+end
+
+AAI_CoverSearchParams_assault = AAI_CoverSearchParams:new{
+	baseValue = 2.0,
+	precision = 3.0, -- Note: Lowering this value is performance-intensive due to pathfinding
+	distanceMult = 0.15,
+	totalCoverMult = 0.35,
+	maxCoverMult = 0.35,
+	distanceFromOriginMult = 0.0,
+	inLOS = 0.5,
+	preferCQC_inLOS = 0.1,
+	noLOS = 1.0,
+	preferCQC_noLOS = 1.0,
+	-- The approach is routed by what can shoot it, and a building blocks shots whatever its sight.
+	shotBlockers = true,
+	exposureReach = 45.0,
+	grid = true,
+}
+-- A squad in a fight choosing where to hold: far cover is worth walking to when the stay is long, and a place the
+-- enemy cannot be shot from, a building or another shot blocker in the way, is not one to fight from.
+AAI_CoverSearchParams_hold = AAI_CoverSearchParams:new{
+	stayTime = 20.0,
+	walkExposure = 2.0,
+	gunAvoidMod = 0.2,
+	strongpoint = "inf",
+	shotBlockers = true,
+}
+-- A capturer's cover inside the capture area: the stay is the capture, so a few metres more to good
+-- cover are well spent and a walk round the point is not.
+AAI_CoverSearchParams_capture = AAI_CoverSearchParams:new{
+	stayTime = 30.0,
+	walkExposure = 2.0,
+}
+-- Under area fire: mortars, howitzers and the weapons that punish a clump. Cover is the wrong
+-- answer to a shell -- yellow cover is where squads bunch and standing still is what makes a
+-- lobbed round land on one -- so neighbours are avoided hard, the terrain's own value counts
+-- for much less, and the stay is short because the squad is expected to move again.
+AAI_CoverSearchParams_aoe = AAI_CoverSearchParams:new{
+	friendlyAvoidRadius = 14.0,
+	friendlyAvoidMod = 2.5,
+	terrainMult = 0.5,
+	stayTime = 6.0,
+}
+AAI_CoverSearchParams_noDistanceMod = AAI_CoverSearchParams:new{distanceMult=0.0}
+-- The assault decision's own search: the cover that is there, uncrowded.
+AAI_CoverSearchParams_assaultSafety = AAI_CoverSearchParams:new{friendlyCrowdMod = 0.0}
+
+-- A squad taking up a defensive position has time, so distance is nearly free and cover
+-- quality is nearly everything. Nothing is excluded -- green is simply worth much more.
+AAI_CoverSearchParams_formation = AAI_CoverSearchParams:new{
+	-- The same resolution a squad fighting gets. It was coarser for a while and that alone
+	-- halved the candidates a settling squad looked at.
+	distanceMult = 0.1,
+	distanceFromOriginMult = 0.0,
+	terrainMult = 1.2,
+	terrainExponent = 1.6,
+	totalCoverMult = 0.8,
+	maxCoverMult = 1.4,
+	-- These params value terrain several times harder than the base set does -- green is 5.20
+	-- here against 1.25 there -- so the inherited 0.25 was 9% of the gap between sharing green
+	-- and holding yellow alone, and a line settled on top of itself. Two squads on one hedge
+	-- is also what an MG is looking for. The penalty accumulates per neighbour, so 1.6 makes
+	-- one touching neighbour cost more than half that gap and two more than all of it.
+	friendlyAvoidRadius = 9.0,
+	friendlyAvoidMod = 1.6,
+	strongpoint = "inf",
+	lineThreat = true,
+}
+
+-- The same, but coarser, because a team weapon sweeps 26 m and cell count goes with the
+-- square of radius over precision: at 1.25 that would be twice a normal cover call.
+AAI_CoverSearchParams_formationWeapon = AAI_CoverSearchParams:new{
+	precision = 1.75,
+	distanceFromOriginMult = 0.0,
+	terrainMult = 1.2,
+	terrainExponent = 1.6,
+	totalCoverMult = 0.8,
+	maxCoverMult = 1.4,
+	-- Same reasoning as the line's, and more so: two team weapons on one piece of cover are
+	-- one barrage rather than two positions.
+	friendlyAvoidRadius = 11.0,
+	friendlyAvoidMod = 2.2,
+	-- Unlike a rifle squad's, a team weapon's walk is time out of action, priced per metre off its slot
+	-- whatever the search radius.
+	stayTime = 30.0,
+	walkExposure = 2.0,
+	stayAnchored = true,
+	strongpoint = "gun",
+}
+
+AAI_CoverSearchParams_wire = AAI_CoverSearchParams:new{
+	precision = 0.75,
+	heightMod = 0.0,
+	terrainMult = 0.0,
+	enemyAvoidRadius = 0.0,
+	enemyAvoidMod = 0.0,
+	enemyAvoidMod_Vehicle = 0.0,
+	friendlyAvoidRadius = 5.8,
+	friendlyAvoidMod = 0.0,
+	friendlyAvoidMod_Vehicle = 10.0,
+	distanceMult = 0.4,
+	distanceFromOriginMult = 0.0,
+	directionTowardsEnemyExponent = 0.4,
+	directionSimilarityMod = 0.95,
+	directionBreakMod = 0.5,
+	coverNoDirectionMult = 0.0,
+	movementDirectionMod = 0.0,
+	totalCoverMult = 0.15,
+	maxCoverMult = 0.5,
+	impass = 0.15,
+	grid = true,
+}
+
+AAI_CoverSearchParams_sandbag = AAI_CoverSearchParams:new{
+	precision = 1.75,
+	heightMod = 0.0,
+	terrainMult = 1.5,
+	enemyAvoidRadius = 0.0,
+	enemyAvoidMod = 0.0,
+	enemyAvoidMod_Vehicle = 0.0,
+	friendlyAvoidRadius = 5.8,
+	friendlyAvoidMod = 0.0,
+	friendlyAvoidMod_Vehicle = 10.0,
+	distanceMult = 0.4,
+	distanceFromOriginMult = 0.0,
+	directionTowardsEnemyMult = 0.65,
+	directionTowardsEnemyExponent = 0.4,
+	directionSimilarityMult = 0.0,
+	directionSimilarityMod = 0.0,
+	directionBreakMod = 0.0,
+	coverNoDirectionMult = 0.35,
+	movementDirectionMod = 0.0,
+	totalCoverMult = 0.25,
+	maxCoverMult = 1.0,
+	impass = 0.15,
+	grid = true,
+}

@@ -1,0 +1,790 @@
+-- The trade read: what the units that can fire on one enemy vehicle win and lose by focusing it, each side's losses
+-- priced as that side would replace them (AAI_Trade.Price). The read is arithmetic over plain tables and the DPS
+-- tables, so the harness runs it with no engine. AAI_Trade.Log gathers the units in a game and, for now, only records
+-- what the read says and what then happened.
+
+AAI_Trade = { __skipsave = true }
+
+local max, min, sqrt, exp, floor, cos, ceil = math.max, math.min, math.sqrt, math.exp, math.floor, math.cos, math.ceil
+local ssub, tsort, tremove, tconcat, sformat = string.sub, table.sort, table.remove, table.concat, string.format
+local eps = 1e-6
+local LN2 = math.log(2.0)
+-- Seconds a step of the read.
+local STEP = 1.0
+-- What gathering one target's read is charged against the scheduler's budget, and a pass with nothing to read.
+local READ_COST = 0.05
+local PASS_COST = 0.005
+-- What a read itself is charged (AAI_Trade.ReadCost): a base, and a share for each member-enemy pair each step.
+local READ_BASE = 0.03
+local READ_PAIR_STEP = 0.00026
+-- Seconds a player's income multipliers are kept before they are read again.
+local MULT_REFRESH = 30.0
+
+-- Recorder state, empty again after a load: per team the time of its next pass, the reads waiting for what happened,
+-- and per player index its income multipliers.
+local nextPass = {}
+---@type table[]
+local pending = {}
+---@type table<integer, number[]>
+local multCache = {}
+
+--#region Price
+
+---A player's income multiplier for one resource: its handicap (`hc_<key>`) times the difficulty bonus its cheats
+---went on at (AAI_C.ApplyCheats), 1 for each it has not.
+---@param playerIndex integer
+---@param key string "manpower", "munitions" or "fuel"
+---@return number
+function AAI_Trade.IncomeMult(playerIndex, key)
+	local m = 1.0
+	local hc = AAI_Setup.PlayerValue("hc_" .. key, playerIndex)
+	if type(hc) == "number" and hc ~= 100 then m = m * hc * 0.01 end
+	local st = AAI_ManagerState
+	local diff = AAI_ApplyCheats and st and st.cheatDifficulty and st.cheatDifficulty[playerIndex]
+	local tbl = diff and AAI_CheatTable(key)
+	if tbl then
+		local team = TEUtils.TeamIndex(World_GetPlayerAt(playerIndex))
+		m = m * AAI_CheatValue(tbl, key, diff, AAI_Setup.TeamBonusScale(team))
+	end
+	return m
+end
+
+---A player's manpower, munitions and fuel multipliers, kept MULT_REFRESH seconds.
+---@param playerIndex integer
+---@param now number
+---@return number[]
+local function mults(playerIndex, now)
+	local m = multCache[playerIndex]
+	if m and now - m[4] < MULT_REFRESH then return m end
+	m = { AAI_Trade.IncomeMult(playerIndex, "manpower"), AAI_Trade.IncomeMult(playerIndex, "munitions"),
+		AAI_Trade.IncomeMult(playerIndex, "fuel"), now }
+	multCache[playerIndex] = m
+	return m
+end
+
+---A price from its parts: `worth` split by the shares of manpower, munitions and fuel its cost holds (`smp`, `smu`,
+---`sfu`, summing to 1), each over the owner's multiplier for it (`m`: manpower, munitions, fuel), Chase_VetShare more a
+---rank, and Trade_WaitWeight x that again for every Trade_WaitRef of the `wait` seconds to bank its fuel back.
+---@param worth number
+---@param smp number
+---@param smu number
+---@param sfu number
+---@param m number[]
+---@param vet integer
+---@param wait number
+---@return number
+function AAI_Trade.PriceOf(worth, smp, smu, sfu, m, vet, wait)
+	local P = AAI_Personality
+	local v = worth * (smp / max(eps, m[1]) + smu / max(eps, m[2]) + sfu / max(eps, m[3])) * (1.0 + P.Chase_VetShare * vet)
+	return v * (1.0 + P.Trade_WaitWeight * wait / max(eps, P.Trade_WaitRef))
+end
+
+---The fuel a second `player` banks at, for the wait to bank a unit's fuel back: with Trade_WaitMapShare, what it earns
+---holding that share of the map's fuel-point income -- Trade_WaitBaseFuel a minute plus the share of AAI_C.FuelTotal
+---(Trade_WaitMapFuel on a map with no fuel point), over its fuel multiplier and the lobby's fuel income -- the same
+---however the fight stands; without one, its own rate now, net of any upkeep.
+---@param player Player
+---@param m number[] its multipliers (mults)
+---@return number
+local function bankRate(player, m)
+	local P = AAI_Personality
+	local share = P.Trade_WaitMapShare
+	if share <= 0.0 then return Player_GetResourceRate(player, RT_Fuel) end
+	local total = AAI_C.FuelTotal or 0.0
+	if total <= eps then total = P.Trade_WaitMapFuel end
+	local opt = AAI_Options and AAI_Options.g_income_fuel
+	local lobby = opt and opt.value and opt.value * 0.01 or 1.0
+	return (P.Trade_WaitBaseFuel + share * total) * m[3] * lobby / 60.0
+end
+
+---What losing `squad` costs its owner (AAI_Trade.PriceOf): its worth from the squad value table (a call-in at its
+---price), the blueprint's cost weighed the same way without a row; split by that cost; its rank; and the seconds its
+---owner needs to bank the fuel its worth holds at its bank rate (bankRate), less the owner's bank when `own`.
+---@param squad Squad
+---@param own boolean? our side's: its owner's bank counts
+---@param now number
+---@return number
+function AAI_Trade.Price(squad, own, now)
+	local P = AAI_Personality
+	local player = Squad_GetPlayerOwner(squad)
+	local bp = Squad_GetBlueprint(squad)
+	local cost = Player_GetSquadBPCost(player, bp)
+	local mp = cost.manpower or 0.0
+	local mu = (cost.munition or 0.0) * P.Trade_WorthMunition
+	local fu = (cost.fuel or 0.0) * P.Trade_WorthFuel
+	local total = mp + mu + fu
+	local v = AAI_SquadValue_Data and AAI_SquadValue_Data.squads[AAI_DPS.Key(BP_GetName(bp))]
+	local worth = v and v.c or total
+	if total <= eps then return worth end
+	local fuel = worth * (cost.fuel or 0.0) / total
+	local bank = own and Player_GetResource(player, RT_Fuel) or 0.0
+	local m = mults(World_GetPlayerIndex(player), now)
+	local wait = max(0.0, fuel - bank) / max(0.02, bankRate(player, m))
+	return AAI_Trade.PriceOf(worth, mp / total, mu / total, fu / total, m, Squad_GetVeterancyRank(squad), wait)
+end
+
+--#endregion Price
+
+--#region Read
+
+---The chance damage of mean `m` and variance `v` reaches `hp` (the normal's, a logistic fit within 0.01).
+---@param m number
+---@param v number
+---@param hp number
+---@return number
+local function reaches(m, v, hp)
+	if v <= eps then return m >= hp and 1.0 or 0.0 end
+	return 1.0 / (1.0 + exp(-1.702 * (m - hp) / sqrt(v)))
+end
+
+---The chance a unit of the read is dead: a vehicle's as its damage reaches its health (`reaches`), any other's the
+---wipe's smoothstep from Chase_KillLo to Chase_KillHi of its health, as the chase prices one.
+---@param u table
+---@param m number
+---@param v number
+---@return number
+local function deadChance(u, m, v)
+	local hp = u.side.hp
+	if u.ent then return reaches(m, v, hp) end
+	local P = AAI_Personality
+	local f = m / max(eps, hp)
+	local lo, hi = P.Chase_KillLo, P.Chase_KillHi
+	if f >= hi then return 1.0 elseif f <= lo then return 0.0 end
+	local k = (f - lo) / (hi - lo)
+	return k * k * (3.0 - 2.0 * k)
+end
+
+---What a hitpoint short of a kill costs a unit: Chase_VehicleDamageShare of its price over its hitpoints for a vehicle
+---(it is repaired), its price over them for the rest (its men are bought again).
+---@param u table a read's unit
+---@return number
+local function perHp(u)
+	local hp = u.side.row.hp or u.side.hp
+	local share = u.ent and AAI_Personality.Chase_VehicleDamageShare or 1.0
+	return (u.price or 0.0) * share / max(eps, hp)
+end
+
+---How far from a target's hull a member fights it from: nine tenths of its reach, less the way the target covers in
+---Chase_KeepSeconds when it moves -- so that one leaving stays in reach that long -- and never nearer than Chase_MinShare
+---of its reach; nine tenths for one that stands (`speed` 0 or nil).
+---@param rmax number the member's reach
+---@param speed number? the target's speed
+---@return number
+function AAI_Trade.FightDistance(rmax, speed)
+	local P = AAI_Personality
+	return max(P.Chase_MinShare * rmax, 0.9 * rmax - (speed or 0.0) * P.Chase_KeepSeconds)
+end
+
+---A unit's side as a shooter at (x, z) meets it: an infantry unit in light or heavy cover keeps it by the share its
+---cover shelters it from there (AAI_CoverMap.BoxFacing: 1 sheltered, 0 side-on or behind), whole where the box map has
+---no read of it; a building, a vehicle and a unit in the open as they are.
+---@param u table a read's unit
+---@param x number
+---@param z number
+---@param out table the side to fill
+---@return AAI_DPS_Side
+local function coverFrom(u, x, z, out)
+	local side = u.side
+	local cv = side.cover or 0
+	if u.ent or cv < 1 or cv > 2 then return side end
+	local f = AAI_CoverMap.BoxFacing(u.x, u.z, x, z)
+	if not f then return side end
+	out.row, out.hp, out.cover, out.moving, out.vet, out.strength = side.row, side.hp, side.cover, side.moving, side.vet,
+		side.strength
+	out.ts, out.arm, out.state, out.retreating, out.stateP = side.ts, side.arm, side.state, side.retreating, side.stateP
+	out.coverShare = min(1.0, max(0.0, f))
+	---@cast out AAI_DPS_Side
+	return out
+end
+
+---What a hitpoint of a read's unit is worth (its price over its health; a vehicle's at Chase_VehicleDamageShare).
+---@param u table
+---@return number
+function AAI_Trade.PerHp(u) return perHp(u) end
+
+---The chance a read's unit is dead at mean damage `m`, variance `v` (`deadChance`).
+---@param u table
+---@param m number
+---@param v number
+---@return number
+function AAI_Trade.DeadChance(u, m, v) return deadChance(u, m, v) end
+
+---A read's unit's side as a shooter at (x, z) meets it (`coverFrom`), into `out`.
+---@param u table
+---@param x number
+---@param z number
+---@param out table
+---@return AAI_DPS_Side
+function AAI_Trade.CoverFrom(u, x, z, out) return coverFrom(u, x, z, out) end
+
+---The chance a read's unit is still in the fight `t` seconds in: certain to `react`, then halving every its `half`
+---seconds; certain throughout for one with none.
+---@param u table
+---@param t number
+---@param react number
+---@return number
+local function still(u, t, react)
+	local h = u.half
+	if not h or t <= react then return 1.0 end
+	return exp(-(t - react) * LN2 / h)
+end
+
+---The chance a read's unit is still in the fight `t` seconds on (`still`, past Trade_ReactSeconds).
+---@param u table
+---@param t number
+---@return number
+function AAI_Trade.Still(u, t) return still(u, t, AAI_Personality.Trade_ReactSeconds) end
+
+---When a shooter that stands can fire on a member through the read: from the first moment the member's straight way
+---in from (`sx`, `sz`) to its spot (x, z), at its `arrive`, or the spot itself lies within the shooter's reach of its
+---hull -- and, for a gun with an `arc`, within its traverse; Trade_GunTurnSeconds after it first came into reach when
+---it never does -- until it last lies within it (the horizon's end and past it when the spot does), and at the nearest
+---distance it comes within that when it only passes through. Nil when it never comes within reach.
+---@param m table a member
+---@param s table the shooter
+---@param hull number the member's depth to the face the shooter strikes
+---@param rmax number the shooter's reach
+---@param H number the horizon
+---@return number? from
+---@return number untilT
+---@return number? d the nearest distance, for one passing through
+function AAI_Trade.Window(m, s, hull, rmax, H)
+	local ax, az = m.sx or m.x, m.sz or m.z
+	local arrive = m.arrive or 0.0
+	local n = arrive > eps and ceil(arrive / STEP) or 0
+	local arc = s.arc
+	local first, firstArc, last, dmin = nil, nil, nil, nil
+	for j = 0, n do
+		local tj = n > 0 and min(arrive, j * STEP) or 0.0
+		local f = n > 0 and tj / arrive or 1.0
+		local x, z = ax + (m.x - ax) * f, az + (m.z - az) * f
+		local dx, dz = x - s.x, z - s.z
+		local dc = sqrt(dx * dx + dz * dz)
+		local d = dc - hull
+		if d <= rmax then
+			first = first or tj
+			last = tj
+			if not dmin or d < dmin then dmin = d end
+			if arc and not firstArc and (dc < 1.0 or (dx * arc.hx + dz * arc.hz) / dc >= arc.cos - eps) then firstArc = tj end
+		end
+	end
+	if not first then return nil, H + 1.0, rmax end
+	local from = first
+	if arc then
+		from = first + AAI_Personality.Trade_GunTurnSeconds
+		if firstArc and firstArc < from then from = firstArc end
+	end
+	-- At its spot from its arrival on: within reach there, it stays under this shooter's fire to the end; one only passing
+	-- through is under it to the step it leaves in, at the nearest it came.
+	if last >= arrive - eps then return from, H + 1.0, nil end
+	return from, last + STEP, dmin
+end
+
+---A team weapon's arc for the read: its traverse either side (ATGunBlueprints; a machine gun's Danger_HMGHalfAngle;
+---Danger_ATGunHalfAngle for any other) about its weapon's heading, as a cosine. A packed one fires in none.
+---@param squad Squad
+---@param bp string
+---@return { hx: number, hz: number, cos: number }
+function AAI_Trade.GunArc(squad, bp)
+	local P = AAI_Personality
+	local e = AAI_C.SyncWeaponEntity(squad)
+	local h = e and Entity_GetHeading(e) or Squad_GetHeading(squad)
+	if not Squad_HasSetupTeamWeapon(squad) then return { hx = h.x, hz = h.z, cos = 2.0 } end
+	local half = P.ATGunBlueprints[bp] or (P.HMGBlueprints[bp] and P.Danger_HMGHalfAngle) or P.Danger_ATGunHalfAngle
+	return { hx = h.x, hz = h.z, cos = cos(half) }
+end
+
+---Rounds of one weapon (AAI_DPS.Rounds) its shooter has fired `tau` seconds after it began.
+---@param e table
+---@param tau number
+---@return integer
+local function fired(e, tau)
+	if tau < e.pre then return 0 end
+	return floor((tau - e.pre) / e.cycle) + 1
+end
+
+---Many against many: what a group of our units trades against a group of enemy units. Every unit is { side, x, z } plus,
+---for a vehicle, `ent` (its entity row), `name` (its entity blueprint), its heading `hx`, `hz` and its `radius`, and a
+---`price` (AAI_Trade.Price) where it is priced. The first `op.aim` enemies are the members' targets; the rest only fire.
+---Every member fires from (x, z) from its `arrive` seconds on -- having come straight from (`sx`, `sz`) when it moves
+---in -- on the living target it gains most from: its damage on it there, on the plate it shows, at what a hitpoint of it
+---is worth, more as it nears its death; one with a `speed` closes on a target past nine tenths of its reach to that,
+---and fires on it once it has driven the difference. Every enemy fires on the living member it hurts most (a vehicle member on the
+---plate it shows them), from its `arrive`, by its `share` (1 when nil): one with a `speed` out of its reach closes to
+---nine tenths of it after Trade_ReactSeconds; one that stands fires on a member only while the member's way in or its
+---spot lies within its reach, at the nearest of that, a gun with an `arc` only within it or Trade_GunTurnSeconds after
+---(AAI_Trade.Window); a target's fire stops as it dies. With `op.exits`, a member whose damage reaches its `exit` share
+---of its health stops firing and backs out under fire for Trade_ExitSeconds. Fire is rounds (AAI_DPS.Rounds): a
+---shooter's first lands its aim after it begins, and each carries its damage at its chance, so a kill and each member's
+---death are chances of the damage summed. A vehicle is reached at its hull, not its centre: the face struck's depth
+---(AAI_DPS.Plate) or its `radius`. Steps of STEP seconds to `op.horizon` (Trade_Horizon when nil): the members stay
+---under fire while a target lives and Trade_ExitSeconds after -- weighted by the chance one was still alive that long
+---before. `exposed` is the seconds they can expect under fire; per target its kill chance `pk`, median kill `ttk` and
+---damage `dealt`; per member its death chance `pd` and damage `dmg`; `plates` the plate each member strikes on the
+---first target.
+---@param op { members: table[], enemies: table[], aim: integer, horizon: number?, exits: boolean? }
+---@return { pk: number[], ttk: (number|false)[], dealt: number[], exposed: number, gain: number, loss: number, ev: number, evk: number, pd: number[], dmg: number[], plates: integer[], work: integer }
+function AAI_Trade.ReadMany(op)
+	local P = AAI_Personality
+	local H, exitSec, react = op.horizon or P.Trade_Horizon, P.Trade_ExitSeconds, P.Trade_ReactSeconds
+	local M, E = op.members, op.enemies
+	local nM, nE, nA = #M, #E, min(op.aim or 0, #E)
+	local scratch = {}
+	-- The members' rounds on each target, on the plate it shows them, the mean they make, and from when.
+	local onE, meanE, fromE, plates = {}, {}, {}, {}
+	for i = 1, nM do
+		local m = M[i]
+		onE[i], meanE[i], fromE[i] = {}, {}, {}
+		local reach = (m.speed or 0.0) > 0.0 and m.side.row.rmax or nil
+		for j = 1, nA do
+			local T = E[j]
+			local side = T.side
+			if T.ent then
+				side = AAI_DPS.PlateSide(T.side, T.ent, T.name, T.x, T.z, T.hx, T.hz, m.x, m.z, scratch)
+				if j == 1 then plates[i] = side.plate end
+			else
+				side = coverFrom(T, m.x, m.z, scratch)
+			end
+			local R = {}
+			local d = sqrt((m.x - T.x) ^ 2 + (m.z - T.z) ^ 2) - (side.plateReach or T.radius or 0.0)
+			local f = m.arrive or 0.0
+			local fd = reach and AAI_Trade.FightDistance(reach, T.mob)
+			if fd and d > fd then
+				f = f + (d - fd) / m.speed
+				d = fd
+			end
+			local _, mean = AAI_DPS.Rounds(m.side, side, max(1.0, d), R)
+			onE[i][j], meanE[i][j], fromE[i][j] = R, mean, f
+		end
+	end
+	-- Every enemy's rounds on every member, the mean they make, and from when until when.
+	local onM, rate, from, till, share = {}, {}, {}, {}, {}
+	for k = 1, nE do
+		local s = E[k]
+		local qk, rk, fk, uk = {}, {}, {}, {}
+		local rmax = s.side.row.rmax or 0.0
+		local moves = (s.speed or 0.0) > 0.0
+		for i = 1, nM do
+			local m = M[i]
+			local side = m.side
+			if m.ent then
+				side = AAI_DPS.PlateSide(m.side, m.ent, m.name, m.x, m.z, m.hx, m.hz, s.x, s.z, scratch)
+			else
+				side = coverFrom(m, s.x, s.z, scratch)
+			end
+			local hull = side.plateReach or m.radius or 0.0
+			local d = sqrt((m.x - s.x) ^ 2 + (m.z - s.z) ^ 2) - hull
+			local at, untilT = s.arrive or 0.0, H + 1.0
+			if moves then
+				local fd = AAI_Trade.FightDistance(rmax, 0.0)
+				if d > fd then
+					at = at + react + (d - fd) / s.speed
+					d = fd
+				end
+			else
+				local w0, w1, dn = AAI_Trade.Window(m, s, hull, rmax, H)
+				if w0 then
+					at, untilT, d = max(at, w0), w1, dn or d
+				else
+					at = H + 1.0
+				end
+			end
+			qk[i] = {}
+			local _, mean = AAI_DPS.Rounds(s.side, side, max(1.0, d), qk[i])
+			rk[i], fk[i], uk[i] = mean, at, untilT
+		end
+		onM[k], rate[k], from[k], till[k] = qk, rk, fk, uk
+		share[k] = s.share or 1.0
+	end
+	local mE, vE, hpE, ttk, began = {}, {}, {}, {}, {}
+	for j = 1, nE do mE[j], vE[j], hpE[j], ttk[j] = 0.0, 0.0, E[j].side.hp, false end
+	local mM, vM, alive, left, gone = {}, {}, {}, {}, {}
+	for i = 1, nM do mM[i], vM[i] = 0.0, 0.0 end
+	local exposed = 0.0
+	-- Each step: a target alive; an enemy still there to fire (`hereE`) and in the members' reach (`inE`), which a
+	-- leaving one stays ExitSeconds past its last shot; the same for a member no plan holds; when a target left at its
+	-- exit health.
+	local aliveE, hereE, inE, hereM, inM, leftE = {}, {}, {}, {}, {}, {}
+	-- The chance a target was alive and in reach at the start of each step, for the members' stay after the last one.
+	local hist = {}
+	local back = floor(exitSec / STEP + 0.5)
+	local t, step = 0.0, 0
+	while t < H - eps do
+		local t1 = min(t + STEP, H)
+		step = step + 1
+		local allDead = 1.0
+		for j = 1, nE do
+			local u = E[j]
+			if j <= nA and not leftE[j] and u.exitHp and mE[j] > 0.0 and hpE[j] - mE[j] <= u.exitHp then leftE[j] = t end
+			local l = leftE[j]
+			hereE[j] = l and 0.0 or still(u, t, react)
+			inE[j] = (l and t >= l + exitSec) and 0.0 or still(u, t - exitSec, react)
+			if j <= nA then
+				aliveE[j] = 1.0 - reaches(mE[j], vE[j], hpE[j])
+				allDead = allDead * (1.0 - aliveE[j] * inE[j])
+			else
+				aliveE[j] = 1.0
+			end
+		end
+		hist[step] = nA > 0 and (1.0 - allDead) or 1.0
+		local stay = step > back and hist[step - back] or 1.0
+		exposed = exposed + stay * (t1 - t)
+		for i = 1, nM do
+			local m = M[i]
+			alive[i] = 1.0 - deadChance(m, mM[i], vM[i])
+			if op.exits and not left[i] and m.exit and mM[i] >= (1.0 - m.exit) * m.side.hp then left[i] = t end
+			gone[i] = left[i] and t >= left[i] + exitSec or false
+			if m.held then
+				hereM[i], inM[i] = 1.0, 1.0
+			else
+				hereM[i], inM[i] = still(m, t, react), still(m, t - exitSec, react)
+			end
+		end
+		-- Each member on the target it gains most from: its damage there, at a hitpoint's worth, more as it nears death.
+		for i = 1, nM do
+			local t0 = M[i].arrive or 0.0
+			if t1 > t0 and not left[i] then
+				local best, bestS = nil, -1.0
+				for j = 1, nA do
+					local mean = meanE[i][j]
+					if mean > 0.0 and t1 > fromE[i][j] then
+						local hp = hpE[j]
+						local worth = (E[j].price or 0.0) / max(0.05 * hp, hp - mE[j], 1.0)
+						local sc = mean * aliveE[j] * inE[j] * worth
+						if sc > bestS then best, bestS = j, sc end
+					end
+				end
+				if best then
+					local R = onE[i][best]
+					for w = 1, #R do
+						local e = R[w]
+						local c = fired(e, t1 - t0) - fired(e, t - t0)
+						if c > 0 and e.dmg > 0.0 then
+							local q = alive[i] * hereM[i] * e.n * c * inE[best]
+							mE[best] = mE[best] + q * e.dmg * e.chance
+							vE[best] = vE[best] + q * e.dmg * e.dmg * e.chance * (1.0 - e.chance)
+						end
+					end
+				end
+			end
+		end
+		for k = 1, nE do
+			-- On the living member it hurts most, its rounds counted from when it first fired.
+			local rk, fk, uk = rate[k], from[k], till[k]
+			local best, bestV = nil, 0.0
+			for i = 1, nM do
+				if t1 > fk[i] and t < uk[i] and not gone[i] then
+					local v = rk[i] * alive[i] * inM[i]
+					if v > bestV then best, bestV = i, v end
+				end
+			end
+			if best then
+				local b0 = began[k]
+				if not b0 then b0 = max(t, fk[best]); began[k] = b0 end
+				local w8 = share[k] * stay * aliveE[k] * hereE[k] * inM[best]
+				local Q = onM[k][best]
+				for w = 1, #Q do
+					local e = Q[w]
+					local c = fired(e, t1 - b0) - fired(e, t - b0)
+					if c > 0 and e.dmg > 0.0 then
+						local q = w8 * e.n * c
+						mM[best] = mM[best] + q * e.dmg * e.chance
+						vM[best] = vM[best] + q * e.dmg * e.dmg * e.chance * (1.0 - e.chance)
+					end
+				end
+			end
+		end
+		t = t1
+		for j = 1, nA do
+			if not ttk[j] and reaches(mE[j], vE[j], hpE[j]) >= 0.5 then ttk[j] = t end
+		end
+	end
+	local res = { pk = {}, ttk = ttk, dealt = {}, exposed = exposed, pd = {}, dmg = {}, plates = plates }
+	local gain, gainKill = 0.0, 0.0
+	for j = 1, nA do
+		local pk = reaches(mE[j], vE[j], hpE[j])
+		res.pk[j], res.dealt[j] = pk, min(hpE[j], mE[j])
+		gainKill = gainKill + pk * (E[j].price or 0.0)
+		gain = gain + pk * (E[j].price or 0.0) + (1.0 - pk) * min(hpE[j], mE[j]) * perHp(E[j])
+	end
+	local loss = 0.0
+	for i = 1, nM do
+		local pd = deadChance(M[i], mM[i], vM[i])
+		local dmg = min(M[i].side.hp, mM[i])
+		res.pd[i], res.dmg[i] = pd, dmg
+		loss = loss + pd * (M[i].price or 0.0) + (1.0 - pd) * dmg * perHp(M[i])
+	end
+	res.gain, res.loss, res.ev, res.evk = gain, loss, gain - loss, gainKill - loss
+	res.work = step * nM * (nA + nE)
+	return res
+end
+
+---What a read (AAI_Trade.ReadMany's, or Read's) is charged against the scheduler's budget: READ_BASE and READ_PAIR_STEP
+---for each member-enemy pair each step (`work`), what its loops cost.
+---@param r { work: integer? }?
+---@return number
+function AAI_Trade.ReadCost(r)
+	return READ_BASE + READ_PAIR_STEP * (r and r.work or 0)
+end
+
+---What focusing one enemy vehicle trades (AAI_Trade.ReadMany with it the one target): `op.target` and the `members`,
+---the `threats` only firing back.
+---@param op { target: table, members: table[], threats: table[] }
+---@return { pk: number, ttk: number?, dealt: number, exposed: number, gain: number, loss: number, ev: number, evk: number, pd: number[], dmg: number[], plates: integer[], work: integer }
+function AAI_Trade.Read(op)
+	local enemies = { op.target }
+	for k = 1, #op.threats do enemies[k + 1] = op.threats[k] end
+	local r = AAI_Trade.ReadMany({ members = op.members, enemies = enemies, aim = 1 })
+	return { pk = r.pk[1], ttk = r.ttk[1] or nil, dealt = r.dealt[1], exposed = r.exposed, gain = r.gain, loss = r.loss,
+		ev = r.ev, evk = r.evk, pd = r.pd, dmg = r.dmg, plates = r.plates, work = r.work }
+end
+
+--#endregion Read
+
+--#region Log
+
+---A read's unit for a live squad: its side, place, price and, for a vehicle, its entity row, blueprint and heading. It
+---is read standing whatever it is doing now: the read has every unit fire from where it stands or from the spot it
+---gets to, and a squad driving at the moment of the read had all its fire cut by the moving penalty.
+---@param squad Squad
+---@param bpName string
+---@param own boolean our side's
+---@param now number
+---@return table?
+function AAI_Trade.Unit(squad, bpName, own, now)
+	local side = AAI_DPS.Side(squad, bpName)
+	if not side or not side.row then return nil end
+	side.moving = false
+	local p = Squad_GetPosition(squad)
+	local u = { side = side, x = p.x, z = p.z, id = Squad_GetID(squad), price = AAI_Trade.Price(squad, own, now) }
+	local veh = TEUtils.IsSquadVehicle(squad)
+	if veh and Squad_Count(squad) > 0 then
+		local name = BP_GetName(Entity_GetBlueprint(Squad_EntityAt(squad, 0)))
+		local ent = AAI_DPS.Entity(name)
+		if ent then
+			local h = Squad_GetHeading(squad)
+			u.ent, u.name, u.hx, u.hz = ent, name, h.x, h.z
+			u.radius = Entity_GetRadius(Squad_EntityAt(squad, 0))
+		end
+	end
+	-- How it can leave the fight (ReadMany): `mob` its speed, `half` how long it stays, an enemy's `exitHp` the health it
+	-- leaves at.
+	local static, set = TEUtils.IsSquadStatic(squad), Squad_HasSetupTeamWeapon(squad)
+	u.mob = (static or set) and 0.0 or AAI_POI.SquadSpeed(squad)
+	local puppets = AAI_Isolate and AAI_Isolate.puppets
+	if not static and not (puppets and puppets[u.id]) then
+		local P = AAI_Personality
+		if not set and not Squad_IsInHoldEntity(squad) then
+			u.half = veh and P.Trade_LeaveHalfLifeVehicle or P.Trade_LeaveHalfLifeInfantry
+		end
+		if not own then u.exitHp = (veh and P.Trade_ExitVehicle or P.Trade_ExitInfantry) * (side.row.hp or side.hp) end
+	end
+	return u
+end
+
+---One target's read in a game: the team's own squads within Trade_JoinReach that can hurt it (and that `accept` takes,
+---when given), each from where it stands or, short of nine tenths of its reach, from there once it has walked or driven
+---to it (a team weapon, and a squad `drives` does not take, only from where it stands); the enemy squads the team sees within
+---Trade_ThreatReach of the target, those that can move with their speed, a team weapon with its arc; and the anti-tank
+---guns it remembers there out of sight (the danger list), at their confidence and with their arcs.
+---@param teamIndex integer
+---@param player Player the team's AI player, for sight
+---@param tgt Squad
+---@param now number
+---@param accept (fun(si: AAI_SquadInfo, now: number): boolean)?
+---@param drives (fun(si: AAI_SquadInfo): boolean)? when given, only the squads it takes move in; the rest join from where
+---they stand
+---@return table? op
+---@return integer fog guns read
+function AAI_Trade.Gather(teamIndex, player, tgt, now, accept, drives)
+	local P = AAI_Personality
+	local T = AAI_Trade.Unit(tgt, BP_GetName(Squad_GetBlueprint(tgt)), false, now)
+	if not T or not T.ent then return nil, 0 end
+	local H, join = P.Trade_Horizon, P.Trade_JoinReach
+	local members = {}
+	AAI_C.ForEachSquadInfo(function(si)
+		local s = si.squad
+		if not Squad_IsValid(si.squadID) or Squad_Count(s) == 0 or Squad_IsRetreating(s)
+				or TEUtils.TeamIndex(Squad_GetPlayerOwner(s)) ~= teamIndex then return end
+		local p = Squad_GetPosition(s)
+		local dx, dz = p.x - T.x, p.z - T.z
+		local d = sqrt(dx * dx + dz * dz)
+		if d > join or d < eps or (accept and not accept(si, now)) then return end
+		local u = AAI_Trade.Unit(s, si.bpName, true, now)
+		if not u then return end
+		u.sx, u.sz = u.x, u.z
+		u.held = drives ~= nil and drives(si) or nil
+		local rmax = u.side.row.rmax or 0.0
+		if rmax <= 0.0 then return end
+		-- Reached at its hull: the face this squad would strike stands that far in front of the centre.
+		local _, _, _, _, hull = AAI_DPS.Plate(T.ent, T.name, T.x, T.z, T.hx, T.hz, p.x, p.z)
+		hull = hull or T.radius or 0.0
+		u.arrive = 0.0
+		-- One out of reach where it stands drives in to its fight distance.
+		if d > AAI_Trade.FightDistance(rmax, 0.0) + hull then
+			if Squad_HasTeamWeapon(s) or TEUtils.IsSquadStatic(s) or (drives and not drives(si)) then return end
+			local reach = AAI_Trade.FightDistance(rmax, T.mob) + hull
+			u.arrive = (d - reach) / max(0.5, AAI_POI.SquadSpeed(s))
+			if u.arrive >= H then return end
+			u.x, u.z = T.x + dx / d * reach, T.z + dz / d * reach
+		end
+		local side = AAI_DPS.PlateSide(T.side, T.ent, T.name, T.x, T.z, T.hx, T.hz, u.x, u.z)
+		local dd = sqrt((u.x - T.x) ^ 2 + (u.z - T.z) ^ 2) - (side.plateReach or T.radius or 0.0)
+		if AAI_DPS.Damage(u.side, side, max(1.0, dd)) <= eps then return end
+		u.hp0 = Squad_GetHealth(s)
+		members[#members + 1] = u
+	end)
+	if #members == 0 then return nil, 0 end
+	local threats = {}
+	local tid = Squad_GetID(tgt)
+	local sg = SGroup_CreateIfNotFound("aai_trade_threats")
+	World_GetSquadsNearPoint(player, sg, Squad_GetPosition(tgt), P.Trade_ThreatReach, OT_Enemy)
+	for i = 1, SGroup_CountSpawned(sg) do
+		local e = SGroup_GetSpawnedSquadAt(sg, i)
+		if Squad_GetID(e) ~= tid and Squad_Count(e) > 0 and not Squad_IsRetreating(e) and Player_CanSeeSquad(player, e, false) then
+			local u = AAI_Trade.Unit(e, BP_GetName(Squad_GetBlueprint(e)), false, now)
+			if u then
+				if not (Squad_HasTeamWeapon(e) or TEUtils.IsSquadStatic(e)) then u.speed = AAI_POI.SquadSpeed(e) end
+				if Squad_HasTeamWeapon(e) then u.arc = AAI_Trade.GunArc(e, BP_GetName(Squad_GetBlueprint(e))) end
+				threats[#threats + 1] = u
+			end
+		end
+	end
+	local fog = 0
+	local list = AAI_Tasking_Var.danger and AAI_Tasking_Var.danger[teamIndex]
+	if list then
+		local r2 = P.Trade_ThreatReach ^ 2
+		for key, e in otable_pairs(list) do
+			if e.kind == "atgun" and (e.till or 0.0) >= now and not e.packed and e.bp
+					and (e.x - T.x) ^ 2 + (e.z - T.z) ^ 2 <= r2 then
+				local seen = false
+				if ssub(key, 1, 1) == "s" then
+					local id = tonumber(ssub(key, 2))
+					seen = id ~= nil and Squad_IsValid(id) and Player_CanSeeSquad(player, Squad_FromID(id), false)
+				end
+				local row = not seen and AAI_DPS.Row(e.bp)
+				if row then
+					fog = fog + 1
+					threats[#threats + 1] = { side = { row = row, hp = row.hp, cover = 0, moving = false, vet = 0, strength = 1.0, state = 0 },
+						x = e.x, z = e.z, share = e.conf or 1.0,
+						arc = e.hx and { hx = e.hx, hz = e.hz, cos = cos(e.ha or P.Danger_ATGunHalfAngle) } or nil }
+				end
+			end
+		end
+	end
+	return { target = T, members = members, threats = threats }, fog
+end
+
+---The enemy vehicles a team sees within Trade_JoinReach of one of its own vehicles, nearest first (by the nearest of
+---them), not retreating, and none `skip` holds (by squad id).
+---@param teamIndex integer
+---@param player Player the team's AI player, for sight
+---@param skip table<integer, boolean>?
+---@return integer[] ids
+function AAI_Trade.Targets(teamIndex, player, skip)
+	local P = AAI_Personality
+	local ids, near = {}, {}
+	local sg = SGroup_CreateIfNotFound("aai_trade_targets")
+	AAI_C.ForEachSquadInfo(function(si)
+		local s = si.squad
+		if not Squad_IsValid(si.squadID) or Squad_Count(s) == 0 or not TEUtils.IsSquadVehicle(s)
+				or TEUtils.TeamIndex(Squad_GetPlayerOwner(s)) ~= teamIndex then return end
+		local p = Squad_GetPosition(s)
+		World_GetSquadsNearPoint(player, sg, p, P.Trade_JoinReach, OT_Enemy)
+		for i = 1, SGroup_CountSpawned(sg) do
+			local e = SGroup_GetSpawnedSquadAt(sg, i)
+			local id = Squad_GetID(e)
+			if not (skip and skip[id]) and TEUtils.IsSquadVehicle(e) and Squad_Count(e) > 0 and not Squad_IsRetreating(e)
+					and Player_CanSeeSquad(player, e, false) then
+				local q = Squad_GetPosition(e)
+				local d = sqrt((q.x - p.x) ^ 2 + (q.z - p.z) ^ 2)
+				if not near[id] then ids[#ids + 1] = id end
+				if not near[id] or d < near[id] then near[id] = d end
+			end
+		end
+	end)
+	tsort(ids, function(a, b) if near[a] ~= near[b] then return near[a] < near[b] end return a < b end)
+	return ids
+end
+
+---What happened to a read's target and members since: a `trdo` row once the target is gone or the read's horizon has
+---run.
+---@param now number
+local function settle(now)
+	for j = #pending, 1, -1 do
+		local r = pending[j]
+		local tAlive = Squad_IsValid(r.tid) and Squad_Count(Squad_FromID(r.tid)) > 0
+		if not tAlive or now >= r.till then
+			local md, lost = 0, 0.0
+			for i = 1, #r.ids do
+				local id = r.ids[i]
+				if Squad_IsValid(id) and Squad_Count(Squad_FromID(id)) > 0 then
+					lost = lost + max(0.0, r.hp0[i] - Squad_GetHealth(Squad_FromID(id)))
+				else
+					md, lost = md + 1, lost + r.hp0[i]
+				end
+			end
+			AAI_CombatLog_Trade("trdo", "team", r.team, "tgt", r.tid, "t0", r.t0, "pk", r.pk, "ev", r.ev, "ttk", r.ttk,
+				"dead", tAlive and 0 or 1, "thp0", r.thp0, "thp1", tAlive and Squad_GetHealth(Squad_FromID(r.tid)) or 0.0,
+				"n", #r.ids, "md", md, "mlost", lost, "pdsum", r.pdsum, "mdmg", r.mdmg)
+			tremove(pending, j)
+		end
+	end
+end
+
+---Every Trade_LogInterval while the recorder runs: what has followed the team's earlier reads (`trdo`), then a read
+---(AAI_Trade.Read) of each of the Trade_LogTargets nearest enemy vehicles the team's vehicles see within
+---Trade_JoinReach that has no read waiting (`trd`). Nothing here gives an order.
+---@param teamIndex integer
+---@param now number
+---@return number cost
+function AAI_Trade.Log(teamIndex, now)
+	if not AAI_CombatLog then return 0.0 end
+	if now < (nextPass[teamIndex] or 0.0) then return 0.0 end
+	local P = AAI_Personality
+	nextPass[teamIndex] = now + P.Trade_LogInterval
+	settle(now)
+	local player = AAI_FirstPlayers and AAI_FirstPlayers[teamIndex]
+	if not player then return PASS_COST end
+	local waiting = {}
+	for j = 1, #pending do waiting[pending[j].tid] = true end
+	local ids = AAI_Trade.Targets(teamIndex, player, waiting)
+	local cost = PASS_COST
+	for n = 1, min(#ids, P.Trade_LogTargets) do
+		local tgt = Squad_FromID(ids[n])
+		local op, fog = AAI_Trade.Gather(teamIndex, player, tgt, now)
+		cost = cost + READ_COST
+		if op then
+			local r = AAI_Trade.Read(op)
+			cost = cost + AAI_Trade.ReadCost(r)
+			local M = op.members
+			local ids0, hp0 = {}, {}
+			local nv, pdsum, mdmg, mprice = 0, 0.0, 0.0, 0.0
+			local pf, ps, pr = 0, 0, 0
+			for i = 1, #M do
+				ids0[i], hp0[i] = M[i].id, M[i].hp0
+				if M[i].ent then nv = nv + 1 end
+				pdsum, mdmg, mprice = pdsum + r.pd[i], mdmg + r.dmg[i], mprice + (M[i].price or 0.0)
+				local pl = r.plates[i]
+				if pl == 1 then pf = pf + 1 elseif pl == 2 then ps = ps + 1 elseif pl == 3 then pr = pr + 1 end
+			end
+			local T = op.target
+			local mids, rids = {}, {}
+			for i = 1, #M do mids[i] = sformat("%d", M[i].id) end
+			for k = 1, #op.threats do
+				local id = op.threats[k].id
+				if id then rids[#rids + 1] = sformat("%d", id) end
+			end
+			AAI_CombatLog_Trade("trd", "team", teamIndex, "tgt", ids[n], "tbp", T.name, "thp", T.side.hp,
+				"tmax", T.side.row.hp, "tpr", T.price, "n", #M, "nv", nv, "nt", #op.threats - fog, "nf", fog,
+				"pf", pf, "ps", ps, "pr", pr, "pk", r.pk, "ttk", r.ttk, "dealt", r.dealt, "gain", r.gain, "loss", r.loss,
+				"ev", r.ev, "pdsum", pdsum, "mdmg", mdmg, "mpr", mprice, "exp", r.exposed,
+				"mids", #mids > 0 and tconcat(mids, ",") or nil, "rids", #rids > 0 and tconcat(rids, ",") or nil)
+			pending[#pending + 1] = { team = teamIndex, tid = ids[n], t0 = now, till = now + P.Trade_Horizon, pk = r.pk,
+				ev = r.ev, ttk = r.ttk, thp0 = T.side.hp, ids = ids0, hp0 = hp0, pdsum = pdsum, mdmg = mdmg }
+		end
+	end
+	return cost
+end
+
+--#endregion Log

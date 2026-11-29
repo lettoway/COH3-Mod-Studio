@@ -1,0 +1,941 @@
+-- Snipers (docs/context/aai.md, *Snipers*). A sniper is a value unit: one man, never reinforced, a squad's
+-- price. It fights from the edge of its reach, gives ground to what can reach it, steps sideways for a line,
+-- leaves before it is caught or its way home is cut, and with an enemy sniper about it stands camouflaged in
+-- cover under hold fire until it has the shot at that sniper. AAI_Sniper.Control runs it from
+-- AAI_C.FUnitControl. The team's memory of enemy snipers is fed by every squad update's scan
+-- (AAI_Sniper.Register) and by hits from snipers the team does not see (AAI_Sniper.Suspect, from the danger
+-- read's attackers). Every spot weight is on one scale, where a target in reach with a line is worth 1.
+
+AAI_Sniper = { __skipsave = true }
+
+local max = math.max
+local min = math.min
+local sqrt = math.sqrt
+local abs = math.abs
+local cos = math.cos
+local sin = math.sin
+local pi = math.pi
+local eps = 0.0001
+
+---@class AAI_Sniper_Belief one enemy sniper a team remembers
+---@field id integer
+---@field x number where it was seen, or where a hit says it shot from
+---@field z number
+---@field t number game time of that
+---@field r number metres of doubt then
+---@field suspect boolean read from a hit, never seen there
+
+---@class AAI_Sniper_State a sniper's own control state (AAI_SquadInfo.sn)
+---@field moveUntil number a re-site's walk is left alone until this game time
+---@field searchAt number when the stand was last weighed against other spots
+---@field shotAt number the last game time it was firing
+---@field hereX number where it has stood firing since `hereAt`
+---@field hereZ number
+---@field hereAt number? when it began firing from there
+---@field castAt number when the last hold-fire switch was sent
+---@field holdOn boolean what the last hold-fire read wanted
+---@field holdSeen boolean? the engine has shown hold fire on for this squad
+---@field holdTries integer? switches on sent
+---@field holdBlind boolean? hold fire's state never read: left alone (AAI_Sniper.HoldFlip)
+---@field focusID integer? the enemy sniper it was last set on
+---@field focusAt number
+---@field lastG number the keep pressure at the last read
+---@field ids integer[] the enemies' ids at the last read
+---@field ds number[] their distances then
+---@field readAt number when that read was
+
+---@class AAI_Sniper_Read one sniper's read of its scan
+---@field n integer
+---@field sq Squad[]
+---@field id integer[]
+---@field x number[]
+---@field z number[]
+---@field d number[] metres from the sniper
+---@field reach number[] its weapons' reach, Sniper_ReachCap at most
+---@field kind integer[] AAI_Sniper.Kind
+---@field w number[] its weight: what the team sees of it, less pinned or suppressed
+---@field seen number[] AAI_D.VisibilityMult
+---@field close number[] metres a second it closes on the sniper
+---@field spotted boolean[] a friend other than the sniper stands within Sniper_SpotterSight of it
+
+-- Saved: per team, the enemy snipers it remembers.
+---@type { seen: AAI_Sniper_Belief[][] }?
+AAI_Sniper_Var = nil
+---@type { seen: AAI_Sniper_Belief[][] }?
+local snv = nil
+
+AAI_Sniper.Kind = { Infantry = 1, Vehicle = 2, TeamWeapon = 3, Sniper = 4 }
+local KIND_INF, KIND_VEH, KIND_TW, KIND_SNIPER = 1, 2, 3, 4
+
+-- Scratch, rebuilt each read, never saved.
+---@type AAI_Sniper_Read
+local rd = { n = 0, sq = {}, id = {}, x = {}, z = {}, d = {}, reach = {}, kind = {}, w = {}, seen = {}, close = {}, spotted = {} }
+local top = { n = 0, x = {}, z = {}, cover = {}, s = {}, walk = {} }
+local frX, frZ = {}, {}
+
+--#region Memory
+
+---Puts a sighting or a hit into a team's list. A hit does not move a sighting fresher than the hit's own
+---doubt could have walked (Sniper_DriftSpeed).
+---@param list AAI_Sniper_Belief[]
+---@param id integer
+---@param x number
+---@param z number
+---@param t number
+---@param r number
+---@param suspect boolean
+---@return boolean noted false when a fresher sighting kept its place
+function AAI_Sniper.Note(list, id, x, z, t, r, suspect)
+	for i = 1, #list do
+		local b = list[i]
+		if b.id == id then
+			if suspect and not b.suspect and t - b.t < r / max(eps, AAI_Personality.Sniper_DriftSpeed) then return false end
+			b.x, b.z, b.t, b.r, b.suspect = x, z, t, r, suspect
+			return true
+		end
+	end
+	list[#list + 1] = { id = id, x = x, z = z, t = t, r = r, suspect = suspect }
+	return true
+end
+
+---Drops the beliefs past their memory, and the snipers that are gone.
+---@param list AAI_Sniper_Belief[]
+---@param now number
+---@param valid? fun(id: integer): boolean
+function AAI_Sniper.Prune(list, now, valid)
+	local P = AAI_Personality
+	for i = #list, 1, -1 do
+		local b = list[i]
+		local mem = b.suspect and P.Sniper_MemorySuspect or P.Sniper_MemorySeen
+		if now - b.t >= mem or valid and not valid(b.id) then table.remove(list, i) end
+	end
+end
+
+---Every enemy sniper in an update's scan the team sees is remembered where it stands.
+---@param player Player
+---@param teamIndex integer
+---@param sg SGroup the update's enemy scan, retreating squads out
+---@return number cost
+function AAI_Sniper.Register(player, teamIndex, sg)
+	local list = snv and snv.seen[teamIndex]
+	if not list then return 0.0 end
+	local n = SGroup_CountSpawned(sg)
+	local now = World_GetGameTime()
+	for i = 1, n do
+		local e = SGroup_GetSpawnedSquadAt(sg, i)
+		if Squad_IsOfType(e, "sniper") and AAI_D.CanSeeSquad(player, e) then
+			local p = Squad_GetPosition(e)
+			AAI_Sniper.Note(list, Squad_GetID(e), p.x, p.z, now, 0.0, false)
+			-- In the team's danger list too, so walks and tasks keep out of its reach (AAI_Tasking.DangerAt).
+			AAI_Tasking.DangerSeen(teamIndex, "s" .. Squad_GetID(e), "sniper", p.x, p.z, 0.0, 0.0, nil,
+				Squad_GetEffectiveMaxWeaponRange(e), BP_GetName(Squad_GetBlueprint(e)))
+		end
+	end
+	if #list > 0 then AAI_Sniper.Prune(list, now, Squad_IsValid) end
+	return 0.001 * n
+end
+
+---A hit on one of the team's squads from a sniper it does not see: the sniper is believed where the shot came
+---from, out to Sniper_SuspectReach, with Sniper_SuspectSpread metres of doubt -- the crack and the tracer say
+---which way, not where.
+---@param player Player
+---@param teamIndex integer
+---@param pos Position the squad hit
+---@param sg SGroup its last attackers
+function AAI_Sniper.Suspect(player, teamIndex, pos, sg)
+	local list = snv and snv.seen[teamIndex]
+	if not list then return end
+	local P = AAI_Personality
+	for i = 1, SGroup_CountSpawned(sg) do
+		local a = SGroup_GetSpawnedSquadAt(sg, i)
+		if Squad_IsOfType(a, "sniper") and not AAI_D.CanSeeSquad(player, a) then
+			local p = Squad_GetPosition(a)
+			local dx, dz = p.x - pos.x, p.z - pos.z
+			local d = sqrt(dx * dx + dz * dz)
+			local f = d > P.Sniper_SuspectReach and P.Sniper_SuspectReach / d or 1.0
+			local bx, bz = pos.x + dx * f, pos.z + dz * f
+			if AAI_Sniper.Note(list, Squad_GetID(a), bx, bz, World_GetGameTime(), P.Sniper_SuspectSpread, true) then
+				AAI_Tasking.DangerSeen(teamIndex, "s" .. Squad_GetID(a), "sniper", bx, bz, 0.0, 0.0, nil,
+					P.Sniper_DefaultRange, BP_GetName(Squad_GetBlueprint(a)), nil, P.Sniper_SuspectSpread)
+			end
+		end
+	end
+end
+
+---How hard the remembered enemy snipers bear on (x, z): each one's trust -- fading over its memory, at
+---Sniper_SuspectTrust for one only read from a hit -- wherever its reach (Sniper_ThreatReach), widened by its
+---doubt and the ground it could have walked since (Sniper_DriftSpeed, to Sniper_DriftMax), takes in the point,
+---fading over Sniper_ThreatFade past it. Also the nearest such belief, its distance and its trust.
+---@param list AAI_Sniper_Belief[]?
+---@param x number
+---@param z number
+---@param now number
+---@return number threat
+---@return AAI_Sniper_Belief? nearest
+---@return number? distance
+---@return number trust
+function AAI_Sniper.ThreatOf(list, x, z, now)
+	if not list then return 0.0, nil, nil, 0.0 end
+	local P = AAI_Personality
+	local h, best, bestD, bestT = 0.0, nil, nil, 0.0
+	for i = 1, #list do
+		local b = list[i]
+		local age = now - b.t
+		local mem = b.suspect and P.Sniper_MemorySuspect or P.Sniper_MemorySeen
+		if age < mem then
+			local trust = (1.0 - age / mem) * (b.suspect and P.Sniper_SuspectTrust or 1.0)
+			local drift = min(P.Sniper_DriftMax, b.r + max(0.0, age) * P.Sniper_DriftSpeed)
+			local dx, dz = b.x - x, b.z - z
+			local d = sqrt(dx * dx + dz * dz)
+			local reach = P.Sniper_ThreatReach + drift
+			local share = d <= reach and 1.0 or max(0.0, 1.0 - (d - reach) / max(eps, P.Sniper_ThreatFade))
+			if share > 0.0 then
+				h = h + trust * share
+				if not bestD or d < bestD then best, bestD, bestT = b, d, trust end
+			end
+		end
+	end
+	return h, best, bestD, bestT
+end
+
+---Every team forgets every enemy sniper (a fixture's clean field).
+function AAI_Sniper.Forget()
+	if not snv then return end
+	for team = 1, 2 do snv.seen[team] = {} end
+end
+
+---@param teamIndex integer the team that remembers
+---@param x number
+---@param z number
+---@param now number
+---@return number threat
+---@return AAI_Sniper_Belief? nearest
+---@return number? distance
+---@return number trust
+function AAI_Sniper.Threat(teamIndex, x, z, now)
+	return AAI_Sniper.ThreatOf(snv and snv.seen[teamIndex], x, z, now)
+end
+
+--#endregion
+
+--#region Reads
+
+---Fills the read from the update's enemy scan: where each squad stands, its reach (Sniper_ReachCap at most,
+---Sniper_DefaultReach when the engine gives none), its kind, its weight -- what the team sees of it
+---(AAI_D.VisibilityMult, RetreatTactic_CannotSeeMult at least), less for one pinned or suppressed -- and how
+---fast it closes, from the last read's distances; and whether a friend other than the sniper stands near enough
+---to spot it.
+---@param st AAI_Sniper_State
+---@param squad Squad
+---@param player Player
+---@param pos Position
+---@param enemies SGroup
+---@param friends SGroup
+---@param now number
+---@return AAI_Sniper_Read
+---@return number cost
+function AAI_Sniper.ReadEnemies(st, squad, player, pos, enemies, friends, now)
+	local P = AAI_Personality
+	local selfID = Squad_GetID(squad)
+	local nf = 0
+	for i = 1, SGroup_CountSpawned(friends) do
+		local f = SGroup_GetSpawnedSquadAt(friends, i)
+		if Squad_GetID(f) ~= selfID and not TEUtils.IsSquadPlane(f) and not Squad_IsRetreating(f) then
+			local p = Squad_GetPosition(f)
+			nf = nf + 1
+			frX[nf], frZ[nf] = p.x, p.z
+		end
+	end
+	local prevIds, prevDs = st.ids, st.ds
+	local dt = now - (st.readAt or now)
+	local ids, ds = {}, {}
+	local n = 0
+	local spot = P.Sniper_SpotterSight * P.Sniper_SpotterSight
+	for i = 1, SGroup_CountSpawned(enemies) do
+		local e = SGroup_GetSpawnedSquadAt(enemies, i)
+		if not TEUtils.IsSquadPlane(e) then
+			n = n + 1
+			local p = Squad_GetPosition(e)
+			local id = Squad_GetID(e)
+			local dx, dz = p.x - pos.x, p.z - pos.z
+			local d = sqrt(dx * dx + dz * dz)
+			local kind = KIND_INF
+			if TEUtils.IsSquadVehicle(e) then
+				kind = KIND_VEH
+			elseif Squad_IsOfType(e, "sniper") then
+				kind = KIND_SNIPER
+			elseif Squad_HasTeamWeapon(e) then
+				kind = KIND_TW
+			end
+			local reach = Squad_GetEffectiveMaxWeaponRange(e) or 0.0
+			if reach <= eps then reach = P.Sniper_DefaultReach end
+			local seen = AAI_D.VisibilityMult(player, e)
+			local w = max(seen, P.RetreatTactic_CannotSeeMult)
+			if Squad_IsPinned(e) then
+				w = w * P.Sniper_PinnedShare
+			elseif Squad_IsSuppressed(e) then
+				w = w * P.Sniper_SuppressedShare
+			end
+			local close = 0.0
+			if prevIds and prevDs and dt > 0.2 then
+				for j = 1, #prevIds do
+					if prevIds[j] == id then
+						close = max(-P.Sniper_ClosingCap, min(P.Sniper_ClosingCap, (prevDs[j] - d) / dt))
+						break
+					end
+				end
+			end
+			local spotted = false
+			for j = 1, nf do
+				if (frX[j] - p.x) ^ 2 + (frZ[j] - p.z) ^ 2 <= spot then spotted = true break end
+			end
+			rd.sq[n], rd.id[n], rd.x[n], rd.z[n], rd.d[n] = e, id, p.x, p.z, d
+			rd.reach[n], rd.kind[n], rd.w[n], rd.seen[n] = min(reach, P.Sniper_ReachCap), kind, w, seen
+			rd.close[n], rd.spotted[n] = close, spotted
+			ids[n], ds[n] = id, d
+		end
+	end
+	for i = rd.n, n + 1, -1 do rd.sq[i] = nil end
+	rd.n = n
+	st.ids, st.ds, st.readAt = ids, ds, now
+	return rd, P.Sniper_EnemyCost * n
+end
+
+---The keep pressure at (x, z): every mobile enemy and team weapon whose reach takes in the point -- a mobile one's
+---with Sniper_KeepMargin more and the ground it closes in Sniper_KeepLead seconds -- by how far inside over
+---Sniper_KeepSpan (1.5 at most), times its weight and its kind (Sniper_VehicleMult, Sniper_TeamWeaponMult).
+---Only what can reach the sniper presses it: past that line it is the sniper's to shoot. Enemy snipers are the
+---hunt's to answer.
+---@param r AAI_Sniper_Read
+---@param x number
+---@param z number
+---@return number
+function AAI_Sniper.Pressure(r, x, z)
+	local P = AAI_Personality
+	local g = 0.0
+	for i = 1, r.n do
+		local k = r.kind[i]
+		if k ~= KIND_SNIPER then
+			local dx, dz = r.x[i] - x, r.z[i] - z
+			local keep = r.reach[i]
+			if k ~= KIND_TW then keep = keep + P.Sniper_KeepMargin + P.Sniper_KeepLead * max(0.0, r.close[i]) end
+			local inside = (keep - sqrt(dx * dx + dz * dz)) / max(eps, P.Sniper_KeepSpan)
+			if inside > 0.0 then
+				local mult = k == KIND_VEH and P.Sniper_VehicleMult or k == KIND_TW and P.Sniper_TeamWeaponMult or 1.0
+				g = g + r.w[i] * mult * min(1.5, inside)
+			end
+		end
+	end
+	return g
+end
+
+---Being caught: the infantry inside Sniper_CaughtDistance and the vehicles inside Sniper_VehicleCaught, by how
+---far in toward Sniper_CaughtNear, times their weight and closing, a vehicle at Sniper_VehicleMult: whatever
+---can be on the sniper before it gets clear on foot.
+---@param r AAI_Sniper_Read
+---@return number
+function AAI_Sniper.Caught(r)
+	local P = AAI_Personality
+	local c = 0.0
+	for i = 1, r.n do
+		local k = r.kind[i]
+		if k == KIND_INF or k == KIND_VEH then
+			local far = k == KIND_VEH and P.Sniper_VehicleCaught or P.Sniper_CaughtDistance
+			local share = (far - r.d[i]) / max(eps, far - P.Sniper_CaughtNear)
+			if share > 0.0 then
+				local closing = max(0.0, r.close[i]) / max(eps, P.DPS_InfantrySpeed)
+				c = c + r.w[i] * (k == KIND_VEH and P.Sniper_VehicleMult or 1.0) * min(1.0, share)
+					* (1.0 + P.Sniper_ClosingWeight * closing)
+			end
+		end
+	end
+	return c
+end
+
+---How cut the way home is from (x, z): every enemy within Sniper_PathWidth of the straight walk to (hx, hz),
+---from half a width behind the start to Sniper_PathDepth along it, by how near the line and how near the start,
+---times its weight. A set-up team weapon is the danger layer's.
+---@param r AAI_Sniper_Read
+---@param x number
+---@param z number
+---@param hx number
+---@param hz number
+---@return number
+function AAI_Sniper.PathCut(r, x, z, hx, hz)
+	local P = AAI_Personality
+	local dx, dz = hx - x, hz - z
+	local len = sqrt(dx * dx + dz * dz)
+	if len < 1.0 then return 0.0 end
+	local ux, uz = dx / len, dz / len
+	local depth = max(1.0, min(len, P.Sniper_PathDepth))
+	local width = max(1.0, P.Sniper_PathWidth)
+	local cut = 0.0
+	for i = 1, r.n do
+		if r.kind[i] ~= KIND_TW then
+			local px, pz = r.x[i] - x, r.z[i] - z
+			local along = px * ux + pz * uz
+			if along > -0.5 * width and along < depth then
+				local side = abs(px * uz - pz * ux)
+				if side < width then
+					cut = cut + r.w[i] * (1.0 - side / width) * (1.0 - max(0.0, along) / depth)
+				end
+			end
+		end
+	end
+	return cut
+end
+
+---The best shot from (x, z): an enemy the team sees (Sniper_SeenFloor) inside `range` less Sniper_RangeMargin,
+---infantry and team weapons worth 1 and an enemy sniper Sniper_CounterWeight, or the believed enemy sniper
+---`bel` at its `trust`. With `lines`, only through a line past the blockers (AAI_C.LatticeSees, which reads
+---clear before the cover map is built), Sniper_ShotTargets tests at most. A target nobody but the sniper spots
+---is worth Sniper_UnspottedShare from past Sniper_SightRange.
+---@param r AAI_Sniper_Read
+---@param x number
+---@param z number
+---@param range number the sniper's weapon reach
+---@param lines boolean
+---@param bel AAI_Sniper_Belief? an enemy sniper believed and not in the read as seen
+---@param trust number
+---@return number worth
+---@return integer tests
+---@return integer? index the read's index of the target, nil for none or the belief
+---@return number seenWorth the best of the targets it sees, the belief left out: what it could fire at
+function AAI_Sniper.ShotAt(r, x, z, range, lines, bel, trust)
+	local P = AAI_Personality
+	local reach = range - P.Sniper_RangeMargin
+	local best, bestI, tests = 0.0, nil, 0
+	local here = lines and World_Pos(x, 0.0, z) or nil
+	for i = 1, r.n do
+		local k = r.kind[i]
+		if k ~= KIND_VEH and r.seen[i] >= P.Sniper_SeenFloor then
+			local dx, dz = r.x[i] - x, r.z[i] - z
+			local d = sqrt(dx * dx + dz * dz)
+			if d <= reach then
+				local worth = k == KIND_SNIPER and P.Sniper_CounterWeight or 1.0
+				if d > P.Sniper_SightRange and not r.spotted[i] then worth = worth * P.Sniper_UnspottedShare end
+				if worth > best then
+					if not lines then
+						best, bestI = worth, i
+					elseif tests < P.Sniper_ShotTargets then
+						tests = tests + 1
+						if AAI_C.LatticeSees(here--[[@as Position]], World_Pos(r.x[i], 0.0, r.z[i]), range) ~= false then best, bestI = worth, i end
+					end
+				end
+			end
+		end
+	end
+	local seenBest = best
+	if bel and trust > 0.0 then
+		local dx, dz = bel.x - x, bel.z - z
+		if dx * dx + dz * dz <= reach * reach then
+			local worth = P.Sniper_CounterWeight * trust
+			if worth > best then
+				if not lines then
+					best, bestI = worth, nil
+				else
+					tests = tests + 1
+					if AAI_C.LatticeSees(here--[[@as Position]], World_Pos(bel.x, 0.0, bel.z), range) ~= false then best, bestI = worth, nil end
+				end
+			end
+		end
+	end
+	return best, tests, bestI, seenBest
+end
+
+---The cover a cover-map value stands for, against camouflage: 0 under light cover, 1 in light, the
+---Sniper_HeavyCoverShare in heavy.
+---@param v number? AAI_CoverMap.At's scale (TEUtils.GetCoverValue)
+---@return number
+function AAI_Sniper.CamoCover(v)
+	if not v then return 0.0 end
+	if v >= TEUtils.GetCoverValue("tp_heavy_cover") then return AAI_Personality.Sniper_HeavyCoverShare end
+	if v >= TEUtils.GetCoverValue("tp_light_cover") then return 1.0 end
+	return 0.0
+end
+
+---A stand's worth from its parts: the shot, the camouflage cover (Sniper_CoverWeight, Sniper_HuntCoverWeight more
+---per unit of enemy sniper threat), less the keep pressure, the way home cut and the walk.
+---@param cover number
+---@param shot number
+---@param g number
+---@param cut number
+---@param walk number metres
+---@param threat number enemy sniper threat
+---@return number
+function AAI_Sniper.SpotScore(cover, shot, g, cut, walk, threat)
+	local P = AAI_Personality
+	return shot + P.Sniper_CoverWeight * (1.0 + P.Sniper_HuntCoverWeight * threat) * cover
+		- P.Sniper_CloseWeight * g - P.Sniper_PathWeight * cut - P.Sniper_WalkWeight * walk
+end
+
+---Leaving: the squad's own danger read over 0 at Sniper_DangerShare, being caught (Sniper_CaughtWeight), the way
+---home cut (Sniper_PathExitWeight) as far as anything presses (keep pressure and being caught,
+---Sniper_PathCombatShare in a fight, 1 at most), and its lost health to Sniper_HurtPower (Sniper_HurtWeight,
+---Sniper_HurtCalmShare of it when nothing is hitting it), against what its health is worth on the field
+---(Sniper_ExitMargin at full health), friends standing between it and the fight (Sniper_ScreenRelief for two) and
+---a stand nearby that sheds the pressure (Sniper_EscapeRelief), which counts for nothing once it is caught. Over 0
+---it goes. A danger read under 0 is the team's fight going well, which shields no one-man squad being shot.
+---@param demand number the squad's retreat demand
+---@param caught number
+---@param g number keep pressure where it stands
+---@param cut number the way home cut
+---@param hp number
+---@param hit boolean something is hitting it
+---@param inCombat boolean
+---@param screen integer friends between it and the fight
+---@param escape number 0..1, the share of the pressure the best stand nearby sheds
+---@return number exit
+---@return number hurt the health term, for the recorder
+function AAI_Sniper.ExitScore(demand, caught, g, cut, hp, hit, inCombat, screen, escape)
+	local P = AAI_Personality
+	local press = min(1.0, g + caught + (inCombat and P.Sniper_PathCombatShare or 0.0))
+	local hurt = P.Sniper_HurtWeight * max(0.0, 1.0 - hp) ^ P.Sniper_HurtPower * (hit and 1.0 or P.Sniper_HurtCalmShare)
+	return P.Sniper_DangerShare * max(0.0, demand) + P.Sniper_CaughtWeight * caught + P.Sniper_PathExitWeight * cut * press + hurt
+		- P.Sniper_ExitMargin * max(0.0, hp)
+		- P.Sniper_ScreenRelief * min(1.0, screen * 0.5)
+		- P.Sniper_EscapeRelief * max(0.0, min(1.0, escape)) * max(0.0, 1.0 - caught), hurt
+end
+
+---Hold fire's read (ABILITY.COMMON.HOLD_FIRE): the enemy sniper threat (Sniper_HoldFireHunted, half out of
+---cover) and the keep pressure while camouflaged (Sniper_HoldFireClose) against the best shot it can take from
+---where it stands (Sniper_HoldFireShot), and an enemy sniper in that shot (Sniper_HoldFireCounter): what the
+---hold was kept for. On over Sniper_HoldFireBand, off under minus it, as it was in between.
+---@param on boolean
+---@param threat number
+---@param covered boolean
+---@param g number
+---@param camo boolean
+---@param shot number the best target it sees in reach, worth as AAI_Sniper.ShotAt counts it
+---@param counter boolean that target is an enemy sniper
+---@return boolean want
+---@return number read
+function AAI_Sniper.HoldWant(on, threat, covered, g, camo, shot, counter)
+	local P = AAI_Personality
+	local v = P.Sniper_HoldFireHunted * threat * (covered and 1.0 or 0.5)
+		+ (camo and P.Sniper_HoldFireClose * g or 0.0)
+		- P.Sniper_HoldFireShot * shot
+		- (counter and P.Sniper_HoldFireCounter or 0.0)
+	if on then return v > -P.Sniper_HoldFireBand, v end
+	return v > P.Sniper_HoldFireBand, v
+end
+
+--#endregion
+
+--#region Control
+
+---Whether the module sends this sniper home rather than the squad update's retreat verdict: unit control will run it
+---this update (its lock lets unit control act, an enemy is in its scan, it is neither in a building nor retreating), and
+---its exit weighs the same danger read against what else it knows. Anything else leaves the verdict as it is.
+---@param setting AAI_UnitControlSetting?
+---@param lock AAI_LockStatus
+---@param closestEnemy Squad|Entity|nil
+---@param squad Squad
+---@return boolean
+function AAI_Sniper.Owns(setting, lock, closestEnemy, squad)
+	return setting ~= nil and setting.sniper == true and closestEnemy ~= nil and AAI_C.UnitControlFree(lock)
+		and not Squad_IsInHoldEntity(squad) and not Squad_IsRetreating(squad)
+end
+
+---Switches hold fire toward `want`: not while walking, which the cast would stop, nor within
+---Sniper_HoldFireRecast of the last switch. A fault guard: two switches on that the engine never showed
+---(`Squad_IsDoingAbility`) mean its state does not read for this squad, and hold fire is left alone from
+---then on (`holdBlind`), off after the second switch, rather than flipped every recast.
+---@param st AAI_Sniper_State
+---@param squad Squad
+---@param player Player
+---@param want boolean
+---@param now number
+---@return boolean? on nil for a squad without the ability
+---@return string? sent "on" or "off"
+function AAI_Sniper.HoldFlip(st, squad, player, want, now)
+	local ab = ABILITY.COMMON.HOLD_FIRE
+	if not Squad_HasAbility(squad, ab) then return nil, nil end
+	local on = Squad_IsDoingAbility(squad, ab)
+	if on then st.holdSeen = true end
+	if st.holdBlind or on == want or Squad_IsMoving(squad)
+			or now - (st.castAt or -1e9) < AAI_Personality.Sniper_HoldFireRecast
+			or not Squad_CanCastAbilityOnSquad(squad, ab, squad) then
+		return on, nil
+	end
+	if want and not st.holdSeen and (st.holdTries or 0) >= 2 then
+		st.holdBlind = true
+		return on, nil
+	end
+	local sg = SGroup_CreateIfNotFound("aai_sniper_holdfire")
+	SGroup_Single(sg, squad)
+	LocalCommand_SquadAbility(player, sg, ab, false, false)
+	st.castAt = now
+	if want then st.holdTries = (st.holdTries or 0) + 1 end
+	return on, want and "on" or "off"
+end
+
+---Keeps the K best cells of a search by their cheap score, best first.
+---@param x number
+---@param z number
+---@param cover number
+---@param s number
+---@param walk number
+---@param k integer
+local function topInsert(x, z, cover, s, walk, k)
+	local n = top.n
+	if n >= k and s <= top.s[n] then return end
+	local i = n < k and n + 1 or n
+	while i > 1 and top.s[i - 1] < s do
+		top.x[i], top.z[i], top.cover[i], top.s[i], top.walk[i] = top.x[i - 1], top.z[i - 1], top.cover[i - 1], top.s[i - 1], top.walk[i - 1]
+		i = i - 1
+	end
+	top.x[i], top.z[i], top.cover[i], top.s[i], top.walk[i] = x, z, cover, s, walk
+	if n < k then top.n = n + 1 end
+end
+
+---The stands within Sniper_SpotRadius worth a second look, best Sniper_SpotTop first by their cheap score
+---(AAI_Sniper.SpotScore with the shot unread for lines): the cover map's cells, live barrages out, or, before
+---the map is built, two rings of eight round the sniper. Cells within Sniper_HereRadius are the stand itself.
+---@param r AAI_Sniper_Read
+---@param pos Position
+---@param hx number
+---@param hz number
+---@param range number
+---@param threat number
+---@param bel AAI_Sniper_Belief?
+---@param trust number
+---@param teamIndex integer
+---@return integer cells looked at
+function AAI_Sniper.Candidates(r, pos, hx, hz, range, threat, bel, trust, teamIndex)
+	local P = AAI_Personality
+	local k = P.Sniper_SpotTop
+	top.n = 0
+	local function cheap(cx, cz, v, dist)
+		if dist < P.Sniper_HereRadius then return 0.0 end
+		local cover = AAI_Sniper.CamoCover(v)
+		local shot = AAI_Sniper.ShotAt(r, cx, cz, range, false, bel, trust)
+		topInsert(cx, cz, cover, AAI_Sniper.SpotScore(cover, shot, AAI_Sniper.Pressure(r, cx, cz),
+			AAI_Sniper.PathCut(r, cx, cz, hx, hz), dist, threat), dist, k)
+		return 0.0
+	end
+	local looked = 0
+	if AAI_CoverMap.Ready() then
+		local _, _, _, _, n = AAI_CoverMap.Best(pos.x, pos.z, P.Sniper_SpotRadius, 0.0, cheap, teamIndex)
+		looked = n
+	end
+	if looked == 0 then
+		for ring = 1, 2 do
+			local rr = P.Sniper_SpotRadius * ring * 0.5
+			for a = 0, 7 do
+				local ang = a * pi * 0.25
+				local cx, cz = pos.x + cos(ang) * rr, pos.z + sin(ang) * rr
+				cheap(cx, cz, AAI_CoverMap.At(cx, cz) or 0.0, rr)
+				looked = looked + 1
+			end
+		end
+	end
+	return looked
+end
+
+---One update of a sniper with an enemy in its scan (AAI_C.FUnitControl): the verdict is "retreat" for the caller
+---to send home, "held" for an update it has spent, "free" for one with nothing near enough to stand for (the caller
+---hands it to tasking), nil to leave the squad to the rest of unit control (none in its scan, or in a building).
+---@param si AAI_SquadInfo
+---@param setting AAI_UnitControlSetting
+---@param player Player
+---@param teamIndex integer
+---@param pos Position
+---@param enemies SGroup the update's enemy scan
+---@param friends SGroup the update's friendly scan
+---@param closestEnemy Squad|Entity|nil
+---@param retreatDemand number the update's danger read
+---@param inCombat boolean
+---@param log table? the recorder's row
+---@return number cost
+---@return "retreat"|"held"|"free"|nil verdict
+function AAI_Sniper.Control(si, setting, player, teamIndex, pos, enemies, friends, closestEnemy, retreatDemand, inCombat, log)
+	local P = AAI_Personality
+	local squad = si.squad
+	local now = World_GetGameTime()
+	local st = si.sn
+	if not st then
+		st = { moveUntil = 0.0, searchAt = -1e9, shotAt = -1e9, hereX = pos.x, hereZ = pos.z, hereAt = nil,
+			castAt = -1e9, holdOn = false, focusID = nil, focusAt = -1e9, lastG = 0.0, ids = {}, ds = {}, readAt = now }
+		si.sn = st
+	end
+	local cost = P.Sniper_Cost
+	if not closestEnemy or Squad_IsInHoldEntity(squad) then
+		local _, sent = AAI_Sniper.HoldFlip(st, squad, player, false, now)
+		st.holdOn, st.hereAt, st.ids, st.ds = false, nil, {}, {}
+		if log and sent then log.sn_hfc = sent end
+		return cost, nil
+	end
+
+	local r, readCost = AAI_Sniper.ReadEnemies(st, squad, player, pos, enemies, friends, now)
+	cost = cost + readCost
+	local range = Squad_GetEffectiveMaxWeaponRange(squad) or 0.0
+	if range <= eps then range = P.Sniper_DefaultRange end
+	local hq = AAI_D_Var.HQPositions[World_GetPlayerIndex(player)]
+	local hx, hz = hq and hq.x or pos.x, hq and hq.z or pos.z
+	local threat, bel, belD, trust = AAI_Sniper.Threat(teamIndex, pos.x, pos.z, now)
+	-- A believed sniper the read sees is the read's: its shot is counted once.
+	local belSeen = false
+	if bel then
+		for i = 1, r.n do
+			if r.id[i] == bel.id and r.seen[i] >= P.Sniper_SeenFloor then belSeen = true break end
+		end
+	end
+	local belShot = not belSeen and bel or nil
+
+	local hp = Squad_GetHealthPercentage(squad, true)
+	local level = Squad_GetCoverLevel(squad)
+	local coverHere = level >= 2 and P.Sniper_HeavyCoverShare or level >= 1 and 1.0 or 0.0
+	local camo = Squad_IsCamouflaged(squad)
+	local firing = Squad_IsAttacking(squad, P.Sniper_FireWindow)
+	local moved = (pos.x - st.hereX) ^ 2 + (pos.z - st.hereZ) ^ 2 > P.Sniper_HereRadius * P.Sniper_HereRadius
+	if moved then st.hereX, st.hereZ, st.hereAt = pos.x, pos.z, nil end
+	if firing then
+		st.shotAt = now
+		st.hereAt = st.hereAt or now
+	elseif now - st.shotAt > P.Sniper_RevealForget then
+		st.hereAt = nil
+	end
+	local g = AAI_Sniper.Pressure(r, pos.x, pos.z)
+	local caught = AAI_Sniper.Caught(r)
+	-- The stand is weighed against the cells on the read's way home alone (the cells have no belief read);
+	-- leaving weighs the believed infantry along it too.
+	local cutRead = AAI_Sniper.PathCut(r, pos.x, pos.z, hx, hz)
+	local cut = cutRead
+	local enemyTeam = TEUtils.EnemyTeamIndex(teamIndex)
+	if cut < 1.0 then
+		local tx, tz = hx - pos.x, hz - pos.z
+		local tl = sqrt(tx * tx + tz * tz)
+		if tl > 1.0 then
+			local f = min(tl, P.Sniper_PathDepth) / tl
+			local belief, q = AAI_C.ATHuntRouteBelief(pos.x, pos.z, pos.x + tx * f, pos.z + tz * f, enemyTeam)
+			cost = cost + q * P.Tasking_PoiQueryCost
+			cut = max(cut, P.Sniper_PathBeliefShare * belief)
+		end
+	end
+	-- Friends nearer the nearest mobile enemy than the sniper, close by: a screen it can leave the fight to.
+	local screen = 0
+	local ci, cd = nil, nil
+	for i = 1, r.n do
+		local k = r.kind[i]
+		if (k == KIND_INF or k == KIND_VEH) and (not cd or r.d[i] < cd) then ci, cd = i, r.d[i] end
+	end
+	if ci then
+		local rad = P.Sniper_ScreenRadius * P.Sniper_ScreenRadius
+		for i = 1, SGroup_CountSpawned(friends) do
+			local f = SGroup_GetSpawnedSquadAt(friends, i)
+			if Squad_GetID(f) ~= si.squadID and not TEUtils.IsSquadVehicle(f) and not Squad_HasTeamWeapon(f)
+					and not Squad_IsRetreating(f) then
+				local p = Squad_GetPosition(f)
+				if (p.x - pos.x) ^ 2 + (p.z - pos.z) ^ 2 <= rad
+						and (p.x - r.x[ci]) ^ 2 + (p.z - r.z[ci]) ^ 2 < cd * cd then
+					screen = screen + 1
+				end
+			end
+		end
+	end
+	local hit = (si.attackers or 0) > 0
+
+	-- The stand, against the cells round it when something says the stand may be wrong: pressure, being caught,
+	-- an enemy sniper while out of cover, no shot for Sniper_IdleShot with a target near reach, or long firing
+	-- from one place.
+	local shotHere, tests, shotI, seenShot = AAI_Sniper.ShotAt(r, pos.x, pos.z, range, true, belShot, trust)
+	cost = cost + tests * P.Sniper_LineCost
+	-- The engine firing at something is a line, whatever the lattice says.
+	if firing and r.n > 0 then
+		shotHere = max(shotHere, 1.0)
+		seenShot = max(seenShot, 1.0)
+	end
+	local reveal = st.hereAt and min(1.0, (now - st.hereAt) / max(eps, P.Sniper_RevealTime)) or 0.0
+	local near = false
+	for i = 1, r.n do
+		if r.kind[i] ~= KIND_VEH and r.seen[i] >= P.Sniper_SeenFloor and r.d[i] <= range + P.Sniper_AngleReach then near = true break end
+	end
+	if belShot and belD and belD <= range + P.Sniper_AngleReach then near = true end
+	local idle = near and now - st.shotAt >= P.Sniper_IdleShot
+	local walking = now < st.moveUntil and (Squad_IsMoving(squad) or Squad_HasDestination(squad))
+	-- Nothing it could shoot, nothing on it and no enemy sniper about: tasking's, not a stand's, unless it is
+	-- to leave -- the squad update's verdict left that to this read (AAI_Sniper.Owns), which goes on to it below.
+	if not (near or walking or inCombat or g > 0.0 or caught > 0.0 or threat > 0.0)
+			and AAI_Sniper.ExitScore(retreatDemand, caught, g, cut, hp, hit, inCombat, screen, 0.0) <= 0.0 then
+		local _, sent = AAI_Sniper.HoldFlip(st, squad, player, false, now)
+		st.holdOn = false
+		local ti = si.unitControlTargetInfo
+		if ti and ti.active and World_DistanceSquaredPointToPoint(pos, ti.setupPos)
+				> AAI_Personality.UnitControl_KeepSetupDistance ^ 2 then
+			ti.active = false
+		end
+		if log then
+			log.sn_dec, log.sn_g, log.sn_h = "free", g, threat
+			if sent then log.sn_hfc = sent end
+		end
+		return cost, "free"
+	end
+	local want = g > 0.0 or caught > 0.0 or threat > 0.0 and coverHere <= 0.0 or idle or reveal >= 0.5
+	local escalated = g > st.lastG + P.Sniper_EscalateG
+	local search = want and (not walking or caught > 0.0 or escalated)
+		and (now - st.searchAt >= P.Sniper_SearchEvery or escalated)
+	st.lastG = g
+
+	-- A stand it is firing from keeps its aim (Sniper_AimHold): every move starts the rifle's ready-aim again.
+	local stay = AAI_Sniper.SpotScore(coverHere, shotHere, g, cutRead, 0.0, threat)
+		+ (firing and P.Sniper_AimHold or 0.0)
+		- P.Sniper_RevealWeight * reveal
+		- P.Sniper_ExposureWeight * AAI_C.SightExposure(pos.x, pos.z, enemyTeam) * (camo and P.Sniper_CamoExposureShare or 1.0)
+	if AAI_Tasking.DangerAt(teamIndex, pos.x, pos.z, true) > 0 then stay = stay - P.Sniper_DangerWeight end
+	cost = cost + P.Tasking_PoiQueryCost
+	local best, bestX, bestZ, bestG, bestShot, bestCover, bestWalk = nil, nil, nil, nil, nil, nil, nil
+	local cells = 0
+	if search then
+		st.searchAt = now
+		cells = AAI_Sniper.Candidates(r, pos, hx, hz, range, threat, belShot, trust, teamIndex)
+		cost = cost + cells * P.Sniper_CellCost
+		for i = 1, top.n do
+			local x, z = top.x[i], top.z[i]
+			local shot, t = AAI_Sniper.ShotAt(r, x, z, range, true, belShot, trust)
+			tests = tests + t
+			cost = cost + t * P.Sniper_LineCost + P.Tasking_PoiQueryCost
+			local gi = AAI_Sniper.Pressure(r, x, z)
+			local s = AAI_Sniper.SpotScore(top.cover[i], shot, gi, AAI_Sniper.PathCut(r, x, z, hx, hz), top.walk[i], threat)
+				- P.Sniper_ExposureWeight * AAI_C.SightExposure(x, z, enemyTeam) * (top.cover[i] > 0.0 and P.Sniper_CamoExposureShare or 1.0)
+			if AAI_Tasking.DangerAt(teamIndex, x, z, true) > 0 then s = s - P.Sniper_DangerWeight end
+			if not best or s > best then
+				best, bestX, bestZ, bestG, bestShot, bestCover, bestWalk = s, x, z, gi, shot, top.cover[i], top.walk[i]
+			end
+		end
+	end
+	local escape = 0.0
+	if best and g > eps then escape = max(0.0, (g - bestG) / g) end
+
+	local exit, hurt = AAI_Sniper.ExitScore(retreatDemand, caught, g, cut, hp, hit, inCombat, screen, escape)
+	if log then
+		log.sn_g, log.sn_c, log.sn_p, log.sn_h, log.sn_ex, log.sn_hurt = g, caught, cut, threat, exit, hurt
+		log.sn_hd = belD
+		if bel then log.sn_hs = belSeen and 1 or bel.suspect and 2 or 0 end
+		log.sn_camo, log.sn_cov, log.sn_shot, log.sn_rev = camo and 1 or 0, level, shotHere, reveal
+		log.sn_scr, log.sn_esc, log.sn_stay = screen, escape, stay
+		if best then log.sn_best, log.sn_bx, log.sn_bz, log.sn_n = best, bestX, bestZ, cells end
+		log.sn_los = tests
+	end
+	if exit > 0.0 then
+		local _, sent = AAI_Sniper.HoldFlip(st, squad, player, false, now)
+		st.holdOn, st.hereAt = false, nil
+		if log then
+			log.dec, log.sn_dec = "retreat", "exit"
+			if sent then log.sn_hfc = sent end
+		end
+		return cost, "retreat"
+	end
+
+	-- The facing: the read's mobile enemies by weight, the best target leading.
+	local fx, fz, fw = 0.0, 0.0, 0.0
+	for i = 1, r.n do
+		local w = r.w[i] * (i == shotI and 3.0 or 1.0)
+		fx, fz, fw = fx + r.x[i] * w, fz + r.z[i] * w, fw + w
+	end
+	if fw > eps then fx, fz = fx / fw, fz / fw else fx, fz = pos.x * 2.0 - hx, pos.z * 2.0 - hz end
+
+	local targetInfo = si.unitControlTargetInfo
+	if best and best - stay > P.Sniper_MoveMargin and bestX and bestZ then
+		local spot = World_GetNearestInteractablePoint(World_Pos(bestX, 0.0, bestZ))
+		local face = World_Pos(fx, 0.0, fz)
+		local why
+		if (g - (bestG or 0.0)) * P.Sniper_CloseWeight >= (bestShot - shotHere) and g > eps then
+			why = "kite"
+		elseif threat > 0.0 and (bestCover or 0.0) > coverHere and (bestShot or 0.0) <= shotHere then
+			why = "cover"
+		else
+			why = "angle"
+		end
+		QueuedMovement_ClearForSquadID(si.squadID)
+		QueuedMovement_Move(squad, spot, face, false, P.Sniper_MoveRadius)
+		si.movePos = spot
+		st.moveUntil = now + (bestWalk or 0.0) / max(eps, P.DPS_InfantrySpeed) + P.Sniper_MoveHold
+		st.hereAt = nil
+		if targetInfo then targetInfo:Activate(spot, face) end
+		si:Lock(AAI_LockStatus.UnitControl)
+		-- Hold fire is left as it stands for the walk: a cast now would stop it, and a sniper fires
+		-- nothing on the move.
+		if log then
+			log.dec, log.sn_dec, log.mv = "uc_setup", why, "sn" .. why
+			log.uc_walk = World_DistancePointToPoint(pos, spot)
+		end
+		return cost, "held"
+	end
+
+	-- Standing: hold fire by its read, and an enemy sniper in the shot is the target.
+	local counter = shotI ~= nil and r.kind[shotI] == KIND_SNIPER
+	local on = Squad_HasAbility(squad, ABILITY.COMMON.HOLD_FIRE) and Squad_IsDoingAbility(squad, ABILITY.COMMON.HOLD_FIRE)
+	local holdWant, holdRead = AAI_Sniper.HoldWant(on, threat, coverHere > 0.0, g, camo, seenShot, counter)
+	st.holdOn = holdWant
+	local _, sent = AAI_Sniper.HoldFlip(st, squad, player, holdWant, now)
+	local dec = walking and "walk" or "stay"
+	local focus = counter and r.sq[shotI] or nil
+	if focus and not on and not holdWant then
+		local id = r.id[shotI]
+		-- Not over a shot already being aimed: a new order starts the aim again.
+		local cur = SGroup_CreateIfNotFound("aai_sniper_cur")
+		SGroup_Clear(cur)
+		Squad_GetAttackTargets(squad, cur)
+		local aiming = false
+		for j = 1, SGroup_CountSpawned(cur) do
+			if Squad_GetID(SGroup_GetSpawnedSquadAt(cur, j)) == id then aiming = true break end
+		end
+		if not aiming and (st.focusID ~= id or now - st.focusAt >= P.Sniper_FocusRecast) then
+			local own, tgt = SGroup_CreateIfNotFound("aai_sniper_own"), SGroup_CreateIfNotFound("aai_sniper_tgt")
+			SGroup_Single(own, squad)
+			SGroup_Single(tgt, focus)
+			QueuedMovement_ClearForSquadID(si.squadID)
+			LocalCommand_SquadSquadAttack(player, own, tgt, true, true, "", false)
+			st.focusID, st.focusAt = id, now
+		end
+		dec = "counter"
+	end
+	if targetInfo and not walking then targetInfo:Activate(pos, World_Pos(fx, 0.0, fz)) end
+	si:Lock(AAI_LockStatus.UnitControl)
+	local action = nil
+	if dec == "stay" and not on and not holdWant and #setting.generalActions > 0 and setting.actionChance
+			and Rand(0, 100) < setting.actionChance and not AbilityMonitor_SquadUsingAny(si.squadID) then
+		local actionCost
+		actionCost, action = AAI_UnitAction_DoFromWeightedList(si, setting.generalActions, true)
+		cost = cost + actionCost
+		if action then QueuedMovement_ClearForSquadID(si.squadID) end
+	end
+	if log then
+		log.sn_dec = dec
+		log.dec = dec == "counter" and "uc_sncounter" or "uc_setupwell"
+		log.sn_hf, log.sn_hfw, log.sn_hfb = on and 1 or 0, holdRead, st.holdBlind and 1 or nil
+		if sent then log.sn_hfc = sent end
+		if focus then log.sn_tgt = r.id[shotI] end
+		if action then log.sn_act = 1 end
+	end
+	return cost, "held"
+end
+
+--#endregion
+
+--#region Save restore
+
+---Binds the saved memory, building whatever part of it a save does not carry.
+function AAI_Sniper_InitLocals()
+	if type(AAI_Sniper_Var) ~= "table" then AAI_Sniper_Var = {} end
+	local v = AAI_Sniper_Var
+	if type(v.seen) ~= "table" then v.seen = {} end
+	for team = 1, 2 do
+		if type(v.seen[team]) ~= "table" then v.seen[team] = {} end
+	end
+	snv = v
+end
+
+function AAI_Sniper_OnInit()
+	AAI_Sniper_Var = { seen = { {}, {} } }
+	AAI_Sniper_InitLocals()
+end
+
+function AAI_Sniper_OnGameRestore()
+	AAI_Sniper_InitLocals()
+end
+
+Core_RegisterModule("AAI_Sniper")
+
+--#endregion

@@ -1,0 +1,335 @@
+local aai_lockStatus = AAI_LockStatus
+local sqrt = math.sqrt
+-- A driver that began further from its spot than Pounce_Leash is held that far and this much more: standing on its
+-- leash's edge, rounding and the drift as it stops let it go before it moved.
+local LEASH_SLACK = 5.0
+-- A chasing member drives only once the target stands this much past its fight distance, and orders its move again
+-- only once that spot has moved this far: an order given again every update has the engine plan the drive over.
+local CHASE_SLACK = 3.0
+local CHASE_REFRESH = 5.0
+-- A spot it was sent to and has not reached, sent again after this many seconds: something else moved it.
+local CHASE_REISSUE = 4.0
+-- A raid's member is past a point of its way in within this, and at its spot within ARRIVE.
+local ROUTE_PAST = 12.0
+local ARRIVE = 15.0
+-- A chasing member drives back to the side it fights from once off it by more than this angle's cosine (45 degrees).
+local CHASE_COS = 0.7071
+-- A raid's member out of targets waits this long past one read interval for its plan's read, and leaves at once when
+-- hit within the last HIT_WINDOW seconds (`Wait`).
+local WAIT_SLACK = 1.0
+local HIT_WINDOW = 2.0
+
+---A vehicle's part in a team strike, kept by its `owner`: its team's pounce on an enemy vehicle (AAI_Pounce), or its
+---dive on an enemy group (AAI_Dive). One out of its reach waits its turn, standing by a move to where it is, never a
+---stop, so that every vehicle driving in arrives with the last of them; then each gets an attack order on its target,
+---closing to its own range where it is not there already. Once it fires it keeps the target by moves alone
+---(AAI_PounceAction:Chase): the attack order gave its weapon the target and a move keeps it, so the vehicle drives to
+---its fight distance (AAI_Trade.FightDistance) and follows a target that leaves. A pounce's member holds until the
+---target dies; a dive's takes the next target its owner gives it (`owner.NextTarget`) as each dies or drops out of
+---sight, until none is left, when a raid's waits for its plan's next read (`Wait`). Either
+---lets go when the team has not seen its target for Pounce_LostSight seconds, its time runs out, its health falls under
+---its class's in-combat exit, or it is further from the spot it was to fire from than Pounce_Leash -- or than it began,
+---for a driver that began further: one on its way in is not past it; then one that moved Pounce_BackMin metres drives
+---back where it began -- a dive's even when hurt: it backs out the way it came.
+---While it holds, its retreat demand is held as a committed dive's (`pounceUntil`, AAI_C.AssessDanger).
+---@class AAI_PounceAction : AAI_UnitAction
+---@field tid SquadID the target
+---@field startAt number game time its order goes
+---@field endTime number
+---@field mover boolean it drives into its reach
+---@field x0 number where it began
+---@field z0 number
+---@field sx number the spot it was to fire from (where it stands, or where a mover comes into its reach): the leash's
+---@field sz number
+---@field leash number how far from the spot it may be once its order is out: Pounce_Leash, or where it began and
+---LEASH_SLACK when that was further
+---@field went boolean its order is out
+---@field orderAt number? when the order last went
+---@field seenAt number the last time its team saw the target
+---@field arriveAt number? when it was first seen firing after its order
+---@field firedAt number? when it was last seen firing
+---@field chasing boolean? it has fired since its last attack order, and keeps the target by moves
+---@field cx number? the spot of its last chase move
+---@field cz number?
+---@field cat number? when that move went
+---@field bx number? the bearing it fights from, from its target: its spot's at its first order, where it stands after
+---@field bz number?
+---@field route { x: number, z: number }[]? a raid's way in, before its spot
+---@field out { x: number, z: number }[]? a raid's way out
+---@field enRoute boolean? a raid's member not yet at its spot
+---@field leg integer? the next point of its way in
+---@field waitAt number? when it began waiting, out of targets, for its plan's read (`Wait`)
+---@field plan integer the plan (its owner's)
+---@field owner table AAI_Pounce or AAI_Dive: Arrived, MemberEnded, and for a dive NextTarget
+---@field why string? why it ended
+---@field volleyUntil number? its last-ditch volley at the target's last seen spot holds until then (AAI_Volley.Give)
+AAI_PounceAction = {
+	__skipsave = true,
+	__index = AAI_UnitAction,
+
+	type = AAI_UnitActionType_Pounce,
+}
+setmetatable(AAI_PounceAction, AAI_PounceAction)
+
+---@param tid SquadID
+---@param startAt number
+---@param endTime number
+---@param mover boolean
+---@param pos Position where it begins
+---@param plan integer
+---@param spot Position? where it is to fire from, where it begins when nil
+---@param owner table? the plan's keeper, AAI_Pounce when nil
+---@param route { x: number, z: number }[]? a raid's way in: no leash, its owner's reads its bound
+---@param out { x: number, z: number }[]? a raid's way out
+---@return AAI_PounceAction
+function AAI_PounceAction:newActive(tid, startAt, endTime, mover, pos, plan, spot, owner, route, out)
+	spot = spot or pos
+	local start = math.sqrt((pos.x - spot.x) ^ 2 + (pos.z - spot.z) ^ 2)
+	local leash = AAI_Personality.Pounce_Leash
+	if start > leash then leash = start + LEASH_SLACK end
+	if route then leash = math.huge end
+	local o = { tid = tid, startAt = startAt, endTime = endTime, mover = mover, x0 = pos.x, z0 = pos.z, sx = spot.x,
+		sz = spot.z, leash = leash, went = false, seenAt = World_GetGameTime(), plan = plan, owner = owner or AAI_Pounce,
+		route = route, out = out, enRoute = route ~= nil, leg = 1 }
+	o.__index = self
+	setmetatable(o, o)
+	return o
+end
+
+---@param unitInfo AAI_UnitInfo
+---@param taskAway? boolean
+---@return boolean
+function AAI_PounceAction:Do(unitInfo, taskAway)
+	---@cast unitInfo AAI_SquadInfo
+	unitInfo:Lock(aai_lockStatus.UnitAction, taskAway)
+	unitInfo.activeAction = self
+	unitInfo.pounceUntil = self.endTime
+	local squad = unitInfo.unit--[[@as Squad]]
+	QueuedMovement_ClearForSquadID(Squad_GetID(squad))
+	if World_GetGameTime() < self.startAt then
+		-- Its turn comes later: it stands meanwhile, firing at whatever is in its reach.
+		QueuedMovement_Move(squad, Squad_GetPosition(squad), nil, false, 2.0)
+	else
+		self:Order(unitInfo)
+	end
+	return AAI_UnitAction.Do(self, unitInfo, taskAway)
+end
+
+---The attack order, which gives its weapon the target, then at its first order a mover's move to its spot, facing the
+---target: the side it fights from (`bx`, `bz`), which the chase keeps (AAI_PounceAction:Chase) once it fires. Given
+---again `fromHere` -- a new target, or after it went quiet -- it fights from where it stands.
+---@param unitInfo AAI_UnitInfo
+---@param fromHere boolean?
+function AAI_PounceAction:Order(unitInfo, fromHere)
+	self.went, self.orderAt = true, World_GetGameTime()
+	self.chasing, self.cx, self.cz = false, nil, nil
+	if not Squad_IsValid(self.tid) then return end
+	local squad = unitInfo.unit--[[@as Squad]]
+	local tgt = Squad_FromID(self.tid)
+	local sg, tg = SGroup_CreateIfNotFound("aai_pounceaction"), SGroup_CreateIfNotFound("aai_pounceaction_target")
+	SGroup_Single(sg, squad)
+	SGroup_Single(tg, tgt)
+	LocalCommand_SquadSquadAttack(Squad_GetPlayerOwner(squad), sg, tg, true, false, "", false)
+	local p, q = Squad_GetPosition(squad), Squad_GetPosition(tgt)
+	local sx, sz = self.sx, self.sz
+	if fromHere or (not self.mover and not self.route) then sx, sz = p.x, p.z end
+	local bx, bz = sx - q.x, sz - q.z
+	local bl = sqrt(bx * bx + bz * bz)
+	if bl < 1.0 then bx, bz, bl = p.x - q.x, p.z - q.z, sqrt((p.x - q.x) ^ 2 + (p.z - q.z) ^ 2) end
+	if bl > 0.0 then self.bx, self.bz = bx / bl, bz / bl end
+	if not fromHere and self.route then
+		-- A raid's way in, point by point, then its spot.
+		QueuedMovement_ClearForSquadID(Squad_GetID(squad))
+		for i = self.leg or 1, #self.route do
+			local pt = self.route[i]
+			QueuedMovement_Move(squad, World_Pos(pt.x, q.y, pt.z), nil, false, 8.0)
+		end
+		QueuedMovement_Move(squad, World_Pos(sx, q.y, sz), q, false, 2.0)
+		self.cx, self.cz, self.cat = sx, sz, self.orderAt
+	elseif not fromHere and self.mover and (p.x - sx) ^ 2 + (p.z - sz) ^ 2 > CHASE_SLACK ^ 2 then
+		self.cx, self.cz, self.cat = sx, sz, self.orderAt
+		QueuedMovement_ClearForSquadID(Squad_GetID(squad))
+		QueuedMovement_Move(squad, World_Pos(sx, q.y, sz), q, false, 2.0)
+	end
+end
+
+---@param unitInfo AAI_UnitInfo
+---@param finished boolean
+function AAI_PounceAction:Deactivate(unitInfo, finished)
+	---@cast unitInfo AAI_SquadInfo
+	unitInfo.pounceUntil = nil
+	unitInfo.pounceCooldown = World_GetGameTime() + AAI_Personality.Pounce_Cooldown
+	local owner = self.owner or AAI_Pounce
+	local why = self.why
+	if not why then
+		-- Taken by another system's lock: named for its owner, and while the recorder runs the stack that took it.
+		why = "lock:" .. (unitInfo.lockNext and AAI_LockStatusToString(unitInfo.lockNext) or "-")
+		if AAI_CombatLog then
+			local stack = tostring(select(2, pcall(error, "@")))
+			AAI_CombatLog_Trade("dvpl", "team", TEUtils.TeamIndex(Squad_GetPlayerOwner(unitInfo.squad)), "own",
+				self.owner == AAI_Dive and "dive" or "pounce", "plan", self.plan, "sq", unitInfo.squadID, "to", why,
+				"stack", (stack:gsub("[\r\n\t]+", " | ")))
+		end
+	end
+	if owner then owner.MemberEnded(self.plan, unitInfo.squadID, why) end
+	AAI_UnitAction.Deactivate(self, unitInfo, finished)
+end
+
+---A raid's member's way home from where it stands: back the way it came while on its way in, else out by its way out.
+---@param unitInfo AAI_UnitInfo
+function AAI_PounceAction:Leave(unitInfo)
+	local squad = unitInfo.unit--[[@as Squad]]
+	local p = Squad_GetPosition(squad)
+	local pts = {}
+	if self.enRoute then
+		for i = (self.leg or 1) - 1, 1, -1 do pts[#pts + 1] = self.route[i] end
+		pts[#pts + 1] = { x = self.x0, z = self.z0 }
+	else
+		for i = 1, #(self.out or {}) do pts[#pts + 1] = self.out[i] end
+	end
+	QueuedMovement_ClearForSquadID(Squad_GetID(squad))
+	for i = 1, #pts do QueuedMovement_Move(squad, World_Pos(pts[i].x, p.y, pts[i].z), nil, false, 8.0) end
+end
+
+---Ends its part; one that moved Pounce_BackMin metres and is not on its way out drives back where it began -- a
+---pounce's only when not hurt, which its retreat takes care of.
+---@param unitInfo AAI_UnitInfo
+---@param why string
+---@param finished boolean
+function AAI_PounceAction:End(unitInfo, why, finished)
+	self.why = why
+	local squad = unitInfo.unit--[[@as Squad]]
+	local valid = Squad_IsValid(Squad_GetID(squad))
+	local p = valid and Squad_GetPosition(squad) or nil
+	self:Deactivate(unitInfo, finished)
+	local dive = self.owner and self.owner.NextTarget ~= nil
+	if not p or (why == "hurt" and not dive) or Squad_IsRetreating(squad) then return end
+	if self.route then return self:Leave(unitInfo) end
+	local dx, dz = p.x - self.x0, p.z - self.z0
+	if dx * dx + dz * dz < AAI_Personality.Pounce_BackMin ^ 2 then return end
+	local back = World_GetNearestInteractablePoint(World_Pos(self.x0, p.y, self.z0))
+	local threat = Squad_IsValid(self.tid) and Squad_GetPosition(Squad_FromID(self.tid)) or nil
+	QueuedMovement_ClearForSquadID(Squad_GetID(squad))
+	QueuedMovement_Move(squad, back, threat, AAI_C.MoveReverse(squad, back, threat), 4.0)
+end
+
+---A dive's next target for it (`owner.NextTarget`), its order going at once once its turn has come: false when there is
+---none, or for a pounce's member.
+---@param unitInfo AAI_SquadInfo
+---@param now number
+---@return boolean
+function AAI_PounceAction:Retarget(unitInfo, now)
+	local pick = self.owner and self.owner.NextTarget
+	local tid = pick and pick(self.plan, unitInfo)
+	if not tid then return false end
+	self.tid, self.seenAt, self.waitAt = tid, now, nil
+	if self.went then self:Order(unitInfo, true) end
+	return true
+end
+
+---Out of targets (`why`): a raid's member waits where it is for its plan's next read, which gives it a target, sends it
+---on to the next raid or out -- one read interval at most, and not once it is hit, while its time and health last;
+---anything else ends.
+---@param unitInfo AAI_SquadInfo
+---@param now number
+---@param why string
+---@param finished boolean
+function AAI_PounceAction:Wait(unitInfo, now, why, finished)
+	local squad = unitInfo.unit--[[@as Squad]]
+	self.waitAt = self.waitAt or now
+	if self.route and now < self.endTime and now - self.waitAt <= AAI_Personality.SafeDive_Reread + WAIT_SLACK
+			and not Squad_IsUnderAttack(squad, HIT_WINDOW)
+			and Squad_GetHealthPercentage(squad, true) >= AAI_Pounce.Exit(unitInfo) then
+		return
+	end
+	return self:End(unitInfo, why, finished)
+end
+
+---@param unitInfo AAI_UnitInfo
+function AAI_PounceAction:Update(unitInfo)
+	if unitInfo.lockStatus ~= aai_lockStatus.UnitAction then return end
+	---@cast unitInfo AAI_SquadInfo
+	local P = AAI_Personality
+	local squad = unitInfo.unit--[[@as Squad]]
+	local now = World_GetGameTime()
+	if not Squad_IsValid(self.tid) or Squad_Count(Squad_FromID(self.tid)) == 0 then
+		if self:Retarget(unitInfo, now) then return end
+		return self:Wait(unitInfo, now, "kill", true)
+	end
+	local tgt = Squad_FromID(self.tid)
+	if self.enRoute and self.went then
+		-- On its way in: a target out of sight is expected, and nothing but its arrival changes its orders.
+		local p = Squad_GetPosition(squad)
+		local pt = self.route[self.leg or 1]
+		if pt and (p.x - pt.x) ^ 2 + (p.z - pt.z) ^ 2 < ROUTE_PAST ^ 2 then self.leg = (self.leg or 1) + 1 end
+		self.seenAt = now
+		if (p.x - self.sx) ^ 2 + (p.z - self.sz) ^ 2 < ARRIVE ^ 2 then self.enRoute = false end
+	end
+	if Player_CanSeeSquad(Squad_GetPlayerOwner(squad), tgt, false) then
+		self.seenAt = now
+	elseif now - self.seenAt > P.Pounce_LostSight and now >= (self.volleyUntil or 0.0) then
+		if self:Retarget(unitInfo, now) then return end
+		return self:Wait(unitInfo, now, "lost", false)
+	end
+	if now >= self.endTime then return self:End(unitInfo, "time", true) end
+	if Squad_GetHealthPercentage(squad, true) < AAI_Pounce.Exit(unitInfo) then return self:End(unitInfo, "hurt", false) end
+	-- The leash is for chasing past its spot once its order is out, not for standing its turn out.
+	local p = Squad_GetPosition(squad)
+	if self.went and (p.x - self.sx) ^ 2 + (p.z - self.sz) ^ 2 > (self.leash or P.Pounce_Leash) ^ 2 then
+		return self:End(unitInfo, "leash", false)
+	end
+	if not self.went then
+		if now >= self.startAt then self:Order(unitInfo) end
+		return
+	end
+	-- Its volley out, nothing else is ordered; over, a target seen again gets its attack order back.
+	local volley = self.volleyUntil
+	if volley then
+		if now < volley then return end
+		self.volleyUntil = nil
+		if self.seenAt >= now then return self:Order(unitInfo, true) end
+	end
+	if Squad_IsAttacking(squad, 1.0) then
+		self.firedAt, self.chasing = now, true
+		if not self.arriveAt then
+			self.arriveAt = now
+			local owner = self.owner or AAI_Pounce
+			if owner then owner.Arrived(self.plan, unitInfo.squadID, now) end
+		end
+	elseif not self.enRoute and now - math.max(self.orderAt or now, self.firedAt or 0.0) > P.Pounce_Idle then
+		-- Given again only once it has gone quiet: a gun given its order again starts its aim over.
+		return self:Order(unitInfo, true)
+	end
+	if self.chasing and not self.enRoute then self:Chase(unitInfo, tgt) end
+end
+
+---Keeps a member that fired at its fight distance from its target (AAI_Trade.FightDistance, at the target's speed now,
+---from its hull) on the side it fights from (`bx`, `bz`) by a move to the spot that far out on that bearing, facing the
+---target -- once the target stands CHASE_SLACK past that, or the member is off its side by more than 45 degrees; again
+---as the spot moves CHASE_REFRESH metres, or CHASE_REISSUE seconds on while it is still away from it -- and never by a
+---stop, so that its weapon keeps the target its attack order gave it. One nearer and on its side stays where it is.
+---@param unitInfo AAI_SquadInfo
+---@param tgt Squad
+function AAI_PounceAction:Chase(unitInfo, tgt)
+	local squad = unitInfo.unit--[[@as Squad]]
+	local row = AAI_DPS.Row(unitInfo.bpName)
+	local rmax = row and row.rmax or 0.0
+	if rmax <= 0.0 then return end
+	local p, q = Squad_GetPosition(squad), Squad_GetPosition(tgt)
+	local dx, dz = p.x - q.x, p.z - q.z
+	local d = sqrt(dx * dx + dz * dz)
+	local hull = 0.0
+	if TEUtils.IsSquadVehicle(tgt) and Squad_Count(tgt) > 0 then hull = Entity_GetRadius(Squad_EntityAt(tgt, 0)) end
+	local fd = AAI_Trade.FightDistance(rmax, AAI_POI.SquadSpeed(tgt)) + hull
+	if d < 1.0 then return end
+	local bx, bz = self.bx or dx / d, self.bz or dz / d
+	if d <= fd + CHASE_SLACK and (dx * bx + dz * bz) / d >= CHASE_COS then return end
+	local sx, sz = q.x + bx * fd, q.z + bz * fd
+	local now = World_GetGameTime()
+	if self.cx and (self.cx - sx) ^ 2 + (self.cz - sz) ^ 2 < CHASE_REFRESH ^ 2 and now - (self.cat or 0.0) < CHASE_REISSUE then
+		return
+	end
+	self.cx, self.cz, self.cat = sx, sz, now
+	QueuedMovement_ClearForSquadID(Squad_GetID(squad))
+	QueuedMovement_Move(squad, World_Pos(sx, q.y, sz), q, false, 2.0)
+end

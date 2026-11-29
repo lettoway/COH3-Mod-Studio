@@ -1,0 +1,28 @@
+---@diagnostic disable: missing-fields
+
+AAI_PersonalityBuilders[AAI_PersonalityIndex.Defensive] = function()
+	return {
+		PurchaseLean = {
+			[AAI_C_PurchaseTag.Aggressive] = 0.8,
+			[AAI_C_PurchaseTag.Defensive] = 1.15,
+			[AAI_C_PurchaseTag.Emplacement] = 1.15,
+			[AAI_C_PurchaseTag.Economy] = 1.2,
+			[AAI_C_PurchaseTag.Tech] = 1.1,
+			[AAI_C_PurchaseTag.Sniper] = 0.9,
+		},
+
+		BGPlan_LaneScale = AAI_C_Settings.BGPlan_LaneScale * 1.25,
+
+		Assault_SafetyScale = 1.2,
+
+		VictoryPoint_RaceHalf = AAI_C_Settings.VictoryPoint_RaceHalf * 0.8,
+
+		RetreatTactic_VehicleBaseSafety = AAI_C_Settings.RetreatTactic_VehicleBaseSafety * 0.9,
+		EmplacementEarlyGameTimer = AAI_C_Settings.EmplacementEarlyGameTimer * 0.5,
+
+		SandbagThreshold = AAI_C_Settings.SandbagThreshold * 0.75,
+		WireThreshold = AAI_C_Settings.WireThreshold * 0.9,
+
+		AggroModifier = AAI_C_Settings.AggroModifier * 0.9 - 0.1,
+	}
+end

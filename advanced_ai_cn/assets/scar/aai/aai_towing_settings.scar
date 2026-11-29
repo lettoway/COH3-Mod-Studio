@@ -1,0 +1,159 @@
+AAI_C_Settings.Towing_Enabled = true
+AAI_C_Settings.Towing_PickupAbilities = {"towing_pickup", "towing_pickup_ultra_light"}
+AAI_C_Settings.Towing_RecoveryRadius = 100.0
+AAI_C_Settings.Towing_ServiceRadius = 240.0
+AAI_C_Settings.Towing_StandbyDistance = 18.0
+AAI_C_Settings.Towing_TrafficRadius = 65.0
+AAI_C_Settings.Towing_BaseRadius = 22.0
+AAI_C_Settings.Towing_RecoveryClearance = 60.0
+AAI_C_Settings.Towing_TravelClearance = 38.0
+AAI_C_Settings.Towing_ATScan = 120.0
+AAI_C_Settings.Towing_ATMargin = 8.0
+AAI_C_Settings.Towing_MinHealth = 0.75
+AAI_C_Settings.Towing_CrewHealth = 0.30
+-- A crew below this share of its full strength is towed to headquarters to be reinforced.
+AAI_C_Settings.Towing_CrewShare = 0.5
+-- A gun under attack is moved no nearer than this to any squad that lately attacked it.
+AAI_C_Settings.Towing_ThreatClear = 55.0
+-- Upgrades a needed tractor may still take: they leave it its towing abilities.
+AAI_C_Settings.Towing_KeepUpgrades = { medical_halftrack_us = true }
+-- The tractors' ability that crews an abandoned team weapon where it stands (US and German halftracks,
+-- the British 15 cwt truck).
+AAI_C_Settings.Towing_RecrewAbility = "recrew_team_weapon_halftrack_us"
+AAI_C_Settings.Towing_LocalStep = 22.0
+AAI_C_Settings.Towing_LocalRings = 3
+AAI_C_Settings.Towing_TractorPriority = 1.8
+AAI_C_Settings.Towing_ExtraScreenDepth = 20.0
+-- An anti-tank gun on its way keeps its site only while the site still stands KeepScreenDepth behind the screen it was
+-- picked for (AAI_Pos.Screen), read on the way and on arrival: the front moves while it travels.
+AAI_C_Settings.Towing_KeepScreenDepth = 0.0
+AAI_C_Settings.Towing_EmergencyHealth = 0.45
+AAI_C_Settings.Towing_ScanInterval = 10.0
+AAI_C_Settings.Towing_PlanInterval = 15.0
+AAI_C_Settings.Towing_FaceInterval = 30.0
+AAI_C_Settings.Towing_FaceCos = 0.8660254 -- 30 degrees; do not repack for small lane drift.
+-- Weapons that fire only across a narrow traverse -- auto-fire included -- and are turned onto their
+-- targets by hand: half the traverse in degrees, from the weapon's tracking. A settled one is turned
+-- when its target lies more than ArcFace_Margin of that off its heading, at most every ArcFace_Interval.
+-- The 17-pounder emplacement's weapon lists a full turn, but in game it has to be turned by hand.
+AAI_C_Settings.ArcFace_HalfAngles = {
+	howitzer_105mm_us = 13.0, howitzer_cannone_da_105_ak = 5.0, howitzer_cannone_da_105_ger = 5.0,
+	at_gun_17pdr_pheasant_emplacement_uk = 20.0,
+}
+AAI_C_Settings.ArcFace_Margin = 0.7
+AAI_C_Settings.ArcFace_Interval = 20.0
+-- A tractor with no gun claims the nearest heavy gun of its owner within this that has no tractor.
+AAI_C_Settings.Towing_PairRadius = 150.0
+-- The artillery cue: an enemy heavy piece firing is heard map-wide, and a towed gun the enemy saw
+-- lately is likely what it was aimed at. Every CueScan seconds the enemy's CueArtillery squads are
+-- checked for fire, each counted at most once per its preset's gap; on a cue each of the team's towed
+-- guns packs up with a chance of 1 if the enemy saw it within the preset's sure seconds, falling
+-- linearly to 0 at its never (AAI_SpottedTime_Squad), drawn from the synced sequence -- the highest
+-- chance when pieces of several presets fire at once. A cue holds the gun's relocation read for
+-- CueHold seconds.
+AAI_C_Settings.Towing_CuePresets = {
+	battery = { sure = 30.0, never = 120.0, gap = 8.0 },
+	selfpropelled = { sure = 30.0, never = 120.0, gap = 8.0 },
+	rockets = { sure = 30.0, never = 120.0, gap = 8.0 },
+}
+AAI_C_Settings.Towing_CueArtillery = {
+	howitzer_105mm_us = "battery", howitzer_25pdr_africa_uk = "battery", howitzer_base_25pdr_africa_uk = "battery",
+	howitzer_bl_5_5_africa_uk = "battery", howitzer_105mm_ger = "battery", howitzer_obice_210_ger = "battery",
+	howitzer_obice_da_210_no_sandbags_ger = "battery", howitzer_cannone_da_105_ger = "battery",
+	howitzer_cannone_da_105_ak = "battery",
+	bishop_uk = "selfpropelled", bishop_africa_uk = "selfpropelled", wespe_ger = "selfpropelled",
+	nebelwerfer_150mm_ger = "rockets",
+}
+AAI_C_Settings.Towing_CueScan = 2.0
+AAI_C_Settings.Towing_CueHold = 12.0
+-- A tractor under Towing_MinHealth still goes for a gun in danger (a cue, shelling, an unsafe spot)
+-- when the gun's value x RescueUrgency reaches its own value x its missing health, down to RescueFloor.
+AAI_C_Settings.Towing_RescueUrgency = 1.0
+AAI_C_Settings.Towing_RescueFloor = 0.15
+AAI_C_Settings.Towing_RelocateInterval = 100.0
+AAI_C_Settings.Towing_RelocateDistance = 22.0
+AAI_C_Settings.Towing_MinMove = 18.0
+AAI_C_Settings.Towing_WalkAssistDistance = 80.0
+AAI_C_Settings.Towing_WalkSettle = 35.0
+AAI_C_Settings.Towing_Retry = 20.0
+AAI_C_Settings.Towing_RecoveryRetry = 180.0
+AAI_C_Settings.Towing_RequestTimeout = 45.0
+AAI_C_Settings.Towing_PickupTimeout = 65.0
+AAI_C_Settings.Towing_TravelTimeout = 150.0
+AAI_C_Settings.Towing_DropTimeout = 15.0
+AAI_C_Settings.Towing_DetachSettle = 4.0
+AAI_C_Settings.Towing_AttachedRadius = 18.0
+AAI_C_Settings.Towing_Arrival = 5.0
+AAI_C_Settings.Towing_RecoveryArrival = 10.0
+AAI_C_Settings.Towing_CloseArrival = 12.0
+AAI_C_Settings.Towing_ArrivalStall = 10.0
+AAI_C_Settings.Towing_OrderInterval = 10.0
+AAI_C_Settings.Towing_RouteInterval = 5.0
+AAI_C_Settings.Towing_RouteStep = 16.0
+AAI_C_Settings.Towing_MaxRouteSamples = 32
+AAI_C_Settings.Towing_MaxTargets = 8
+AAI_C_Settings.Towing_SiteSpacing = 10.0
+-- Candidates either side of a target's line to base, SiteSpacing apart: +-2 left most anti-tank searches
+-- with a lane in view failing on a blocked line of fire.
+AAI_C_Settings.Towing_SiteSides = 4
+AAI_C_Settings.Towing_MaxSnap = 6.0
+AAI_C_Settings.Towing_RangeMargin = 5.0
+AAI_C_Settings.Towing_ExposurePenalty = 5.0
+AAI_C_Settings.Towing_DistancePenalty = 0.003
+AAI_C_Settings.Towing_BlockerBonus = 1.0
+AAI_C_Settings.Towing_LaneArmorMin = 0.01
+AAI_C_Settings.Towing_PurchaseArmorStart = 65.0
+AAI_C_Settings.Towing_PurchaseArmorSpan = 110.0
+AAI_C_Settings.Towing_PurchaseMaxPressure = 2.0
+-- Each towed weapon the player already fields, of any kind (Towing_Weapons), or has on the way multiplies the next's
+-- rating by Towing_PurchaseRepeat, and at Towing_PurchaseMax of them none is bought.
+AAI_C_Settings.Towing_PurchaseRepeat = 0.05
+AAI_C_Settings.Towing_PurchaseMax = 2
+AAI_C_Settings.Towing_PurchaseBGFloor = 0.65
+AAI_C_Settings.Towing_PurchaseBGDepth = 0.15
+AAI_C_Settings.Towing_PurchaseSlowBonus = 0.35
+AAI_C_Settings.Towing_PurchaseSlowSpeed = 4.0
+AAI_C_Settings.Towing_PurchaseHeavyArmor = 12.0
+
+local at = {kind="at", near=0.78, far=0.90, clearance=42.0}
+local indirect = {kind="indirect", near=0.65, far=0.82, clearance=60.0, range=150.0, walk=true}
+-- More clearance than Bishop/Stuka's 55 m threat start / 70 m search: evacuation needs a tractor.
+local howitzer = {kind="indirect", near=0.65, far=0.82, clearance=100.0, range=250.0, noHQ=true, sited=true}
+local rockets = {kind="indirect", near=0.65, far=0.82, clearance=60.0, range=160.0, walk=true}
+-- A `sited` profile (the Cannones) is placed like a howitzer emplacement -- the home leash, clear of
+-- believed enemy mass and reserve, of enemy-held points and danger marks -- a little more boldly: the
+-- leash times SitedLeashMult, the emplacement's radii times SitedRadiusMult. Set up, it is moved for
+-- safety only once the front is inside SitedStayShare of its clearance: sited at the edge of it, a
+-- Cannone was towed every minute or two as the enemy picture moved.
+AAI_C_Settings.Towing_SitedLeashMult = 1.2
+AAI_C_Settings.Towing_SitedRadiusMult = 0.85
+AAI_C_Settings.Towing_SitedStayShare = 0.6
+AAI_C_Settings.Towing_Weapons = {
+	at_gun_88mm_mobile_ak=at, at_gun_3in_m5_us=at,
+	at_gun_17pdr_mobile_uk=at, at_gun_17pdr_pheasant_uk=at, at_gun_17pdr_mobile_africa_uk=at,
+	at_gun_88mm_pak43_ger=at,
+	mortar_heavy_4_2_uk=indirect, mortar_heavy_4_2_africa_uk=indirect,
+	howitzer_cannone_da_105_ak=howitzer,
+	howitzer_cannone_da_105_ger={kind="indirect", near=0.65, far=0.82, clearance=100.0, range=140.0, noHQ=true, sited=true},
+	land_mattress_africa_uk=rockets,
+}
+
+-- The tractor ability remains the authority for weight compatibility and target ownership.
+AAI_C_Settings.Towing_Trailers = {
+	tw_pak_38_ak=true, tw_at_gun_88mm_flak_36_mobile_ak=true, tw_howitzer_cannone_da_105_ak=true,
+	tw_howitzer_75mm_leig_ak=true, tw_at_gun_3in_m5_us=true, tw_at_gun_57mm_us=true,
+	tw_pack_howitzer_75mm_us=true, tw_at_gun_17pdr_uk=true, tw_at_gun_17pdr_pheasant_uk=true,
+	tw_at_gun_2pdr_uk=true, tw_at_gun_6pdr_uk=true, tw_bofors_towed_uk=true,
+	tw_4_2_heavy_mortar_uk=true, tw_pack_howitzer_75mm_uk=true,
+	tw_at_gun_17pdr_africa_uk=true, tw_at_gun_2pdr_africa_uk=true, tw_at_gun_6pdr_africa_uk=true,
+	tw_bofors_towed_africa_uk=true, tw_land_mattress_africa_uk=true, tw_4_2_heavy_mortar_africa_uk=true,
+	tw_pack_howitzer_75mm_africa_uk=true, tw_aa_gun_20mm_ger=true, tw_at_gun_75mm_ger=true,
+	tw_at_gun_88mm_pak43_ger=true, tw_at_gun_75mm_lg40_ger=true, tw_howitzer_cannone_da_105_ger=true,
+	tw_howitzer_75mm_leig_ger=true, tw_nebelwerfer_150mm_ger=true,
+}
+
+-- Standalone production routes verified with tech_battlegroup.py; package tractors are not rebought as guns.
+AAI_C_Settings.Towing_TractorTypes = {
+	halftrack_us=true, halftrack_assault_us=true, halftrack_250_ak=true,
+	cwt_15_truck_africa_uk=true, halftrack_ger=true,
+}

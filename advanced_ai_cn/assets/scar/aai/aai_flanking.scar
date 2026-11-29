@@ -1,0 +1,595 @@
+-- Spreading the squads that share a target around it, so they shoot it from an arc rather
+-- than from one bearing. What a defender pays is decided by the *widest pair* of the arc it is
+-- being shot from -- not by how evenly the attackers are laid out, and not by how many there
+-- are -- so this moves as few squads as it can: one swing by one squad opens the arc as well
+-- as re-siting the whole group would, and costs one walk instead of several.
+--
+-- How wide an arc it goes for is decided per engagement, not set in advance. The payoff is a
+-- step function, so only the angles at the steps are worth walking to; the widest step the
+-- squad can actually reach -- ground it can stand on, nothing of ours already there, nothing
+-- of theirs waiting -- is the one it is sent to, and if none of them is reachable it stays put.
+
+AAI_Flank = {}
+
+local max = math.max
+local min = math.min
+local sqrt = math.sqrt
+local atan = math.atan
+local cos = math.cos
+local sin = math.sin
+local pi = math.pi
+local twoPi = pi * 2.0
+local toRad = pi / 180.0
+local eps = 0.0001
+
+-- Transient: an engagement is rebuilt from scratch every pass and a cooldown expires in
+-- seconds, so nothing here is worth carrying across a save. Excluded from it, and therefore
+-- assigned at file scope, where a load recreates it.
+AAI_Flank_Var = {
+	__skipsave = true,
+	---@type table<SquadID, number> game time each squad may next be given a swing
+	cooldown = {},
+}
+
+-- Scratch, reused so a pass allocates nothing. Buckets are pooled by index rather than keyed
+-- by target, because the key changes every pass and the table would not be reused if it were.
+local flank_members = {}
+-- Which of them are actually shooting: only those widen the arc the mechanic pays for.
+local flank_firing = {}
+local flank_bearing = {}
+local flank_range = {}
+local flank_movable = {}
+-- Movable for a split: an assault hold does not count against it.
+local flank_splitMovable = {}
+local flank_own = {}
+local flank_enemy = {}
+local flank_pool = {}
+local flank_index = {}
+local flank_clearSG = nil
+
+---@param a number
+---@param b number
+---@return number 0..pi, the smaller way round
+local function flank_angleDiff(a, b)
+	local d = (a - b) % twoPi
+	if d > pi then d = twoPi - d end
+	return d
+end
+
+---Which way round it is from `a` to `b`: +1 anticlockwise, -1 clockwise.
+---@param a number
+---@param b number
+---@return number
+local function flank_side(a, b)
+	local d = (b - a) % twoPi
+	return d <= pi and 1.0 or -1.0
+end
+
+---Highest band this arc already pays for, as an index into Flank_AngleBandsDeg. 0 when it is
+---too narrow to pay anything.
+---@param angleDeg number
+---@return integer
+local function flank_band(angleDeg)
+	local bands = AAI_Personality.Flank_AngleBandsDeg
+	local b = 0
+	for i = 1, #bands do
+		if angleDeg >= bands[i] then b = i else break end
+	end
+	return b
+end
+
+---Does this squad count as one of the attackers the arc is measured over? Mirrors the
+---mechanic's own filter: infantry, at strength, in the fight, not a team weapon -- a gun that
+---cannot be walked round the target contributes nothing to the arc and must not anchor it.
+---@param squad Squad
+---@param squadInfo AAI_SquadInfo
+---@return boolean
+local function flank_counts(squad, squadInfo)
+	if squadInfo.ucSetting then return false end
+	if TEUtils.IsSquadVehicle(squad) then return false end
+	if Squad_IsOfType(squad, "teamweapon") then return false end
+	if Squad_IsOfType(squad, "artillery") or Squad_IsOfType(squad, "building") then return false end
+	if Squad_AliveCount(squad) <= 2 then return false end
+	if Squad_IsRetreating(squad) then return false end
+	return true
+end
+
+---May this one be the squad that swings? Everything above, plus: free for combat control to
+---move, able to walk at all, and not already committed to something of its own.
+---@param squad Squad
+---@param squadInfo AAI_SquadInfo
+---@param time number
+---@param assaultOk boolean? a squad on an assault hold may go: a split in the open is the assault, laid out wider
+---@return boolean
+local function flank_movableSquad(squad, squadInfo, time, assaultOk)
+	-- A squad in a push is the one case worth making an exception for: a push arrives on one
+	-- bearing, which is where the defender's cover is pointed, and the swing is bounded by
+	-- Flank_MaxRange so it stays on the objective. Everything else is as before.
+	local pushing = AAI_Personality.Flank_InPush and squadInfo.breakthrough == true
+	-- On its way round a machine gun to its storm slot: the walk is already the flank.
+	if time < (squadInfo.stormGoAt or 0.0) then return false end
+	-- A line's member in a local fight (AAI_C.FormationLocalFight) is the line's to encircle with.
+	local localFight = time < (squadInfo.localFightUntil or 0.0)
+	local lock = squadInfo.lockStatus
+	if lock ~= AAI_LockStatus.None
+			and lock ~= AAI_LockStatus.OOCCustomPositioning
+			and lock ~= AAI_LockStatus.CUC
+			and not (pushing and lock == AAI_LockStatus.Breakthrough)
+			and not (localFight and lock == AAI_LockStatus.Formation) then return false end
+	if squadInfo.activeAction then return false end
+	if squadInfo.assaultLockTimer >= eps and not pushing and not assaultOk then return false end
+	if squadInfo.breakthrough and not pushing then return false end
+	if Squad_IsPinned(squad) or Squad_IsSuppressed(squad) then return false end
+	if Squad_IsInHoldEntity(squad) or Squad_IsInHoldSquad(squad) then return false end
+	local ready = AAI_Flank_Var.cooldown[squadInfo.squadID]
+	if ready and time < ready then return false end
+	return true
+end
+
+---Can the squad stand here? Three refusals, cheapest first: ground it cannot reach, ground one
+---of ours is already on, and ground the enemy is believed to hold. The last is the one that
+---keeps a wide swing from being a walk into a second fight -- which is the whole reason the
+---widest arc is not always the one to go for.
+---@param dest Position where the swing would end
+---@param player Player
+---@param enemyTeam integer
+---@param coverLevel number the squad's own cover level now, from Squad_GetCoverLevel
+---@return boolean
+local function flank_destOk(dest, player, enemyTeam, coverLevel)
+	local snapped = World_GetNearestInteractablePoint(dest)
+	local sx, sz = snapped.x - dest.x, snapped.z - dest.z
+	local snapMax = AAI_Personality.Flank_DestSnapMax
+	if sx * sx + sz * sz > snapMax * snapMax then return false end
+
+	-- Not out of cover into the open: a swing that leaves a wall for a field costs more in
+	-- accuracy received than the angle buys. Terrain only, the cheap read; the cover search
+	-- around the destination can still find an object to stand behind.
+	if coverLevel > 0.5 then
+		local terrain = TEUtils.GetCoverValue(Terrain_GetCoverType_AsString(snapped))
+		local destLevel = terrain >= 2.5 and 2 or (terrain >= 1.5 and 1 or 0)
+		if destLevel < coverLevel then return false end
+	end
+
+	if not flank_clearSG then
+		flank_clearSG = SGroup_CreateIfNotFound("aai_flank_clear")
+	end
+	World_GetSquadsNearPoint(player, flank_clearSG, snapped,
+		AAI_Personality.Flank_DestClearRadius, OT_Ally)
+	if SGroup_CountSpawned(flank_clearSG) > 0 then return false end
+
+	local threat = AAI_POI.WeightNear(snapped, enemyTeam,
+		AAI_Personality.Flank_ThreatRadius, AAI_D_WeightType.Base)
+	return threat <= AAI_Personality.Flank_MaxDestThreat
+end
+
+---The engagement's odds, read the way AAI_C.TheatreRead reads a squad's: our own
+---unconditional concentrations against the enemy's observed ones, summed. Taken at the target
+---rather than at any one attacker, because the question is about the fight and not about a
+---squad -- and this runs outside the squad update loop that read lives in.
+---@param pos Position
+---@param teamIndex integer our team
+---@return number advantage -1..1, positive when we are the stronger side
+local function flank_advantage(pos, teamIndex)
+	local radius = AAI_D_Settings.POI_ConcentrationRadius
+	AAI_POI.Near(flank_own, pos, radius, AAI_POI_Kind_Concentration, teamIndex, true)
+	AAI_POI.Near(flank_enemy, pos, radius, AAI_POI_Kind_Concentration,
+		TEUtils.EnemyTeamIndex(teamIndex), false)
+	local ownMass, enemyMass = 0.0, 0.0
+	for i = 1, #flank_own do ownMass = ownMass + flank_own[i].believed end
+	for i = 1, #flank_enemy do enemyMass = enemyMass + flank_enemy[i].believed end
+	if ownMass <= 0.0 then return 0.0 end
+	return (ownMass - enemyMass) / max(1.0, ownMass + enemyMass)
+end
+
+---Send one squad round to a bearing and let it take cover there. The destination sits at the
+---squad's own current range from the target, so the swing itself neither closes nor breaks
+---off; the bearing is then handed to the squad's own assault, which closes along it if and
+---when its safety read says to. Left to itself, that assault would lay its destination out on
+---the bearing it latched before the swing and undo it on its next update.
+---@param squadInfo AAI_SquadInfo
+---@param targetID SquadID
+---@param targetPos Position
+---@param dest Position
+---@param time number
+---@param bandDeg number
+---@param walk number
+---@param split boolean? one half of a split: watched until the arc is at its cap
+---@return number cost
+local function flank_swing(squadInfo, targetID, targetPos, dest, time, bandDeg, walk, split)
+	local squad = squadInfo.squad
+	local player = Squad_GetPlayerOwner(squad)
+	-- The same search a formation slot gets: the bearing says roughly where, the cover search
+	-- says exactly where, so a swing ends behind something rather than out in the open.
+	local coverPos, coverValue = GetBestCoverPosition(dest, AAI_Personality.Flank_CoverSearchRadius,
+		targetPos, player, squad)
+	if coverPos then dest = coverPos end
+
+	local bx, bz = dest.x - targetPos.x, dest.z - targetPos.z
+	local blen = sqrt(bx * bx + bz * bz)
+	if blen > eps then
+		bx, bz = bx / blen, bz / blen
+		squadInfo.assaultTargetID = targetID
+		squadInfo.assaultTargetType = ST_SQUAD
+		squadInfo.assaultBearingX, squadInfo.assaultBearingZ = bx, bz
+		squadInfo.assaultBearingUntil = time + AAI_Personality.Flank_HoldTime
+	end
+	if AAI_CombatLog then
+		AAI_CombatLog_Swing(squadInfo.squadID, targetID, bandDeg, bx, bz, dest, walk, coverValue, split and "split" or nil)
+	end
+	squadInfo.flankSplitUntil = split and time + AAI_Personality.Flank_HoldTime or nil
+
+	squadInfo.movePos = dest
+	QueuedMovement_ClearForSquadID(squadInfo.squadID)
+	local sg = SGroup_CreateIfNotFound("aai_flank_swing")
+	SGroup_Single(sg, squad)
+	LocalCommand_SquadMovePosFacing(player, sg, World_GetNearestInteractablePoint(dest), targetPos, false, false, false,
+		AAI_Personality.AcceptableMoveCommandRadius)
+	-- The assault hold, because a swing is the same kind of thing: an order that needs a few
+	-- seconds to mean anything, which the squad's own combat control would undo on its very
+	-- next update otherwise.
+	squadInfo.assaultTime = time
+	squadInfo.assaultLockTimer = time + AAI_Personality.Flank_HoldTime
+	-- A squad swung out of a push keeps the push's lock: it is still in the push, coming at the
+	-- same body from a wider bearing.
+	-- A squad walking to take a point keeps it through the swing (AAI_C.HolderKeepsTask).
+	if squadInfo.breakthrough then
+		squadInfo:Lock(AAI_LockStatus.Breakthrough, true)
+	else
+		squadInfo:Lock(AAI_LockStatus.CUC, not AAI_C.HolderKeepsTask(squadInfo))
+	end
+	AAI_Flank_Var.cooldown[squadInfo.squadID] = time + AAI_Personality.Flank_Cooldown
+	return AAI_Personality.Flank_SwingCost
+end
+
+---Squads still walking a split when the arc already pays the top band: stopped where they are and held
+---for Flank_MaxedHold, since walking on only costs fire.
+---@param members AAI_SquadInfo[]
+---@param n integer
+---@param targetID SquadID
+---@param time number
+---@return number cost
+local function flank_holdMaxed(members, n, targetID, time)
+	local cost = 0.0
+	for i = 1, n do
+		local squadInfo = members[i]
+		if time < (squadInfo.flankSplitUntil or 0.0) then
+			squadInfo.flankSplitUntil = nil
+			local squad = squadInfo.squad
+			QueuedMovement_ClearForSquadID(squadInfo.squadID)
+			local sg = SGroup_CreateIfNotFound("aai_flank_swing")
+			SGroup_Single(sg, squad)
+			LocalCommand_Squad(Squad_GetPlayerOwner(squad), sg, SCMD_Stop, false)
+			squadInfo.movePos = nil
+			squadInfo.assaultTime = time
+			squadInfo.assaultLockTimer = time + AAI_Personality.Flank_MaxedHold
+			if AAI_CombatLog then
+				AAI_CombatLog_Swing(squadInfo.squadID, targetID, -1, 0.0, 0.0, Squad_GetPosition(squad), 0.0, 0.0, "maxed")
+			end
+			cost = cost + AAI_Personality.Flank_ProbeCost
+		end
+	end
+	return cost
+end
+
+---In the open nothing holds a squad where it stands, so the arc is opened from both ends at once: the two
+---movable members furthest apart in bearing each swing half the way round the bearing between them, and
+---close in as they go. The widest band both can reach, as the single swing; nil when no band can be split.
+---@param targetSquad Squad
+---@param members AAI_SquadInfo[]
+---@param n integer
+---@param time number
+---@param wantBand integer the narrowest band worth the walk
+---@param maxWalk number
+---@param margin number radians past each band
+---@param enemyTeam integer
+---@return number? cost nil when no split was made
+local function flank_split(targetSquad, members, n, time, wantBand, maxWalk, margin, enemyTeam)
+	for i = 1, n do
+		if Squad_GetCoverLevel(members[i].squad) >= 0.5 then return nil end
+	end
+	local a, b, apart = nil, nil, -1.0
+	for i = 1, n - 1 do
+		if flank_splitMovable[i] then
+			for j = i + 1, n do
+				if flank_splitMovable[j] then
+					local d = flank_angleDiff(flank_bearing[i], flank_bearing[j])
+					if d > apart then a, b, apart = i, j, d end
+				end
+			end
+		end
+	end
+	if not a or not b then return nil end
+	local P = AAI_Personality
+	local bands = P.Flank_AngleBandsDeg
+	local targetPos = Squad_GetPosition(targetSquad)
+	-- `a` opens toward the side it already stands on from `b`, and `b` the other way.
+	local side = flank_side(flank_bearing[b], flank_bearing[a])
+	local mid = flank_bearing[b] + side * apart * 0.5
+	local share = P.Flank_SplitCloseShare
+	local ra = min(max(flank_range[a] * share, P.Flank_MinRange), P.Flank_MaxRange)
+	local rb = min(max(flank_range[b] * share, P.Flank_MinRange), P.Flank_MaxRange)
+	local pa, pb = Squad_GetPosition(members[a].squad), Squad_GetPosition(members[b].squad)
+	local player = Squad_GetPlayerOwner(members[a].squad)
+	for band = #bands, wantBand, -1 do
+		local half = (bands[band] * toRad + margin) * 0.5
+		if half > apart * 0.5 then
+			local ba, bb = mid + side * half, mid - side * half
+			local ax, az = targetPos.x + cos(ba) * ra, targetPos.z + sin(ba) * ra
+			local bx, bz = targetPos.x + cos(bb) * rb, targetPos.z + sin(bb) * rb
+			local wa = sqrt((ax - pa.x) ^ 2 + (az - pa.z) ^ 2)
+			local wb = sqrt((bx - pb.x) ^ 2 + (bz - pb.z) ^ 2)
+			if wa <= maxWalk and wb <= maxWalk then
+				local da, db = World_Pos(ax, 0.0, az), World_Pos(bx, 0.0, bz)
+				if flank_destOk(da, player, enemyTeam, 0.0) and flank_destOk(db, player, enemyTeam, 0.0) then
+					local id = Squad_GetID(targetSquad)
+					local cost = 2.0 * P.Flank_ProbeCost
+					cost = cost + flank_swing(members[a], id, targetPos, da, time, bands[band], wa, true)
+					return cost + flank_swing(members[b], id, targetPos, db, time, bands[band], wb, true)
+				end
+			end
+		end
+	end
+	return nil
+end
+
+---One engagement: everyone shooting at the same target. Widens the arc as far as the ground
+---and the enemy allow, and leaves it alone when nothing is to be gained.
+---@param targetSquad Squad
+---@param members AAI_SquadInfo[]
+---@param n integer
+---@param teamIndex integer
+---@param time number
+---@return number cost
+local function flank_engagement(targetSquad, members, n, teamIndex, time)
+	local targetPos = Squad_GetPosition(targetSquad)
+	local bands = AAI_Personality.Flank_AngleBandsDeg
+	local minRange = AAI_Personality.Flank_MinRange
+	local maxRange = AAI_Personality.Flank_MaxRange
+
+	local anyMovable = false
+	for i = 1, n do
+		local squadInfo = members[i]
+		local pos = Squad_GetPosition(squadInfo.squad)
+		local dx, dz = pos.x - targetPos.x, pos.z - targetPos.z
+		flank_bearing[i] = atan(dz, dx)
+		flank_range[i] = sqrt(dx * dx + dz * dz)
+		flank_movable[i] = flank_movableSquad(squadInfo.squad, squadInfo, time)
+		flank_splitMovable[i] = AAI_Personality.Flank_SplitInOpen and flank_movableSquad(squadInfo.squad, squadInfo, time, true)
+		if flank_movable[i] or flank_splitMovable[i] then anyMovable = true end
+	end
+	-- A split walking in is stopped once the members stand the top band apart, firing or not yet.
+	if AAI_Personality.Flank_SplitInOpen then
+		local apart = 0.0
+		for i = 1, n - 1 do
+			for j = i + 1, n do
+				local d = flank_angleDiff(flank_bearing[i], flank_bearing[j])
+				if d > apart then apart = d end
+			end
+		end
+		if apart >= bands[#bands] * toRad then
+			local held = flank_holdMaxed(members, n, Squad_GetID(targetSquad), time)
+			if held > 0.0 then return held end
+		end
+	end
+	if not anyMovable then return 0.0 end
+
+	-- Only the widest pair is paid for, and only attackers count in it: a squad standing on
+	-- their flank without firing is a squad to send, not an arc already open.
+	local widest = 0.0
+	for i = 1, n - 1 do
+		if flank_firing[i] then
+			for j = i + 1, n do
+				if flank_firing[j] then
+					local d = flank_angleDiff(flank_bearing[i], flank_bearing[j])
+					if d > widest then widest = d end
+				end
+			end
+		end
+	end
+	local haveBand = flank_band(widest / toRad)
+	local wantBand = haveBand + AAI_Personality.Flank_MinGainBands
+	if wantBand > #bands then return 0.0 end
+
+	-- Cover is directional, so getting round the side of a squad in cover takes the cover away
+	-- as well as opening the arc -- worth far more than the flanking-fire penalty that pays for
+	-- a swing in the open. Against one the bar is lower and the walk may be longer.
+	local targetCover = Squad_GetCoverLevel(targetSquad)
+	local coverBar, coverWalk = 1.0, 1.0
+	if targetCover >= 1.5 then
+		coverBar, coverWalk = AAI_Personality.Flank_HeavyCoverBar, AAI_Personality.Flank_CoverWalkMult
+	elseif targetCover >= 0.5 then
+		coverBar, coverWalk = AAI_Personality.Flank_LightCoverBar, AAI_Personality.Flank_CoverWalkMult
+	end
+
+	-- An enemy that walked into a line's local fight is the one to close round: the bar comes down.
+	for i = 1, n do
+		if time < (members[i].localFightUntil or 0.0) then
+			coverBar = coverBar * AAI_Personality.Flank_LocalFightBar
+			break
+		end
+	end
+
+	-- Odds before ground: an envelopment is slow to form and puts squads in each other's line
+	-- of fire, so it is a way to finish a fight rather than a way to win one.
+	if flank_advantage(targetPos, teamIndex) < AAI_Personality.Flank_MinAdvantage * coverBar then
+		return AAI_Personality.Flank_AdvantageCost
+	end
+	local cost = AAI_Personality.Flank_AdvantageCost
+
+	-- Widest band first, and take the first one that is actually reachable. Within a band the
+	-- shortest walk wins, and the probe budget is what stops a hopeless engagement from paying
+	-- for the whole ladder every pass.
+	local probes = AAI_Personality.Flank_MaxProbes
+	local maxWalk = AAI_Personality.Flank_MaxWalk * coverWalk
+	local margin = AAI_Personality.Flank_BandMarginDeg * toRad
+	local enemyTeam = TEUtils.EnemyTeamIndex(teamIndex)
+	if AAI_Personality.Flank_SplitInOpen then
+		local split = flank_split(targetSquad, members, n, time, wantBand, maxWalk, margin, enemyTeam)
+		if split then return cost + split end
+	end
+	for band = #bands, wantBand, -1 do
+		local wanted = bands[band] * toRad + margin
+		local bestWalk, bestIdx, bestDest = nil, nil, nil
+		for m = 1, n do
+			if flank_movable[m] then
+				local range = min(max(flank_range[m], minRange), maxRange)
+				local pos = Squad_GetPosition(members[m].squad)
+				local player = Squad_GetPlayerOwner(members[m].squad)
+				local coverLevel = Squad_GetCoverLevel(members[m].squad)
+				for k = 1, n do
+					if k ~= m and probes > 0 then
+						-- Keep it on the side it is already on: the short way round is both the
+						-- shorter walk and the one that does not cross in front of the anchor.
+						local side = flank_side(flank_bearing[k], flank_bearing[m])
+						local toBearing = flank_bearing[k] + side * wanted
+						local dx = targetPos.x + cos(toBearing) * range
+						local dz = targetPos.z + sin(toBearing) * range
+						local wx, wz = dx - pos.x, dz - pos.z
+						local walk = sqrt(wx * wx + wz * wz)
+						-- Distance decides whether the ground is worth asking about, so it is
+						-- tested before anything that costs a query.
+						if walk <= maxWalk and (not bestWalk or walk < bestWalk) then
+							probes = probes - 1
+							cost = cost + AAI_Personality.Flank_ProbeCost
+							local dest = World_Pos(dx, 0.0, dz)
+							if flank_destOk(dest, player, enemyTeam, coverLevel) then
+								bestWalk, bestIdx, bestDest = walk, m, dest
+							end
+						end
+					end
+				end
+			end
+		end
+		if bestIdx then
+			return cost + flank_swing(members[bestIdx], Squad_GetID(targetSquad), targetPos, bestDest, time,
+				bands[band], bestWalk)
+		end
+		if probes <= 0 then break end
+	end
+	return cost
+end
+
+---One pass over every AI player's fights.
+---@return number cost Approximate performance cost
+function AAI_Flank.Update()
+	local cost = 0.0
+	local time = World_GetGameTime()
+	local window = AAI_Personality.Flank_AttackingWindow
+
+	-- Constants are read for the player whose fight it is, so a per-player override (an A/B
+	-- with one team flanking) holds here as it does in the squad update.
+	local prevPlayer = AAI_C_Settings_CurPlayer
+	local bucketCount = 0
+	local targetsSG = SGroup_CreateIfNotFound("aai_flank_targets")
+	for i = 1, World_GetPlayerCount() do
+		AAI_C_Settings_CurPlayer = i
+		if AAI_Players[i] and AAI_EnabledPlayers[i] and AAI_Personality.Flank_Enabled then
+			local player = World_GetPlayerAt(i)
+			local teamIndex = TEUtils.TeamIndex(player)
+			local squads = Player_GetSquads(player)
+			for j = 1, SGroup_CountSpawned(squads) do
+				local squad = SGroup_GetSpawnedSquadAt(squads, j)
+				local squadInfo = AAI_C.GetSquadInfo(Squad_GetID(squad))
+				if squadInfo and flank_counts(squad, squadInfo) then
+					local firing = Squad_IsAttacking(squad, window)
+					local targetID = nil
+					if firing then
+						Squad_GetAttackTargets(squad, targetsSG)
+						if SGroup_CountSpawned(targetsSG) > 0 then
+							targetID = Squad_GetID(SGroup_GetSpawnedSquadAt(targetsSG, 1))
+						end
+					elseif AAI_Personality.Flank_IncludeIdle and squadInfo.lastClosestEnemyType == ST_SQUAD
+							and Squad_IsValid(squadInfo.lastClosestEnemy) then
+						-- A squad that came round their side while capturing is already the wide half
+						-- of an arc and was invisible here for the one reason that it had not opened
+						-- fire. It counts as a member that can be moved, never as one that widens the
+						-- arc -- the mechanic pays for attackers -- so the swing is measured honestly
+						-- and this squad is the one sent.
+						local other = Squad_FromID(squadInfo.lastClosestEnemy)
+						if Squad_IsAlive(other)
+								and TEUtils.TeamIndex(Squad_GetPlayerOwner(other)) ~= teamIndex
+								and World_DistanceSquaredPointToPoint(Squad_GetPosition(squad), Squad_GetPosition(other))
+									<= AAI_Personality.Flank_IdleRange * AAI_Personality.Flank_IdleRange then
+							targetID = squadInfo.lastClosestEnemy
+						end
+					end
+					if targetID then
+						local b = flank_index[targetID]
+						if not b then
+							bucketCount = bucketCount + 1
+							b = bucketCount
+							flank_index[targetID] = b
+							local bucket = flank_pool[b]
+							if not bucket then
+								bucket = {}
+								flank_pool[b] = bucket
+							end
+							bucket.id = targetID
+							bucket.team = teamIndex
+							bucket.player = i
+							bucket.n = 0
+						end
+						local bucket = flank_pool[b]
+						-- A target both teams are shooting at would otherwise mix two arcs into
+						-- one. It belongs to whichever side reached it first; the other is served
+						-- on its own pass.
+						if bucket.team == teamIndex then
+							bucket.n = bucket.n + 1
+							bucket[bucket.n] = squadInfo
+							bucket.firing = bucket.firing or {}
+							bucket.firing[bucket.n] = firing
+						end
+					end
+				end
+			end
+			cost = cost + AAI_Personality.Flank_ScanCost
+		end
+	end
+
+	for b = 1, bucketCount do
+		local bucket = flank_pool[b]
+		flank_index[bucket.id] = nil
+		if bucket.n >= 2 and Squad_IsValid(bucket.id) then
+			AAI_C_Settings_CurPlayer = bucket.player
+			for i = 1, bucket.n do
+				flank_members[i] = bucket[i]
+				flank_firing[i] = bucket.firing and bucket.firing[i] or false
+			end
+			cost = cost + flank_engagement(Squad_FromID(bucket.id), flank_members, bucket.n,
+				bucket.team, time)
+		end
+		-- Dropped rather than left holding a dead squad's info until the slot is reused.
+		for i = 1, bucket.n do bucket[i] = nil end
+	end
+	AAI_C_Settings_CurPlayer = prevPlayer
+
+	-- Cooldowns outlive the engagement that set them, so they are the one thing swept rather
+	-- than rebuilt.
+	for squadID, ready in pairs(AAI_Flank_Var.cooldown) do
+		if time >= ready or not Squad_IsValid(squadID) then
+			AAI_Flank_Var.cooldown[squadID] = nil
+		end
+	end
+
+	return cost
+end
+
+--#region Save restore
+
+-- Same as AAI_POI: a save hands this table's functions back without the file-scope locals they
+-- closed over, so a restored AAI_Flank.Update finds flank_counts nil.
+local aai_flank_freshMethods = {}
+for name, value in pairs(AAI_Flank) do
+	if type(value) == "function" then
+		aai_flank_freshMethods[name] = value
+	end
+end
+
+---Replace the save's copies of this table's functions with the ones this load built.
+function AAI_Flank_OnGameRestore()
+	for name, value in pairs(aai_flank_freshMethods) do
+		AAI_Flank[name] = value
+	end
+end
+
+--#endregion

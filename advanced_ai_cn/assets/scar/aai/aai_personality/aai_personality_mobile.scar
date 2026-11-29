@@ -1,0 +1,20 @@
+---@diagnostic disable: missing-fields
+
+AAI_PersonalityBuilders[AAI_PersonalityIndex.Mobile] = function()
+	return {
+		PurchaseLean = {
+			[AAI_C_PurchaseTag.Aggressive] = 1.2,
+			[AAI_C_PurchaseTag.Tank] = 0.9,
+			[AAI_C_PurchaseTag.Defensive] = 0.9,
+			[AAI_C_PurchaseTag.Emplacement] = 0.7,
+			[AAI_C_PurchaseTag.Indirect] = 0.9,
+		},
+
+		BGPlan_TimingWant = AAI_C_Settings.BGPlan_TimingWant * 1.25,
+
+		MilitaryPoint_AwayFromCenter = AAI_C_Settings.MilitaryPoint_AwayFromCenter * 1.35,
+
+		Flank_MinAdvantage = AAI_C_Settings.Flank_MinAdvantage * (2.0 / 3.0),
+		Flank_MaxWalk = AAI_C_Settings.Flank_MaxWalk * (4.0 / 3.0),
+	}
+end

@@ -1,0 +1,1459 @@
+-- Where a squad goes to refit (docs/context/aai.md, *Refit: retreat points and reinforce sources*). A
+-- player's refit places are its HQ, each forward retreat point it has switched on (the retreat_point
+-- entity the game spawns for one) and each building or vehicle that reinforces or heals (Refit_Sources);
+-- a retreat point takes the services of the sources whose reach covers it. A squad is sent to the place,
+-- and by the way -- the game's retreat or a walk -- that costs it the least time off the front:
+-- AAI_Refit.Cost. The game's own retreat goes to the nearest retreat point whatever it offers; with no
+-- forward point the AI retreats exactly as before.
+
+---@class AAI_RefitSite
+---@field key integer|string the entity id of its retreat point or source, "hq" for the HQ
+---@field pos Position where a squad retreats or walks to
+---@field kind "hq"|"retreat"|"source"|"dormant"
+---@field retreat boolean a retreat point
+---@field carrier integer? the structure that switches a retreat point, or a dormant place's own
+---@field reach number how far from `pos` it reinforces, 0 for none
+---@field heal number 0..1 how sure it heals: 1 for a source that does, the player's estimate at the HQ
+---@field danger number 0..1
+---@field squadID SquadID? the vehicle a mobile source is
+---@field ally boolean? a teammate's, to reinforce or heal at but never to retreat to
+
+---@class AAI_RefitPick
+---@field x number
+---@field z number
+---@field key integer|string
+---@field kind string
+---@field walk boolean
+---@field reach number
+---@field squadID SquadID?
+---@field cost number
+---@field hq number the cost of a retreat to the HQ
+
+---@class AAI_RefitTrip : AAI_RefitPick
+---@field crew number the share of the squad alive when the last man came, or the trip began
+---@field since number? when it reached the place, or its last man came there
+---@field look { hp: number?, at: number?, crew: number? }
+---@field flee boolean? leaving a place in a fight, kept walking until out of it
+
+---@class AAI_RefitModule
+AAI_Refit = { __skipsave = true }
+
+local max = math.max
+local min = math.min
+local sqrt = math.sqrt
+local exp = math.exp
+local eps = 0.0001
+
+-- A cache, rebuilt after a load: each player's places, by player index ({ at = when, list = AAI_RefitSite[],
+-- forward = whether one is not the HQ }).
+local sitesOf = {}
+-- How hard each place has been shelled, by key ({ v = weight, t = when }); read decayed.
+local shelled = {}
+-- Where a squad waited for men that never came, by key, and when: read as not reinforcing for a while.
+local noMen = {}
+-- What the reads charged since the caller last took it (AAI_Refit.TakeSpent).
+local spent = 0.0
+
+---@param c number
+function AAI_Refit.Spend(c)
+	spent = spent + c
+end
+
+---@return number
+function AAI_Refit.TakeSpent()
+	local c = spent
+	spent = 0.0
+	return c
+end
+
+--#region Places
+
+---Whether a source entity serves now: built, its blueprint's requirement, and supply where the game asks for it.
+---@param e Entity
+---@param def AAI_RefitSource
+---@param player Player
+---@return boolean
+local function aai_refit_serves(e, def, player)
+	-- Only a building is checked for being built: the engine reads every other entity's progress as 0, and no
+	-- half-track or truck counted as reinforcing until 11-16.
+	if Entity_IsBuilding(e) and (Entity_IsPlannedStructure(e) or Entity_GetBuildingProgress(e) < 1.0) then
+		return false
+	end
+	if def.inSupply and not World_IsInSupply(player, Entity_GetPosition(e)) then return false end
+	local req = def.requirement
+	return not req or req(e)
+end
+
+---A shelling's weight at a place, decayed to `now`.
+---@param key integer|string
+---@param now number
+---@return number
+local function aai_refit_shelled(key, now)
+	local s = shelled[key]
+	if not s then return 0.0 end
+	return s.v * exp(-max(0.0, now - s.t) / max(1.0, AAI_Personality.Refit_ShellMemory))
+end
+
+---Adds the live enemy barrages over a place to its shelling.
+---@param key integer|string
+---@param pos Position
+---@param index integer the player's index
+---@param now number
+---@param dt number seconds since the last scan
+local function aai_refit_noteShelling(key, pos, index, now, dt)
+	local areas = AAI_C_Var.avoidAreas
+	if not areas then return end
+	local add = 0.0
+	for i = 1, #areas do
+		local v = areas[i]
+		-- `retreat` is nil for the team's own barrage.
+		if v.retreat and now >= v.t0 and now <= v.stop and World_GetPlayerIndex(v.player) == index then
+			local dx, dz = v.pos.x - pos.x, v.pos.z - pos.z
+			local r = v.radius + AAI_Personality.Refit_DangerRadius
+			if dx * dx + dz * dz < r * r then add = add + v.threat_multiplier * min(1.0, dt / max(1.0, v.duration)) end
+		end
+	end
+	if add <= 0.0 then return end
+	shelled[key] = { v = aai_refit_shelled(key, now) + add, t = now }
+end
+
+---A place's danger, 0..1: its shelling against Refit_ShellFull, and the believed enemy's share of the force
+---round it.
+---@param key integer|string
+---@param pos Position
+---@param teamIndex integer
+---@param now number
+---@return number
+local function aai_refit_danger(key, pos, teamIndex, now)
+	local P = AAI_Personality
+	local shell = min(1.0, aai_refit_shelled(key, now) / max(eps, P.Refit_ShellFull))
+	local e, o = AAI_POI.BalanceAt(pos, teamIndex, P.Refit_DangerRadius)
+	local over = e > 0.0 and e / (e + o) or 0.0
+	return min(1.0, shell + over)
+end
+
+---Scans a player's places: the HQ, its retreat points and the sources that serve them, and the sources
+---no retreat point stands by.
+---@param player Player
+---@param index integer
+---@param now number
+---@param prev number when the last scan was, `now` for none
+---@return AAI_RefitSite[] list
+---@return boolean forward
+---@return AAI_RefitSite[] dormant the carriers whose point is off
+local function aai_refit_scan(player, index, now, prev)
+	local P = AAI_Personality
+	local teamIndex = TEUtils.TeamIndex(player)
+	local dt = max(0.0, now - prev)
+	local list = {}
+	local hq = AAI_D_Var.HQPositions[index]
+	if hq then
+		list[1] = { key = "hq", pos = World_GetNearestInteractablePoint(VTowards(hq, World_Pos(0.0, 0.0, 0.0),
+			P.Refit_HQRetreatOffset)), kind = "hq", retreat = true, reach = P.Locality_HQRadius,
+			heal = AAI_C.HomeHeal(index), danger = 0.0 }
+	end
+	local nHQ = #list
+	local eg = Player_GetEntitiesFromType(player, "retreat_point")
+	for i = 1, EGroup_CountSpawned(eg) do
+		local e = EGroup_GetSpawnedEntityAt(eg, i)
+		list[#list + 1] = { key = Entity_GetID(e), pos = Entity_GetPosition(e), kind = "retreat", retreat = true,
+			reach = 0.0, heal = 0.0, danger = 0.0 }
+	end
+	local nRetreat = #list
+	local defs = P.Refit_Sources
+	-- The player's own entities, and the entity of each of its squads: neither the unit type "vehicle" nor
+	-- Player_GetEntities held a squad's truck or half-track, and no vehicle ever counted as reinforcing a point.
+	local candidates = {}
+	do
+		local eg = Player_GetEntities(player)
+		for i = 1, EGroup_CountSpawned(eg) do candidates[#candidates + 1] = EGroup_GetSpawnedEntityAt(eg, i) end
+		local sq = Player_GetSquads(player)
+		for i = 1, SGroup_CountSpawned(sq) do
+			local squad = SGroup_GetSpawnedSquadAt(sq, i)
+			if Squad_Count(squad) > 0 then
+				local e = Squad_EntityAt(squad, 0)
+				if defs[BP_GetName(Entity_GetBlueprint(e))] then candidates[#candidates + 1] = e end
+			end
+		end
+		spent = spent + 0.0005 * (EGroup_CountSpawned(eg) + SGroup_CountSpawned(sq))
+	end
+	do
+		for i = 1, #candidates do
+			local e = candidates[i]
+			local def = defs[BP_GetName(Entity_GetBlueprint(e))]
+			local building = Entity_IsBuilding(e)
+			-- A converted building keeps the map's blueprint: the partisans' forward base, which reinforces and heals.
+			if not def and building and Entity_IsConvertedBuilding(e) then def = P.Refit_ConvertedSource end
+			if def and aai_refit_serves(e, def, player) then
+				local pos = Entity_GetPosition(e)
+				local reach = def.reach or 0.0
+				local heal = def.heal and 1.0 or 0.0
+				local covered = false
+				for k = 1, nRetreat do
+					local s = list[k]
+					local dx, dz = s.pos.x - pos.x, s.pos.z - pos.z
+					local d = sqrt(dx * dx + dz * dz)
+					if d < max(reach, heal > 0.0 and P.Refit_HealReach or 0.0) then
+						-- What stands by the HQ is the HQ's: its radius and its learned healing.
+						if k > nHQ then
+							if d < reach then s.reach = max(s.reach, P.Refit_MinReach, reach - d) end
+							s.heal = max(s.heal, heal)
+						end
+						covered = true
+					end
+				end
+				if not covered then
+					local squadID = nil
+					if not building then
+						local squad = Entity_GetSquad(e)
+						squadID = squad and Squad_GetID(squad) or nil
+					end
+					list[#list + 1] = { key = Entity_GetID(e), pos = pos, kind = "source", retreat = false, reach = reach,
+						heal = heal, danger = 0.0, squadID = squadID }
+				end
+			end
+		end
+	end
+	-- The carriers whose point can be switched: each on point is given its carrier, and a carrier whose point is off
+	-- is a dormant place, where a vehicle that reinforces can come to so the point goes on.
+	local dormant = {}
+	do
+		local carriers = P.Refit_Carriers
+		local r2 = P.Refit_CarrierReach * P.Refit_CarrierReach
+		for i = 1, #candidates do
+			local e = candidates[i]
+			local def = carriers[BP_GetName(Entity_GetBlueprint(e))]
+			if def and not Entity_IsPlannedStructure(e) and Entity_GetBuildingProgress(e) >= 1.0
+					and (not def.upgrade or Entity_HasUpgrade(e, BP_GetUpgradeBlueprint(def.upgrade))) then
+				local id = Entity_GetID(e)
+				local pos = Entity_GetPosition(e)
+				local on = false
+				for k = nHQ + 1, nRetreat do
+					local s = list[k]
+					local dx, dz = s.pos.x - pos.x, s.pos.z - pos.z
+					if dx * dx + dz * dz < r2 then
+						s.carrier = id
+						on = true
+					end
+				end
+				if not on then
+					dormant[#dormant + 1] = { key = id, carrier = id, pos = pos, kind = "dormant", retreat = false,
+						reach = 0.0, heal = 0.0, danger = aai_refit_danger(id, pos, teamIndex, now) }
+				end
+			end
+		end
+	end
+	local forward = false
+	for k = 1, #list do
+		local s = list[k]
+		if s.retreat and s.kind ~= "hq" then forward = true end
+		aai_refit_noteShelling(s.key, s.pos, index, now, dt)
+		if s.kind ~= "hq" then s.danger = aai_refit_danger(s.key, s.pos, teamIndex, now) end
+	end
+	spent = spent + 0.02 + 0.005 * (#list + #dormant)
+	return list, forward, dormant
+end
+
+---A player's own refit places, scanned at most every Refit_ScanEvery seconds.
+---@param player Player
+---@param now number
+---@return AAI_RefitSite[] list
+---@return boolean forward any retreat point beside the HQ
+---@return AAI_RefitSite[] dormant the carriers whose point is off
+local function aai_refit_own(player, now)
+	local index = World_GetPlayerIndex(player)
+	local c = sitesOf[index]
+	if not c or now - c.at >= AAI_Personality.Refit_ScanEvery or now < c.at then
+		local list, forward, dormant = aai_refit_scan(player, index, now, c and c.at or now)
+		local logged = c and c.logged or nil
+		c = { at = now, list = list, forward = forward, dormant = dormant, logged = logged }
+		sitesOf[index] = c
+		if AAI_CombatLog and (not logged or now - logged >= AAI_Personality.Refit_LogEvery or now < logged) then
+			c.logged = now
+			local fwd, rein, heal, src, pts = 0, 0, 0, 0, {}
+			for k = 1, #list do
+				local s = list[k]
+				if s.kind == "retreat" then
+					fwd = fwd + 1
+					if s.reach > 0.0 then rein = rein + 1 end
+					if s.heal > 0.0 then heal = heal + 1 end
+					pts[#pts + 1] = string.format("%.0f:%.0f:%.0f:%.1f:%.2f", s.pos.x, s.pos.z, s.reach, s.heal, s.danger)
+				elseif s.kind == "source" then
+					src = src + 1
+				end
+			end
+			AAI_CombatLog_Refit(index, "sites", "fwd", fwd, "rein", rein, "heal", heal, "src", src, "dorm", #dormant,
+				"opp", (AAI_Refit.Opportunity(player, now)), "pts", #pts > 0 and table.concat(pts, ";") or nil)
+		end
+	end
+	return c.list, c.forward, c.dormant
+end
+
+---How many forward retreat points the player has, switched on or off (AAI_Refit.Dormant).
+---@param player Player
+---@param now number
+---@return integer
+function AAI_Refit.PointsHeld(player, now)
+	local list, _, dormant = aai_refit_own(player, now)
+	local n = #dormant
+	for k = 1, #list do
+		if list[k].kind == "retreat" then n = n + 1 end
+	end
+	return n
+end
+
+---A player's carriers whose forward retreat point is off (AAI_Refit.PointState): their own places, keyed by the
+---carrier, where a vehicle that reinforces can come so the point goes on.
+---@param player Player
+---@param now number
+---@return AAI_RefitSite[]
+function AAI_Refit.Dormant(player, now)
+	local _, _, dormant = aai_refit_own(player, now)
+	return dormant
+end
+
+-- A cache, rebuilt after a load: each player's own places and its teammates' that reinforce or heal
+-- ({ at, list, forward }), by player index.
+local withAlliesOf = {}
+
+---A player's refit places: its own (the HQ, its forward retreat points, its sources), and every teammate's that
+---reinforces or heals, as a source -- a squad can reinforce and heal at an ally's, but retreats only to its own, and
+---the AI walked straight past them. Read at most every Refit_ScanEvery seconds.
+---@param player Player
+---@param now number
+---@return AAI_RefitSite[] list
+---@return boolean forward a forward retreat point of its own beside the HQ
+function AAI_Refit.Sites(player, now)
+	local index = World_GetPlayerIndex(player)
+	local c = withAlliesOf[index]
+	if not c or now - c.at >= AAI_Personality.Refit_ScanEvery or now < c.at then
+		local own, forward = aai_refit_own(player, now)
+		local list = {}
+		for k = 1, #own do list[k] = own[k] end
+		local team = TEUtils.TeamIndex(player)
+		for i = 1, World_GetPlayerCount() do
+			local other = World_GetPlayerAt(i)
+			if i ~= index and TEUtils.TeamIndex(other) == team then
+				local theirs = aai_refit_own(other, now)
+				for k = 1, #theirs do
+					local s = theirs[k]
+					if s.kind ~= "hq" and (s.reach > 0.0 or s.heal > 0.0) then
+						list[#list + 1] = { key = s.key, pos = s.pos, kind = "source", retreat = false, reach = s.reach,
+							heal = s.heal, danger = s.danger, squadID = s.squadID, ally = true }
+					end
+				end
+			end
+		end
+		c = { at = now, list = list, forward = forward }
+		withAlliesOf[index] = c
+	end
+	return c.list, c.forward
+end
+
+-- A cache, rebuilt after a load: each player's switched-on forward retreat points, by player index
+-- ({ at = when, list = Position[] }), for where an enemy retreats to.
+local spotsOf = {}
+
+---Where a player's forward retreat points stand, any player's: the retreat_point entities the game spawns for
+---them, read at most every Refit_ScanEvery seconds.
+---@param player Player
+---@param now number
+---@return Position[]
+function AAI_Refit.RetreatSpots(player, now)
+	local index = World_GetPlayerIndex(player)
+	local c = spotsOf[index]
+	if not c or now - c.at >= AAI_Personality.Refit_ScanEvery or now < c.at then
+		local list = {}
+		local eg = Player_GetEntitiesFromType(player, "retreat_point")
+		for i = 1, EGroup_CountSpawned(eg) do
+			list[#list + 1] = Entity_GetPosition(EGroup_GetSpawnedEntityAt(eg, i))
+		end
+		c = { at = now, list = list }
+		spotsOf[index] = c
+		spent = spent + 0.005
+	end
+	return c.list
+end
+
+---Whether a place reinforces at `pos`: the HQ's radius, or a place's reach. A place where a squad waited for
+---men in vain does not, for Refit_NoMenMemory.
+---@param player Player
+---@param pos Position
+---@param now number
+---@return AAI_RefitSite?
+function AAI_Refit.CoveredBy(player, pos, now)
+	local list = AAI_Refit.Sites(player, now)
+	for k = 1, #list do
+		local s = list[k]
+		if s.reach > 0.0 then
+			local dx, dz = s.pos.x - pos.x, s.pos.z - pos.z
+			local failed = noMen[s.key]
+			if dx * dx + dz * dz < s.reach * s.reach
+					and (s.kind == "hq" or not failed or now - failed > AAI_Personality.Refit_NoMenMemory) then
+				return s
+			end
+		end
+	end
+	return nil
+end
+
+---Whether a finished retreat short of men holds a squad where it stands: at the HQ always, as before; elsewhere only
+---by a place that reinforces it, and only while its men come -- Refit_ReinforceWait without one is a place that
+---cannot (out of supply, its source switched), left out for a while. A forward retreat point that reinforces nothing
+---held a squad there for good; one let go there is walked on to where men come (AAI_Refit.WalkOn), and held by that.
+---@param squadInfo AAI_SquadInfo
+---@param squad Squad
+---@param crew number the share alive
+---@param now number
+---@return boolean
+function AAI_Refit.HoldForMen(squadInfo, squad, crew, now)
+	local P = AAI_Personality
+	if not P.Refit_Enabled then return true end
+	local player = Squad_GetPlayerOwner(squad)
+	local pos = Squad_GetPosition(squad)
+	if AAI_C.AtHome(player, pos) then
+		squadInfo.refitHold = nil
+		return true
+	end
+	local by = AAI_Refit.CoveredBy(player, pos, now)
+	local h = squadInfo.refitHold
+	if by and (not h or crew > h.crew + eps) then
+		squadInfo.refitHold = { crew = crew, since = now }
+		return true
+	end
+	if by and h and now - h.since < P.Refit_ReinforceWait then return true end
+	if by then AAI_Refit.NoteNoMen(by.key, now) end
+	squadInfo.refitHold = nil
+	-- Let go where no men come: walked on to where they do, before a formation or a task takes it with what it has
+	-- left -- a one-man Pioneer squad was walked forward from a bare point three times in a minute.
+	return AAI_Refit.WalkOn(squadInfo, squad, player, pos, now)
+end
+
+---Notes that a squad waited at a place for men that did not come.
+---@param key integer|string
+---@param now number
+function AAI_Refit.NoteNoMen(key, now)
+	noMen[key] = now
+end
+
+--#endregion
+
+--#region Choice
+
+---What a squad needs: the share of its men missing, and its wounds -- the health its living men lack.
+---@param squad Squad
+---@return number men
+---@return number wounds
+---@return number crew the share alive
+function AAI_Refit.Needs(squad)
+	local full = Squad_GetMax(squad)
+	local crew = full > 0 and Squad_Count(squad) / full or 1.0
+	return 1.0 - crew, max(0.0, crew - Squad_GetHealthPercentage(squad, true)), crew
+end
+
+---A trip's cost in seconds off the front: the way there and BackWeight x the walk back, a share of `ref` -- the
+---cheapest round trip to a place that reinforces -- for the men a place cannot give back (UnmetMen) and the wounds it
+---does not heal (UnmetHeal), RetreatTax for a retreat's lost control; times the danger there and on the way.
+---@param go number seconds there
+---@param back number seconds back
+---@param men number share missing
+---@param wounds number
+---@param reinforce boolean
+---@param heal number 0..1
+---@param danger number 0..1
+---@param route number 0..1 the believed enemy's share on the way
+---@param walk boolean
+---@param ref number
+---@param P AAI_Personality
+---@return number
+function AAI_Refit.Cost(go, back, men, wounds, reinforce, heal, danger, route, walk, ref, P)
+	local t = go + P.Refit_BackWeight * back
+	if men > 0.0 and not reinforce then t = t + men * ref * P.Refit_UnmetMen end
+	if wounds > 0.0 then t = t + wounds * (1.0 - heal) * ref * P.Refit_UnmetHeal end
+	if not walk then t = t + P.Refit_RetreatTax end
+	return t * (1.0 + P.Refit_DangerWeight * danger)
+		* (1.0 + P.Refit_RouteWeight * route * (walk and P.Refit_WalkRouteMult or 1.0))
+end
+
+-- Scratch for one choice, overwritten from index 1.
+local cGo, cBack, cRoute, cRein, cHere = {}, {}, {}, {}, {}
+
+---The retreat place nearest `pos`, where the game's retreat takes a squad there, and how far it is.
+---@param list AAI_RefitSite[]
+---@param pos Position
+---@return integer? index
+---@return number distance
+local function aai_refit_nearest(list, pos)
+	local best, bestD = nil, 0.0
+	for k = 1, #list do
+		local s = list[k]
+		if s.retreat then
+			local dx, dz = s.pos.x - pos.x, s.pos.z - pos.z
+			local d = dx * dx + dz * dz
+			if not best or d < bestD then best, bestD = k, d end
+		end
+	end
+	return best, sqrt(bestD)
+end
+
+---The cheapest place and way for a squad at `pos`. The game's retreat goes to the nearest retreat place whatever
+---it offers, so only that one is offered by retreat; any other is a walk. Walking is offered only out of a fight
+---(`walk`), and only to a place that reinforces or heals; the HQ is always a candidate by walking. A place within
+---Refit_HereRadius is no trip, but for a few steps to men -- and none at all when the squad is leaving it (`flee`):
+---a retreat from beside the nearest point goes nowhere.
+---@param squad Squad
+---@param pos Position
+---@param player Player
+---@param walk boolean walking may be chosen
+---@param now number
+---@param flee boolean? leaving the place it stands by, fight or not
+---@return AAI_RefitPick? pick
+function AAI_Refit.Choose(squad, pos, player, walk, now, flee)
+	local P = AAI_Personality
+	local list = AAI_Refit.Sites(player, now)
+	local n = #list
+	if n == 0 then return nil end
+	local men, wounds = AAI_Refit.Needs(squad)
+	local teamIndex = TEUtils.TeamIndex(player)
+	local retreatSpeed, walkSpeed = max(eps, P.Retreat_Speed), max(eps, P.DPS_InfantrySpeed)
+	local ref = nil
+	local here = P.Refit_HereRadius
+	local near = aai_refit_nearest(list, pos)
+	for k = 1, n do
+		local s = list[k]
+		local dx, dz = s.pos.x - pos.x, s.pos.z - pos.z
+		local d = sqrt(dx * dx + dz * dz)
+		cGo[k], cBack[k] = d, d / walkSpeed
+		cHere[k] = d < here and s.kind ~= "hq"
+		local failed = noMen[s.key]
+		cRein[k] = s.reach > 0.0 and (s.kind == "hq" or not failed or now - failed > P.Refit_NoMenMemory)
+		cRoute[k] = 0.0
+		if d > P.Refit_DangerRadius then
+			local e, o = AAI_POI.BalanceAt(World_Pos(pos.x + dx * 0.5, pos.y, pos.z + dz * 0.5), teamIndex,
+				P.Refit_DangerRadius)
+			if e > 0.0 then cRoute[k] = e / (e + o) end
+			spent = spent + 0.005
+		end
+		if cRein[k] then
+			local fastest = (k == near and d / retreatSpeed or d / walkSpeed) + cBack[k]
+			if not ref or fastest < ref then ref = fastest end
+		end
+	end
+	ref = ref or 0.0
+	local best, bestCost, bestWalk, hqCost = nil, nil, false, nil
+	for k = 1, n do
+		local s = list[k]
+		for m = 1, 2 do
+			local byWalk = m == 2
+			local ok
+			if byWalk then
+				ok = walk and (cRein[k] or s.heal > 0.0)
+					and (not cHere[k] or not flee and cRein[k] and men > 0.0)
+			else
+				ok = k == near and not cHere[k]
+			end
+			-- What a retreat to the HQ would cost, reachable or not: the hurt read's reference (AAI_Refit.Relief).
+			if not byWalk and s.kind == "hq" then
+				hqCost = AAI_Refit.Cost(cGo[k] / retreatSpeed, cBack[k], men, wounds, cRein[k], s.heal, s.danger,
+					cRoute[k], false, ref, P)
+			end
+			if ok then
+				local go = cGo[k] / (byWalk and walkSpeed or retreatSpeed)
+				local c = AAI_Refit.Cost(go, cBack[k], men, wounds, cRein[k], s.heal, s.danger, cRoute[k], byWalk, ref, P)
+				if not bestCost or c < bestCost then best, bestCost, bestWalk = s, c, byWalk end
+			end
+		end
+	end
+	if not best then return nil end
+	return { x = best.pos.x, z = best.pos.z, key = best.key, kind = best.kind, walk = bestWalk, reach = best.reach,
+		squadID = best.squadID, cost = bestCost, hq = hqCost or bestCost }
+end
+
+---The position of a picked place now: a vehicle's where it stands, else where it was picked.
+---@param pick AAI_RefitPick
+---@param y number
+---@return Position? nil for a vehicle that is gone
+function AAI_Refit.PickPos(pick, y)
+	if pick.squadID then
+		if not Squad_IsValid(pick.squadID) then return nil end
+		local squad = Squad_FromID(pick.squadID)
+		if Squad_Count(squad) == 0 then return nil end
+		return Squad_GetPosition(squad)
+	end
+	return World_Pos(pick.x, y, pick.z)
+end
+
+---How near a picked place a squad stands to refit there: Refit_StandShare of its reach, or of Refit_HealReach for one
+---that only heals.
+---@param pick AAI_RefitPick
+---@return number
+function AAI_Refit.Stand(pick)
+	local P = AAI_Personality
+	return max(4.0, (pick.reach > 0.0 and pick.reach or P.Refit_HealReach) * P.Refit_StandShare)
+end
+
+---Whether a squad at `pos` has reached a picked place, and where the place is now.
+---@param pick AAI_RefitPick
+---@param pos Position
+---@return boolean reached
+---@return Position? at nil for a vehicle that is gone
+function AAI_Refit.Reached(pick, pos)
+	local at = AAI_Refit.PickPos(pick, pos.y)
+	if not at then return false, nil end
+	local dx, dz = at.x - pos.x, at.z - pos.z
+	local stand = AAI_Refit.Stand(pick)
+	return dx * dx + dz * dz <= stand * stand, at
+end
+
+---@param pick AAI_RefitPick?
+local function aai_refit_log(pick)
+	local log = AAI_CombatLog
+	if not log or not pick then return end
+	log.rf_dest, log.rf_mode, log.rf_c, log.rf_hq = pick.kind, pick.walk and "walk" or "retreat", pick.cost, pick.hq
+end
+
+---Walks a squad toward a picked place, replacing whatever order it had: the engine keeps a squad's own move
+---until another replaces it, and clearing the queue alone left a squad walking on toward the front.
+---@param squad Squad
+---@param pick AAI_RefitPick
+---@param pos Position
+---@return boolean
+local function aai_refit_walkTo(squad, pick, pos)
+	local at = AAI_Refit.PickPos(pick, pos.y)
+	if not at then return false end
+	local stand = AAI_Refit.Stand(pick)
+	QueuedMovement_Move(squad, World_GetNearestInteractablePoint(VTowards(at, pos, stand * 0.5)), nil, false,
+		stand * 0.5)
+	return true
+end
+
+---Starts a walk to refit (AAI_Refit.TripStep) under a Retreat lock.
+---@param squadInfo AAI_SquadInfo
+---@param pick AAI_RefitPick
+---@param flee boolean? leaving a place in a fight: not handed back to it until out of it
+local function aai_refit_startTrip(squadInfo, pick, flee)
+	local squad = squadInfo.squad
+	local _, _, crew = AAI_Refit.Needs(squad)
+	local trip = pick --[[@as AAI_RefitTrip]]
+	trip.crew, trip.since, trip.look, trip.flee = crew, nil, {}, flee or nil
+	squadInfo:Lock(AAI_LockStatus.Retreat)
+	squadInfo.refitTrip = trip
+	squadInfo.movePos = nil
+	QueuedMovement_ClearForSquadID(squadInfo.squadID)
+	aai_refit_walkTo(squad, trip, Squad_GetPosition(squad))
+end
+
+---The game's retreat for a squad: the game takes it to its nearest retreat point, forward ones included (a position
+---retreat is the campaign's, not a skirmish squad's). From beside that point the retreat goes nowhere, so the squad
+---walks to the place AAI_Refit.Choose picks instead, fight or not; an overrun point is switched off by its carrier
+---(AAI_Refit.WantPointOn), and the retreats after that go past it.
+---@param squadInfo AAI_SquadInfo
+---@param player Player
+---@param sg SGroup the squad alone
+---@param now number
+---@return boolean walking a walk under a Retreat lock instead of the game's retreat
+function AAI_Refit.Retreat(squadInfo, player, sg, now)
+	local P = AAI_Personality
+	squadInfo.refitTrip = nil
+	if P.Refit_Enabled then
+		local list, forward = AAI_Refit.Sites(player, now)
+		if forward then
+			local squad = squadInfo.squad
+			local pos = Squad_GetPosition(squad)
+			local near, d = aai_refit_nearest(list, pos)
+			local nearSite = near and list[near]
+			local log = AAI_CombatLog
+			if log and nearSite then log.rf_eng, log.rf_ed = nearSite.kind, d end
+			if nearSite and nearSite.kind ~= "hq" and d < P.Refit_HereRadius then
+				local pick = AAI_Refit.Choose(squad, pos, player, true, now, true)
+				if pick then
+					aai_refit_log(pick)
+					aai_refit_startTrip(squadInfo, pick, true)
+					return true
+				end
+			elseif log then
+				aai_refit_log(AAI_Refit.Choose(squad, pos, player, false, now))
+			end
+		end
+	end
+	LocalCommand_Squad(player, sg, SCMD_Retreat, false)
+	return false
+end
+
+---How much a trip's cost lowers the hurt read's bar: 1 - Refit_TripRelief x how much cheaper the best place is than
+---a retreat to the HQ. 1 with no place but the HQ. The pick is kept on the squad for Refit_PickEvery seconds, for the
+---next reads and AAI_Refit.Send.
+---@param squadInfo AAI_SquadInfo
+---@param player Player
+---@param pos Position
+---@param now number
+---@return number relief
+function AAI_Refit.Relief(squadInfo, player, pos, now)
+	local P = AAI_Personality
+	if not P.Refit_Enabled then return 1.0 end
+	local pick, at = squadInfo.refitPick, squadInfo.refitPickAt
+	if not pick or not at or now < at or now - at >= P.Refit_PickEvery then
+		pick = AAI_Refit.Choose(squadInfo.squad, pos, player, true, now)
+		squadInfo.refitPick, squadInfo.refitPickAt = pick, now
+	end
+	if not pick or pick.hq <= eps then return 1.0 end
+	local relief = 1.0 - P.Refit_TripRelief * max(0.0, 1.0 - pick.cost / pick.hq)
+	local log = AAI_CombatLog
+	if log then log.rf_relief = relief end
+	return relief
+end
+
+---Starts a walk on to the best place that gives men (the HQ or a place that reinforces), for a squad let go short of
+---them where none come (AAI_Refit.HoldForMen). The place it stands by is left out.
+---@param squadInfo AAI_SquadInfo
+---@param squad Squad
+---@param player Player
+---@param pos Position
+---@param now number
+---@return boolean walking
+function AAI_Refit.WalkOn(squadInfo, squad, player, pos, now)
+	local pick = AAI_Refit.Choose(squad, pos, player, true, now, true)
+	if not pick or not pick.walk or pick.reach <= 0.0 and pick.kind ~= "hq" then return false end
+	aai_refit_log(pick)
+	aai_refit_startTrip(squadInfo, pick)
+	return true
+end
+
+---Whether a squad that is not where it can refit should walk there instead of retreating: the hurt read's pick
+---(AAI_Refit.Relief), if it walks. The walk is a trip (AAI_Refit.TripStep) under a Retreat lock.
+---@param squadInfo AAI_SquadInfo
+---@param now number
+---@return boolean walking
+function AAI_Refit.Send(squadInfo, now)
+	local at = squadInfo.refitPickAt
+	local pick = at and now >= at and now - at < AAI_Personality.Refit_PickEvery and squadInfo.refitPick or nil
+	squadInfo.refitPick, squadInfo.refitPickAt = nil, nil
+	if not pick or not pick.walk then return false end
+	aai_refit_log(pick)
+	aai_refit_startTrip(squadInfo, pick)
+	return true
+end
+
+---Where a squad walking home for health goes: the place AAI_Refit.Choose picks by walking, or nil for the HQ.
+---@param squadInfo AAI_SquadInfo
+---@param player Player
+---@param pos Position
+---@param now number
+---@return AAI_RefitPick?
+function AAI_Refit.WalkHome(squadInfo, player, pos, now)
+	if not AAI_Personality.Refit_Enabled then return nil end
+	local pick = AAI_Refit.Choose(squadInfo.squad, pos, player, true, now)
+	if not pick or pick.kind == "hq" or not pick.walk then return nil end
+	aai_refit_log(pick)
+	return pick
+end
+
+--#endregion
+
+--#region Worth
+
+---How laney the map is for its lobby, 0..1, in a straight line between Refit_LaneyOpenPassages (0) and
+---Refit_LaneyPassages (1) middle passages per player of the larger team, scaled to MapRead_ChokeRefPlayers a side.
+---AAI_C.Narrowness saturates (Vire reads 0.93 in a 2v2 and 1 from 3v3 up), too steep to slide a curve by. 0 for no read.
+---@return number
+function AAI_Refit.Laneyness()
+	local P = AAI_Personality
+	local map = AAI_C_Var and AAI_C_Var.map
+	local passages = map and map.passages or -1.0
+	if passages < 0.0 then return 0.0 end
+	local count = { 0, 0 }
+	for i = 1, World_GetPlayerCount() do
+		local t = TEUtils.TeamIndex(World_GetPlayerAt(i))
+		if count[t] then count[t] = count[t] + 1 end
+	end
+	local x = passages * AAI_C_Settings.MapRead_ChokeRefPlayers / max(1, count[1], count[2])
+	local open, laney = P.Refit_LaneyOpenPassages, P.Refit_LaneyPassages
+	return min(1.0, max(0.0, (open - x) / max(eps, open - laney)))
+end
+
+-- A cache, rebuilt after a load: where each player's infantry is out in the field and how far each squad is from the
+-- nearest place it retreats to now ({ at, list = { x, z, d }[] }), by player index.
+local fieldOf = {}
+
+---The player's infantry squads out of Locality_HQRadius of home, each with its distance to the nearest place it
+---retreats to now: where the player's own squads fight, which is not the team's line -- a player on its own lanes
+---rarely goes to its teammate's. Read at most every Refit_ScanEvery seconds.
+---@param player Player
+---@param list AAI_RefitSite[]
+---@param now number
+---@return { x: number, z: number, d: number }[]
+local function aai_refit_field(player, list, now)
+	local P = AAI_Personality
+	local index = World_GetPlayerIndex(player)
+	local c = fieldOf[index]
+	if c and now - c.at < P.Refit_ScanEvery and now >= c.at then return c.list end
+	local out = {}
+	local sg = Player_GetSquads(player)
+	for i = 1, SGroup_CountSpawned(sg) do
+		local squad = SGroup_GetSpawnedSquadAt(sg, i)
+		if Squad_Count(squad) > 0 and not TEUtils.IsSquadVehicle(squad) then
+			local p = Squad_GetPosition(squad)
+			local d = nil
+			for k = 1, #list do
+				local s = list[k]
+				if s.retreat then
+					local dx, dz = s.pos.x - p.x, s.pos.z - p.z
+					local dd = sqrt(dx * dx + dz * dz)
+					if not d or dd < d then d = dd end
+				end
+			end
+			if d and d > P.Locality_HQRadius then out[#out + 1] = { x = p.x, z = p.z, d = d } end
+		end
+	end
+	spent = spent + 0.002 * SGroup_CountSpawned(sg)
+	fieldOf[index] = { at = now, list = out }
+	return out
+end
+
+---What a forward retreat point at `pos` would be worth to a player, 0..1: the share of its own squads' way back it
+---saves -- summed over its infantry in the field, how much nearer `pos` is than the nearest place each retreats to now
+---(the HQ or a point already standing), over how far that place is -- so a short point on a small map counts as a long
+---one on a large map, and a point by home that only the teammate's lanes would use counts for little; nothing at the
+---floor or less, 1 at the peak and nothing again by the zero, each sliding from its open-map to its laney-map value
+---(Refit_WorthFloor/Peak/Zero Open/Laney) by AAI_Refit.Laneyness; wanted secure -- in full from Refit_PointBehind + Refit_PointSpan behind the line, nothing
+---within Refit_PointBehind of it or ahead -- and less by its danger; more by Refit_ServicedLift where something already
+---reinforces there, Refit_BareWorth of it where nothing does and no vehicle that reinforces could come. 0 without a
+---line read.
+---@param player Player
+---@param pos Position
+---@param now number
+---@return number
+function AAI_Refit.PointWorth(player, pos, now)
+	local P = AAI_Personality
+	local frontAhead = AAI_C_Settings.Economy_FrontAhead
+	if not P.Refit_Enabled or not frontAhead then return 0.0 end
+	local teamIndex = TEUtils.TeamIndex(player)
+	local ahead = frontAhead(teamIndex, pos.x, pos.z)
+	if not ahead then return 0.0 end
+	local behind = -ahead
+	local secure = min(1.0, max(0.0, (behind - P.Refit_PointBehind) / max(eps, P.Refit_PointSpan)))
+	if secure <= 0.0 then return 0.0 end
+	-- From where the player's own squads are, not the team's line: on Vire a point 60 m ahead of the HQ read as a
+	-- third of the way back from a line its teammate's lanes pulled forward, and saved its own lanes almost nothing.
+	local list = AAI_Refit.Sites(player, now)
+	local field = aai_refit_field(player, list, now)
+	local total, gain = 0.0, 0.0
+	for i = 1, #field do
+		local f = field[i]
+		local dx, dz = pos.x - f.x, pos.z - f.z
+		total = total + f.d
+		gain = gain + max(0.0, f.d - sqrt(dx * dx + dz * dz))
+	end
+	if total <= eps then return 0.0 end
+	local share = gain / total
+	-- A peak that slides with how laney the map is (AAI_Refit.Laneyness): nothing to the floor, full at the peak,
+	-- nothing again by the zero -- a point that far forward is the likeliest to be pushed back, sooner on an open map.
+	local l = AAI_Refit.Laneyness()
+	local lo = P.Refit_WorthFloorOpen + (P.Refit_WorthFloorLaney - P.Refit_WorthFloorOpen) * l
+	local peak = P.Refit_WorthPeakOpen + (P.Refit_WorthPeakLaney - P.Refit_WorthPeakOpen) * l
+	local zero = P.Refit_WorthZeroOpen + (P.Refit_WorthZeroLaney - P.Refit_WorthZeroOpen) * l
+	local shape
+	if share <= lo or share >= zero then
+		shape = 0.0
+	elseif share <= peak then
+		shape = (share - lo) / max(eps, peak - lo)
+	else
+		shape = (zero - share) / max(eps, zero - peak)
+	end
+	local worth = shape * secure
+	if worth <= 0.0 then return 0.0 end
+	local e, o = AAI_POI.BalanceAt(pos, teamIndex, P.Refit_DangerRadius)
+	spent = spent + 0.005
+	local danger = e > 0.0 and e / (e + o) or 0.0
+	local by = AAI_Refit.CoveredBy(player, pos, now)
+	local service
+	if by and by.kind ~= "hq" then
+		service = 1.0 + P.Refit_ServicedLift
+	else
+		-- A point nothing reinforces sends a squad short of men on to one that does, unless a vehicle can come to it.
+		service = P.Refit_BareWorth
+		for k = 1, #list do
+			if list[k].squadID and list[k].reach > 0.0 then
+				service = 1.0
+				break
+			end
+		end
+	end
+	return min(1.0, worth * (1.0 - danger) * service)
+end
+
+-- A cache: each player's best point for a forward retreat point and its worth, by player index ({ at, worth, id }).
+local bestOf = {}
+
+---The best of a player's own points for a forward retreat point (AAI_Refit.PointWorth), read at most every
+---Refit_ScanEvery seconds: what a carrier there would be worth, and the point's entity.
+---@param player Player
+---@param now number
+---@return number worth
+---@return EntityID? id
+function AAI_Refit.Opportunity(player, now)
+	local index = World_GetPlayerIndex(player)
+	local c = bestOf[index]
+	if not c or now - c.at >= AAI_Personality.Refit_ScanEvery or now < c.at then
+		local best, bestID = 0.0, nil
+		local worthOf = {}
+		local points = AAI_C_MilitaryPoints
+		for i = 1, points and #points or 0 do
+			local entity = points[i].entity
+			if Entity_IsValid(Entity_GetID(entity)) and not World_OwnsEntity(entity)
+					and World_GetPlayerIndex(Entity_GetPlayerOwner(entity)) == index then
+				local w = AAI_Refit.PointWorth(player, Entity_GetPosition(entity), now)
+				worthOf[Entity_GetID(entity)] = w
+				if w > best then best, bestID = w, Entity_GetID(entity) end
+			end
+		end
+		c = { at = now, worth = best, id = bestID, worthOf = worthOf }
+		bestOf[index] = c
+	end
+	return c.worth, c.id
+end
+
+-- A cache, rebuilt after a load: each player's best carrier for each point upgrade ({ at, id }), by player index and
+-- the upgrade's name.
+local carrierFor = {}
+
+---The player's carrier that a point upgrade (Refit_Carriers' `upgrade`, by name) is worth most on: built, without it,
+---the most AAI_Refit.PointWorth where it stands. A structure's purchase reads one entity of a kind, so with several
+---caches only one was ever offered the upgrade. Read every Refit_ScanEvery seconds.
+---@param player Player
+---@param upgrade string
+---@param now number
+---@return EntityID?
+function AAI_Refit.BestCarrier(player, upgrade, now)
+	local P = AAI_Personality
+	if not P.Refit_Enabled then return nil end
+	local index = World_GetPlayerIndex(player)
+	local byName = carrierFor[index]
+	if not byName then
+		byName = {}
+		carrierFor[index] = byName
+	end
+	local c = byName[upgrade]
+	if c and now - c.at < P.Refit_ScanEvery and now >= c.at then
+		if c.id and Entity_IsValid(c.id) then return c.id end
+		if not c.id then return nil end
+	end
+	local pbg = BP_GetUpgradeBlueprint(upgrade)
+	local eg = Player_GetEntities(player)
+	local best, bestW = nil, 0.0
+	for i = 1, EGroup_CountSpawned(eg) do
+		local e = EGroup_GetSpawnedEntityAt(eg, i)
+		local def = P.Refit_Carriers[BP_GetName(Entity_GetBlueprint(e))]
+		if def and def.upgrade == upgrade and not Entity_HasUpgrade(e, pbg) then
+			if not Entity_IsPlannedStructure(e) and Entity_GetBuildingProgress(e) >= 1.0 then
+				local w = AAI_Refit.PointWorth(player, Entity_GetPosition(e), now)
+				if w > bestW then best, bestW = Entity_GetID(e), w end
+			end
+		end
+	end
+	spent = spent + 0.01 + 0.0005 * EGroup_CountSpawned(eg)
+	byName[upgrade] = { at = now, id = best }
+	return best
+end
+
+-- A cache, rebuilt after a load: how many carriers each player has ({ at, n }), by player index.
+local heldOf = {}
+
+---How many carriers of a forward retreat point (Refit_Carriers) the player has, with its point or without, standing,
+---going up or queued for a builder: four caches were bought before the first was placed, and a British AI with its
+---first Field Infirmary's point up bought two more. Read every Refit_ScanEvery seconds.
+---@param player Player
+---@param now number
+---@return integer
+function AAI_Refit.CarriersHeld(player, now)
+	local P = AAI_Personality
+	local index = World_GetPlayerIndex(player)
+	local c = heldOf[index]
+	if not c or now - c.at >= P.Refit_ScanEvery or now < c.at then
+		local carriers = P.Refit_Carriers
+		local n = 0
+		local eg = Player_GetEntities(player)
+		for i = 1, EGroup_CountSpawned(eg) do
+			if carriers[BP_GetName(Entity_GetBlueprint(EGroup_GetSpawnedEntityAt(eg, i)))] then n = n + 1 end
+		end
+		local queued = AAI_C_PendingSquadBuildPurchases and AAI_C_PendingSquadBuildPurchases[index]
+		for i = 1, queued and #queued or 0 do
+			if carriers[BP_GetName(queued[i].purchase.pbg)] then n = n + 1 end
+		end
+		spent = spent + 0.005 + 0.0005 * EGroup_CountSpawned(eg)
+		c = { at = now, n = n }
+		heldOf[index] = c
+	end
+	return c.n
+end
+
+---What a forward retreat point at one of the player's own points would be worth (AAI_Refit.Opportunity's read), 0
+---for a point not the player's.
+---@param player Player
+---@param id EntityID the point's entity
+---@param now number
+---@return number
+function AAI_Refit.WorthAt(player, id, now)
+	AAI_Refit.Opportunity(player, now)
+	local c = bestOf[World_GetPlayerIndex(player)]
+	return c and c.worthOf[id] or 0.0
+end
+
+---What a medical upgrade on a vehicle that reinforces adds to its rating: Refit_MedicalWant x AAI_Refit.HealerWant.
+---Added, not multiplied: the upgrades it is drawn against rate ten to thirty times its own, and no multiple of it won
+---a draw.
+---@param player Player
+---@param now number
+---@return number
+function AAI_Refit.MedicalWant(player, now)
+	local P = AAI_Personality
+	if not P.Refit_Enabled then return 0.0 end
+	return P.Refit_MedicalWant * AAI_Refit.HealerWant(player, now)
+end
+
+---How much a Resource Cache's forward retreat point is wanted by now, 0..1: Refit_CacheRampStart at the start, rising
+---to 1 by Refit_CacheRampSeconds -- the weakest point, and the early manpower it and its half-track cost.
+---@param now number
+---@return number
+function AAI_Refit.CacheRamp(now)
+	local P = AAI_Personality
+	local start = P.Refit_CacheRampStart
+	return min(1.0, start + (1.0 - start) * max(0.0, now) / max(1.0, P.Refit_CacheRampSeconds))
+end
+
+---What a carrier of a forward retreat point (a Resource Cache, the Hardpoint, the Command Bunker, the Frontline
+---Medical Station, the Siege Camp) adds to its rating: Refit_CarrierWant x the best point's worth, over (1 + the
+---carriers it has, AAI_Refit.CarriersHeld) to the power Refit_CarrierFalloff -- one forward point is the aim, a second
+---a rare extra. Added, not multiplied: a cache's own rating is a tenth of the units it is drawn against, and no
+---multiple of it came near.
+---@param player Player
+---@param now number
+---@return number
+function AAI_Refit.CarrierWant(player, now)
+	local P = AAI_Personality
+	if not P.Refit_Enabled then return 0.0 end
+	return P.Refit_CarrierWant * AAI_Refit.Opportunity(player, now)
+		/ (1.0 + AAI_Refit.CarriersHeld(player, now)) ^ P.Refit_CarrierFalloff
+end
+
+---How much a service at `pos` is wanted by a forward retreat point near it that lacks it, 0..1: 1 for a point it
+---would give reinforcing to within Refit_ServiceReach, Refit_HealOnlyWant for one it would only give healing.
+---@param player Player
+---@param pos Position
+---@param heals boolean the service heals as well
+---@param now number
+---@return number
+function AAI_Refit.ServiceWant(player, pos, heals, now)
+	local P = AAI_Personality
+	if not P.Refit_Enabled then return 0.0 end
+	local list = AAI_Refit.Sites(player, now)
+	local want = 0.0
+	for k = 1, #list do
+		local s = list[k]
+		if s.kind == "retreat" then
+			local dx, dz = s.pos.x - pos.x, s.pos.z - pos.z
+			if dx * dx + dz * dz < P.Refit_ServiceReach * P.Refit_ServiceReach then
+				if s.reach <= 0.0 then
+					want = 1.0
+				elseif heals and s.heal <= 0.0 then
+					want = max(want, P.Refit_HealOnlyWant)
+				end
+			end
+		end
+	end
+	return want
+end
+
+-- A cache, rebuilt after a load: whether each player has a vehicle that heals, and one that reinforces
+-- ({ at, any, mobile }), by player index.
+local healerOf = {}
+
+---How much a player needs a vehicle that heals and reinforces, 0..1 -- the one read behind the reinforcing vehicles'
+---purchase (AAI_Refit.MobileWant), their medical upgrades (AAI_Refit.MedicalWant), the US Weapon Support Center, and
+---what holds back the upgrades that end a vehicle's reinforcing (Refit_Conversions): 1 while a forward retreat point of
+---its own, on or off, has nothing that both reinforces and heals at it; before it has one, the best new point's worth
+---(AAI_Refit.Opportunity) x AAI_Refit.CacheRamp, so the same maps and times that want a point want the vehicle; 0 with a healing vehicle, or once every
+---point is served by a building that does both (a Field Infirmary, a Frontline Medical Station).
+---@param player Player
+---@param now number
+---@return number
+function AAI_Refit.HealerWant(player, now)
+	local P = AAI_Personality
+	if not P.Refit_Enabled then return 0.0 end
+	local index = World_GetPlayerIndex(player)
+	local c = healerOf[index]
+	if not c or now - c.at >= P.Refit_ScanEvery or now < c.at then
+		local any, mobile = false, false
+		local sg = Player_GetSquads(player)
+		for i = 1, SGroup_CountSpawned(sg) do
+			local squad = SGroup_GetSpawnedSquadAt(sg, i)
+			if Squad_Count(squad) > 0 then
+				local e = Squad_EntityAt(squad, 0)
+				local def = P.Refit_Sources[BP_GetName(Entity_GetBlueprint(e))]
+				if def and def.reach and aai_refit_serves(e, def, player) then mobile = true end
+				if def and def.heal then
+					any = true
+					break
+				end
+			end
+		end
+		spent = spent + 0.002 * SGroup_CountSpawned(sg)
+		c = { at = now, any = any, mobile = mobile }
+		healerOf[index] = c
+	end
+	if c.any then return 0.0 end
+	local list, forward, dormant = aai_refit_own(player, now)
+	if #dormant > 0 then return 1.0 end
+	if forward then
+		for k = 1, #list do
+			local s = list[k]
+			if s.kind == "retreat" and (s.reach <= 0.0 or s.heal <= 0.0) then return 1.0 end
+		end
+		return 0.0
+	end
+	-- Before a point, as much as a point is wanted: caches, the commonest, less early (AAI_Refit.CacheRamp).
+	return AAI_Refit.Opportunity(player, now) * AAI_Refit.CacheRamp(now)
+end
+
+---What a vehicle that reinforces (Refit_MobileSquads) adds to its rating while the player has none: Refit_MobileWant
+---x AAI_Refit.HealerWant, Refit_NarrowLift x more of it on a narrow map -- with a point standing, enough to top the
+---draw. Added, not multiplied: a US half-track rated 0.02-0.18 against a cut
+---near 1. Nothing holds a reinforcing half-track back from its own upgrades: while there is no healer, the lifted
+---purchases are simply likelier draws.
+---@param player Player
+---@param now number
+---@return number
+function AAI_Refit.MobileWant(player, now)
+	local P = AAI_Personality
+	if not P.Refit_Enabled or P.Refit_MobileWant <= 0.0 then return 0.0 end
+	local want = AAI_Refit.HealerWant(player, now)
+	-- One that reinforces already is the medical upgrade's to finish; a half-track turned into a Stummel is not one.
+	local c = healerOf[World_GetPlayerIndex(player)]
+	if want <= 0.0 or c and c.mobile then return 0.0 end
+	local narrow = AAI_C.Narrowness and AAI_C.Narrowness() or 0.0
+	return P.Refit_MobileWant * want * (1.0 + P.Refit_NarrowLift * narrow)
+end
+
+--#endregion
+
+---What a team's forward retreat points add to the defence worth of a point it holds (AAI_C.UpdateMilitaryPoint), on
+---the capture scale: Refit_DefendWorth for each player's point within Refit_DefendReach of it, (1 + Refit_ServicedLift)
+---of that where something reinforces there. Tasking then defends it as it defends any held point, on evidence it is
+---about to be attacked. Any player of the team's, a person's too.
+---@param teamIndex integer
+---@param pos Position the military point
+---@param now number
+---@return number
+function AAI_Refit.DefendWorth(teamIndex, pos, now)
+	local P = AAI_Personality
+	if not P.Refit_Enabled or P.Refit_DefendWorth <= 0.0 then return 0.0 end
+	local r = P.Refit_DefendReach
+	local worth = 0.0
+	for i = 1, World_GetPlayerCount() do
+		local player = World_GetPlayerAt(i)
+		if TEUtils.TeamIndex(player) == teamIndex then
+			local list, forward = AAI_Refit.Sites(player, now)
+			if forward then
+				for k = 1, #list do
+					local s = list[k]
+					if s.kind == "retreat" then
+						local dx, dz = s.pos.x - pos.x, s.pos.z - pos.z
+						if dx * dx + dz * dz < r * r then
+							worth = worth + P.Refit_DefendWorth * (s.reach > 0.0 and 1.0 + P.Refit_ServicedLift or 1.0)
+						end
+					end
+				end
+			end
+		end
+	end
+	return worth
+end
+
+--#region Switching points
+
+-- A cache, rebuilt after a load: each carrier's last read ({ at, on, want, cast }), by entity id.
+local carrierOf = {}
+
+---Whether a forward retreat point of `player` stands by `pos`: the retreat_point entity the game spawns while a
+---carrier's point is on.
+---@param player Player
+---@param pos Position
+---@return boolean
+local function aai_refit_pointBy(player, pos)
+	local r = AAI_Personality.Refit_CarrierReach
+	local eg = Player_GetEntitiesFromType(player, "retreat_point")
+	for i = 1, EGroup_CountSpawned(eg) do
+		local p = Entity_GetPosition(EGroup_GetSpawnedEntityAt(eg, i))
+		local dx, dz = p.x - pos.x, p.z - pos.z
+		if dx * dx + dz * dz < r * r then return true end
+	end
+	return false
+end
+
+---Whether something can reinforce at a carrier: a place whose reach covers it (its own source, a vehicle, a
+---teammate's), or its own point's read of what stands by it. A squad's wait there that came to nothing
+---(AAI_Refit.NoteNoMen) is left out: it switched points off for a moment whenever the player ran short of manpower,
+---and the vehicle standing there switched them back on.
+---@param player Player
+---@param id integer the carrier's entity id
+---@param pos Position
+---@param now number
+---@return boolean
+local function aai_refit_served(player, id, pos, now)
+	local list = AAI_Refit.Sites(player, now)
+	for k = 1, #list do
+		local s = list[k]
+		if s.reach > 0.0 then
+			if s.carrier == id then return true end
+			local dx, dz = s.pos.x - pos.x, s.pos.z - pos.z
+			if dx * dx + dz * dz < s.reach * s.reach then return true end
+		end
+	end
+	return false
+end
+
+---A carrier's forward retreat point, on or off, and whether it should be: on only while something reinforces there
+----- a point that cannot sends a squad short of men on a second trip -- and the carrier's danger (its shelling and the
+---believed enemy's share round it) is under Refit_AbandonDanger; once off, back on under Refit_RestoreDanger. Read at
+---most every Refit_ScanEvery seconds; nil before the carrier can carry a point (Refit_Carriers: unbuilt, or without
+---its upgrade).
+---@param entity Entity
+---@param now number
+---@return boolean? on
+---@return boolean want
+function AAI_Refit.PointState(entity, now)
+	local P = AAI_Personality
+	local def = P.Refit_Carriers[BP_GetName(Entity_GetBlueprint(entity))]
+	if not P.Refit_Enabled or not def or Entity_IsPlannedStructure(entity) or Entity_GetBuildingProgress(entity) < 1.0
+			or def.upgrade and not Entity_HasUpgrade(entity, BP_GetUpgradeBlueprint(def.upgrade)) then
+		return nil, false
+	end
+	local id = Entity_GetID(entity)
+	local c = carrierOf[id]
+	if c and now - c.at < P.Refit_ScanEvery and now >= c.at then return c.on, c.want end
+	local player = Entity_GetPlayerOwner(entity)
+	local pos = Entity_GetPosition(entity)
+	aai_refit_noteShelling(id, pos, World_GetPlayerIndex(player), now, c and max(0.0, now - c.at) or 0.0)
+	local danger = aai_refit_danger(id, pos, TEUtils.TeamIndex(player), now)
+	local on = aai_refit_pointBy(player, pos)
+	local served = aai_refit_served(player, id, pos, now)
+	local want = served and danger < (on and P.Refit_AbandonDanger or P.Refit_RestoreDanger)
+	spent = spent + 0.02
+	carrierOf[id] = { at = now, on = on, want = want, cast = c and c.cast or nil, served = served, danger = danger }
+	return on, want
+end
+
+---Whether a carrier's point should be switched now: it is not as it should be, and no switch was cast in the last
+---Refit_ToggleWait seconds (the point comes and goes a moment after the cast).
+---@param entity Entity
+---@param now number
+---@return boolean
+function AAI_Refit.SwitchPoint(entity, now)
+	local on, want = AAI_Refit.PointState(entity, now)
+	if on == nil or on == want then return false end
+	local c = carrierOf[Entity_GetID(entity)]
+	if c.cast and now - c.cast < AAI_Personality.Refit_ToggleWait and now >= c.cast then return false end
+	c.cast = now
+	if AAI_CombatLog then
+		local pos = Entity_GetPosition(entity)
+		AAI_CombatLog_Refit(World_GetPlayerIndex(Entity_GetPlayerOwner(entity)), "switch", "to", want and "on" or "off",
+			"bp", BP_GetName(Entity_GetBlueprint(entity)), "x", pos.x, "z", pos.z, "served", c.served and 1 or 0,
+			"danger", c.danger)
+	end
+	return true
+end
+
+-- A cache, rebuilt after a load: when each player's carriers were last switched, by player index.
+local switchedAt = {}
+
+---Switches each of the player's carriers whose point is not as AAI_Refit.PointState wants it, from the player's
+---economy pass every Refit_ScanEvery seconds. Not a carrier's own general-use action: a building is updated a quarter
+---of a cycle at a time, and in a 4v4 a bare point stayed on 3 to 5 minutes waiting for its turn.
+---@param player Player
+---@param now number
+function AAI_Refit.SwitchPoints(player, now)
+	local P = AAI_Personality
+	if not P.Refit_Enabled then return end
+	local index = World_GetPlayerIndex(player)
+	local last = switchedAt[index]
+	if last and now - last < P.Refit_ScanEvery and now >= last then return end
+	switchedAt[index] = now
+	local carriers = P.Refit_Carriers
+	local eg = Player_GetEntities(player)
+	for i = 1, EGroup_CountSpawned(eg) do
+		local e = EGroup_GetSpawnedEntityAt(eg, i)
+		local def = carriers[BP_GetName(Entity_GetBlueprint(e))]
+		if def and AAI_Refit.SwitchPoint(e, now) then
+			local one = EGroup_CreateIfNotFound("aai_refit_switch")
+			EGroup_Single(one, e)
+			Cmd_Ability(one, def.ability)
+		end
+	end
+	spent = spent + 0.005 + 0.0005 * EGroup_CountSpawned(eg)
+end
+
+-- A cache, rebuilt after a load: the vehicle standing for each forward point, by the point's key ({ id, at }), and
+-- the point each vehicle stands for, by squad id.
+local stationOf = {}
+local stationBy = {}
+
+---Where a vehicle that reinforces (Refit_Sources) stands for a forward retreat point of its player's that lacks what
+---it gives, or for a carrier whose point is off for want of it (AAI_Refit.Dormant): the nearest such point, one
+---vehicle to a point, while (1 - the point's danger) x the need x the vehicle's
+---health passes Refit_StationBar -- the need 1 where nothing reinforces, Refit_HealOnlyWant for a healer where only
+---healing lacks. It stands Refit_StationBack toward the HQ from the point, well inside its reach.
+---@param squadInfo { squad: Squad, squadID: SquadID } the vehicle's squad info, or as much of one
+---@param player Player
+---@param pos Position
+---@param now number
+---@return Position? at nil for no station
+function AAI_Refit.Station(squadInfo, player, pos, now)
+	local P = AAI_Personality
+	if not P.Refit_Enabled then return nil end
+	local squad = squadInfo.squad
+	if Squad_Count(squad) == 0 then return nil end
+	local e = Squad_EntityAt(squad, 0)
+	local def = P.Refit_Sources[BP_GetName(Entity_GetBlueprint(e))]
+	if not def or not def.reach and not def.heal or not aai_refit_serves(e, def, player) then return nil end
+	local hp = Squad_GetHealthPercentage(squad, true)
+	local id = squadInfo.squadID
+	local list, forward = AAI_Refit.Sites(player, now)
+	local dormant = AAI_Refit.Dormant(player, now)
+	if not forward and #dormant == 0 then return nil end
+	local best, bestKey, bestD = nil, nil, 0.0
+	for k = 1, #list + #dormant do
+		local s = list[k] or dormant[k - #list]
+		if s.kind == "retreat" or s.kind == "dormant" then
+			-- Keyed by the carrier where there is one: its point comes and goes under its own entity id.
+			local key = s.carrier or s.key
+			local held = stationOf[key]
+			local mine = held and held.id == id
+			local taken = held and not mine and now - held.at < 3.0 * P.Refit_ScanEvery and Squad_IsValid(held.id)
+			-- The point's own read counts a vehicle already standing by it: the one standing there keeps its need. A
+			-- dormant point goes on only for one that reinforces.
+			local need = 0.0
+			if mine then
+				need = def.reach and 1.0 or P.Refit_HealOnlyWant
+			elseif s.reach <= 0.0 and def.reach then
+				need = 1.0
+			elseif s.heal <= 0.0 and def.heal and s.kind == "retreat" then
+				need = P.Refit_HealOnlyWant
+			end
+			if not taken and (1.0 - s.danger) * need * hp > P.Refit_StationBar then
+				local dx, dz = s.pos.x - pos.x, s.pos.z - pos.z
+				local d = dx * dx + dz * dz
+				if not best or d < bestD then best, bestKey, bestD = s, key, d end
+			end
+		end
+	end
+	local was = stationBy[id]
+	if was ~= nil and (not best or was ~= bestKey) then
+		if stationOf[was] and stationOf[was].id == id then stationOf[was] = nil end
+		stationBy[id] = nil
+	end
+	if not best or not bestKey then return nil end
+	stationOf[bestKey] = { id = id, at = now }
+	stationBy[id] = bestKey
+	local hq = AAI_D_Var.HQPositions[World_GetPlayerIndex(player)]
+	local at = hq and VTowards(best.pos, hq, P.Refit_StationBack) or best.pos
+	return World_GetNearestInteractablePoint(at)
+end
+
+-- A cache, rebuilt after a load: when each player's HQ-bound vehicles were last read, by player index.
+local hqUnitsAt = {}
+
+---The vehicles the AI otherwise keeps at its HQ (StayAtHQUnits, outside its squad control) that reinforce
+---(Refit_MobileSquads): sent to stand for a forward point that lacks them (AAI_Refit.Station), and back to the HQ
+---without one. Read every Refit_ScanEvery seconds.
+---@param player Player
+---@param now number
+function AAI_Refit.StationHQUnits(player, now)
+	local P = AAI_Personality
+	if not P.Refit_Enabled then return end
+	local index = World_GetPlayerIndex(player)
+	local last = hqUnitsAt[index]
+	if last and now - last < P.Refit_ScanEvery and now >= last then return end
+	hqUnitsAt[index] = now
+	local sg = Player_GetSquads(player)
+	local r = P.Refit_StationStand
+	for i = 1, SGroup_CountSpawned(sg) do
+		local squad = SGroup_GetSpawnedSquadAt(sg, i)
+		local name = BP_GetName(Squad_GetBlueprint(squad))
+		if P.StayAtHQUnits[name] and P.Refit_MobileSquads[name] then
+			local pos = Squad_GetPosition(squad)
+			local dest = AAI_Refit.Station({ squad = squad, squadID = Squad_GetID(squad) }, player, pos, now)
+			local station = dest ~= nil
+			if not dest then
+				local hq = AAI_D_Var.HQPositions[index]
+				dest = hq and World_GetNearestInteractablePoint(VTowards(hq, World_Pos(0.0, 0.0, 0.0), 20.0)) or nil
+			end
+			if dest and World_DistanceSquaredPointToPoint(pos, dest) > r * r and (not Squad_HasDestination(squad)
+					or World_DistanceSquaredPointToPoint(Squad_GetDestination(squad), dest) > r * r) then
+				local one = SGroup_CreateIfNotFound("aai_refit_hqunit")
+				SGroup_Single(one, squad)
+				Cmd_Move(one, World_GetNearestInteractablePoint(dest))
+				if AAI_CombatLog then
+					AAI_CombatLog_Refit(index, "hqunit", "to", station and "station" or "hq", "bp", name, "x", dest.x, "z", dest.z)
+				end
+			end
+		end
+		spent = spent + 0.002
+	end
+end
+
+--#endregion
+
+--#region The walk
+
+---One update of a walk to refit: on the way it is walked on, and handed back to the fight a fight reaches it; there
+---it is held while its men come -- until Refit_ReinforceWait passes without one, a place that cannot reinforce then
+---(out of supply, the source switched) -- and, at a place that heals, while a look (AAI_C.HealLook) sees it healing
+---up to Refit_HealedHealth of what its crew can hold. Staying on the field is worth more than a full top-up.
+---@param squadInfo AAI_SquadInfo
+---@param squad Squad
+---@param player Player
+---@param pos Position
+---@param fight boolean
+---@param now number
+---@return "fight"|"done"|"gone"|"walk"|"hold" step
+function AAI_Refit.TripStep(squadInfo, squad, player, pos, fight, now)
+	local P = AAI_Personality
+	local trip = squadInfo.refitTrip
+	if not trip then return "done" end
+	-- A squad leaving a place in a fight walks on through it; the fight is its own again once it is out.
+	if fight and not trip.flee then return "fight" end
+	if not fight then trip.flee = nil end
+	local reached, at = AAI_Refit.Reached(trip, pos)
+	if not at then return "gone" end
+	local men, _, crew = AAI_Refit.Needs(squad)
+	local stand = AAI_Refit.Stand(trip)
+	if not reached then
+		trip.since = nil
+		local queued = QueuedMovement_SquadIDHasWaypoints(squadInfo.squadID)
+		local hasDest = Squad_HasDestination(squad)
+		-- Off our route, an order of the squad's own that ends away from the place is not the walk's: replaced.
+		local far = hasDest and World_DistanceSquaredPointToPoint(Squad_GetDestination(squad), at)
+			> (trip.squadID and (stand * 0.5) ^ 2 or stand * stand)
+		if not hasDest and not queued or far and (trip.squadID or not queued) then
+			aai_refit_walkTo(squad, trip, pos)
+		end
+		return "walk"
+	end
+	if crew > trip.crew + eps then trip.crew, trip.since = crew, now end
+	trip.since = trip.since or now
+	if men > eps and trip.reach > 0.0 then
+		if now - trip.since < P.Refit_ReinforceWait then return "hold" end
+		AAI_Refit.NoteNoMen(trip.key, now)
+		return "done"
+	end
+	local hp = Squad_GetHealthPercentage(squad, true)
+	if hp < P.Refit_HealedHealth * crew then
+		local healing = AAI_C.HealLook(trip.look, hp, crew, now, P)
+		if healing == nil or healing then return "hold" end
+	end
+	return "done"
+end
+
+--#endregion
+
+Core_RegisterModule("AAI_Refit")

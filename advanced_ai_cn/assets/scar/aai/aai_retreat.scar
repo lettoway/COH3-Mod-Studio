@@ -1,0 +1,807 @@
+-- Enemy squads leaving the fight (docs/context/aai.md, *Retreating enemies*). The game's retreat
+-- (squad_retreat\enter) takes DPS_RetreatTakenAcc of the accuracy and DPS_RetreatTakenDamage of the
+-- damage aimed at a squad, runs it home at Retreat_Speed and stops its fire, so it is no threat: the
+-- squad update leaves it out of the enemy set (AAI_Retreat.Split) and keeps the nearest one for the
+-- chase. Two reads come of it, both in one currency, a squad's worth (AAI_SquadValue_Data): the lean of
+-- a close-in toward the way home of a squad that may go (AAI_Retreat.Lean), and the chase of one that
+-- has gone (AAI_Retreat.Chase). A wipe costs its owner more than the men in it, since the squad has to
+-- be bought again.
+
+---@class AAI_RetreatModule
+---@field near Squad? the nearest retreating squad the last Split saw, for the chase in the same update
+AAI_Retreat = { __skipsave = true }
+
+local max = math.max
+local min = math.min
+local sqrt = math.sqrt
+local exp = math.exp
+local cos = math.cos
+local sin = math.sin
+local atan = math.atan
+local abs = math.abs
+local ceil = math.ceil
+local pi = math.pi
+local eps = 0.0001
+
+-- Each enemy squad's health and position while a squad near it could see it, a ring per squad id, read
+-- for how fast it is going and which way it runs. A cache: rebuilt after a load.
+local RING = 16
+local watch = {}
+-- When the rings were last swept of squads no longer seen (aai_retreat_sweep), and how often.
+local watchSweptAt, WATCH_SWEEP_EVERY = 0.0, 30.0
+-- What the reads charged since the caller last took it (AAI_Retreat.TakeSpent).
+local spent = 0.0
+
+-- Scratch for one read: the other enemies and the friends around it, overwritten from index 1.
+local oSide, oX, oZ, oVal, oShare = {}, {}, {}, {}, {}
+local fSide, fX, fZ = {}, {}, {}
+
+--#region Reading a squad
+
+---Drops the rings not noted for longer than any read looks back. Loss refuses a ring whose latest note is older than
+---Retreat_NoteStale and reads notes up to 1.5 loss windows before the latest, Heading refuses one older than two
+---notes' spacing and reads 1.5 s back, so such a ring reads as none, now and once the squad is seen again; kept, the
+---rings hold every enemy squad of the match.
+---@param now number
+local function aai_retreat_sweep(now)
+	local P = AAI_Personality
+	local age = max(P.Retreat_NoteStale, 1.5 * P.RetreatHazard_LossWindow, 2.0 * P.Retreat_NoteEvery, 1.5)
+	for id, w in pairs(watch) do
+		if now - w.t[w.head] > age then watch[id] = nil end
+	end
+	watchSweptAt = now
+end
+
+---Notes a seen enemy squad's health and position, at most every Retreat_NoteEvery seconds.
+---@param squad Squad
+---@param now number
+function AAI_Retreat.Note(squad, now)
+	if now - watchSweptAt >= WATCH_SWEEP_EVERY then aai_retreat_sweep(now) end
+	local id = Squad_GetID(squad)
+	local w = watch[id]
+	if not w then
+		w = { t = {}, hp = {}, x = {}, z = {}, head = 0, n = 0 }
+		watch[id] = w
+	elseif w.n > 0 and now - w.t[w.head] < AAI_Personality.Retreat_NoteEvery and now >= w.t[w.head] then
+		return
+	elseif w.n > 0 and now < w.t[w.head] then
+		w.head, w.n = 0, 0
+	end
+	local p = Squad_GetPosition(squad)
+	local k = w.head % RING + 1
+	w.head, w.n = k, min(RING, w.n + 1)
+	w.t[k], w.hp[k], w.x[k], w.z[k] = now, Squad_GetHealthPercentage(squad, true), p.x, p.z
+end
+
+---The ring index of the note nearest `back` seconds before the latest, within half of `back` of it.
+---@return integer?
+local function noteAgo(w, back)
+	local latest = w.t[w.head]
+	local best, bestErr = nil, nil
+	for j = 1, w.n - 1 do
+		local k = (w.head - 1 - j) % RING + 1
+		local err = abs(latest - w.t[k] - back)
+		if err <= back * 0.5 and (not bestErr or err < bestErr) then best, bestErr = k, err end
+	end
+	return best
+end
+
+---The share of its health a squad lost over the last RetreatHazard_LossWindow seconds, scaled to the
+---window from the note nearest it; nil when nothing that recent was noted.
+---@param id integer
+---@param now number
+---@return number?
+function AAI_Retreat.Loss(id, now)
+	local P = AAI_Personality
+	local w = watch[id]
+	if not w or w.n < 2 or now - w.t[w.head] > P.Retreat_NoteStale then return nil end
+	local win = P.RetreatHazard_LossWindow
+	local k = noteAgo(w, win)
+	if not k then return nil end
+	local age = w.t[w.head] - w.t[k]
+	if age <= eps then return nil end
+	return max(0.0, w.hp[k] - w.hp[w.head]) * win / age
+end
+
+---How soon a squad is believed to retreat, per second, from what a player sees of it: its health share
+---and how fast it has been losing it.
+---@param squad Squad
+---@param now number
+---@return number lambda
+---@return number hp
+---@return number loss
+function AAI_Retreat.Hazard(squad, now)
+	local P = AAI_Personality
+	local hp = Squad_GetHealthPercentage(squad, true)
+	local loss = AAI_Retreat.Loss(Squad_GetID(squad), now) or 0.0
+	return exp(P.RetreatHazard_Base + P.RetreatHazard_Health * hp + P.RetreatHazard_Loss * loss), hp, loss
+end
+
+---Where a squad would retreat to: the nearest of its player's HQ and forward retreat points (AAI_Refit.RetreatSpots),
+---where the game's own retreat takes it, else the nearest HQ of its team.
+---@param squad Squad
+---@param pos Position
+---@return Position?
+function AAI_Retreat.Home(squad, pos)
+	local owner = Squad_GetPlayerOwner(squad)
+	local team = TEUtils.TeamIndex(owner)
+	local best, bestD = nil, nil
+	for i = 1, World_GetPlayerCount() do
+		local hq = AAI_D_Var.HQPositions[i]
+		if hq and TEUtils.TeamIndex(World_GetPlayerAt(i)) == team then
+			local d = (hq.x - pos.x) ^ 2 + (hq.z - pos.z) ^ 2
+			if not bestD or d < bestD then best, bestD = hq, d end
+		end
+	end
+	if AAI_Personality.Refit_Enabled then
+		local spots = AAI_Refit.RetreatSpots(owner, World_GetGameTime())
+		spent = spent + AAI_Refit.TakeSpent()
+		for k = 1, #spots do
+			local p = spots[k]
+			local d = (p.x - pos.x) ^ 2 + (p.z - pos.z) ^ 2
+			if not bestD or d < bestD then best, bestD = p, d end
+		end
+	end
+	return best
+end
+
+---Which way a retreating squad runs, unit: as it was seen to move over the last notes, else toward its
+---destination, else toward its home.
+---@param squad Squad
+---@param pos Position
+---@param now number
+---@return number ux
+---@return number uz
+function AAI_Retreat.Heading(squad, pos, now)
+	local w = watch[Squad_GetID(squad)]
+	if w and w.n >= 2 and now - w.t[w.head] <= AAI_Personality.Retreat_NoteEvery * 2.0 then
+		local k = noteAgo(w, 1.0)
+		if k then
+			local dx, dz = w.x[w.head] - w.x[k], w.z[w.head] - w.z[k]
+			local d = sqrt(dx * dx + dz * dz)
+			if d >= 1.5 then return dx / d, dz / d end
+		end
+	end
+	local to = Squad_HasDestination(squad) and Squad_GetDestination(squad) or AAI_Retreat.Home(squad, pos)
+	if to then
+		local dx, dz = to.x - pos.x, to.z - pos.z
+		local d = sqrt(dx * dx + dz * dz)
+		if d > eps then return dx / d, dz / d end
+	end
+	return 0.0, 0.0
+end
+
+---Leaves the retreating squads out of an enemy set when RetreatTactic_IgnoreRetreating, notes every one
+---the player sees, and names the nearest retreating one it sees.
+---@param sg SGroup
+---@param player Player
+---@param pos Position
+---@param now number
+---@return integer? id
+---@return number? dist
+---@return integer retreating how many retreating squads the set held
+function AAI_Retreat.Split(sg, player, pos, now)
+	local drop = AAI_Personality.RetreatTactic_IgnoreRetreating
+	local bestID, bestD, n = nil, nil, 0
+	AAI_Retreat.near = nil
+	for i = SGroup_CountSpawned(sg), 1, -1 do
+		local s = SGroup_GetSpawnedSquadAt(sg, i)
+		local seen = Player_CanSeeSquad(player, s, false)
+		if seen then AAI_Retreat.Note(s, now) end
+		if Squad_IsRetreating(s) then
+			n = n + 1
+			if seen and not TEUtils.IsSquadVehicle(s) then
+				local d = World_DistancePointToPoint(pos, Squad_GetPosition(s))
+				local id = Squad_GetID(s)
+				if not bestD or d < bestD or (d == bestD and id < bestID) then
+					bestID, bestD, AAI_Retreat.near = id, d, s
+				end
+			end
+			if drop then SGroup_Remove(sg, s) end
+		end
+	end
+	spent = spent + 0.0004 * SGroup_CountSpawned(sg)
+	return bestID, bestD, n
+end
+
+---What the reads charged since this was last called.
+---@return number
+function AAI_Retreat.TakeSpent()
+	local c = spent
+	spent = 0.0
+	return c
+end
+
+---A charge for the caller's next TakeSpent, from a path that returns no cost of its own.
+---@param c number
+function AAI_Retreat.Spend(c)
+	spent = spent + c
+end
+
+---Whether a vehicle may weigh a chase at all: not while it is carried by its team's dive, raid on an
+---anti-tank gun, pin or push, which the chase would pull it out of.
+---@param squadInfo AAI_SquadInfo
+---@param time number
+---@return boolean
+function AAI_Retreat.VehicleFree(squadInfo, time)
+	return not squadInfo.breakthrough and (squadInfo.diveTimer or 0.0) <= time
+		and (squadInfo.raidUntil or 0.0) <= time and (squadInfo.pinUntil or 0.0) <= time
+end
+
+--#endregion
+
+--#region Worth
+
+---A squad's prices, in its worth: a model at its reinforcement (rc), and what a wipe costs beyond the men
+----- the rest of its price, c less n reinforcements, and VetShare of it a veterancy rank -- times
+---Chase_KillWeight. A vehicle is repaired, not reinforced: its damage is Chase_VehicleDamageShare of its
+---price over its hitpoints, and losing it costs the whole price, whatever was left of it.
+---@param squad Squad
+---@param side AAI_DPS_Side
+---@return { perHp: number, wipe: number, hp: number }
+local function valueOf(squad, side)
+	local P = AAI_Personality
+	local row = side.row
+	local v = AAI_SquadValue_Data and AAI_SquadValue_Data.squads[AAI_DPS.Key(BP_GetName(Squad_GetBlueprint(squad)))]
+	local c = v and v.c or AAI_POI.SquadCost(squad)
+	local hp = max(eps, side.hp)
+	local vet = c * (side.vet or 0) * P.Chase_VetShare
+	if TEUtils.IsSquadVehicle(squad) then
+		local perHp = P.Chase_VehicleDamageShare * c / max(eps, row.hp)
+		return { perHp = perHp, wipe = (max(0.0, c - perHp * hp) + vet) * P.Chase_KillWeight, hp = hp }
+	end
+	local n = max(1, row.n or 1)
+	local rc = v and v.rc > 0.0 and v.rc or c / n
+	local wipe = (max(0.0, c - n * rc) + vet) * P.Chase_KillWeight
+	return { perHp = rc * n / max(eps, row.hp), wipe = wipe, hp = hp }
+end
+
+---What `dealt` hitpoints cost the squad priced by `val`: the men at their reinforcement, and the wipe by
+---how surely that much ends it (a smoothstep from Chase_KillLo to Chase_KillHi of its health).
+---@param val { perHp: number, wipe: number, hp: number }
+---@param dealt number
+---@return number
+local function worth(val, dealt)
+	if dealt <= 0.0 then return 0.0 end
+	local P = AAI_Personality
+	local f = dealt / val.hp
+	local lo, hi = P.Chase_KillLo, P.Chase_KillHi
+	local k = 0.0
+	if f >= hi then k = 1.0 elseif f > lo then k = (f - lo) / (hi - lo) end
+	return min(dealt, val.hp) * val.perHp + k * k * (3.0 - 2.0 * k) * val.wipe
+end
+AAI_Retreat.Worth = worth
+AAI_Retreat.Value = valueOf
+
+---@param side AAI_DPS_Side
+---@return AAI_DPS_Side
+local function copySide(side)
+	return { row = side.row, hp = side.hp, cover = side.cover, moving = side.moving, vet = side.vet,
+		strength = side.strength, state = side.state, retreating = side.retreating, ts = side.ts, arm = side.arm }
+end
+
+--#endregion
+
+--#region The run
+
+---One retreat run: the target leaves (tx, tz) along (ux, uz) at Retreat_Speed for `horizon` seconds, and
+---`att` fires on it from (ax, az) -- standing, or with `pace`, walking after it toward where it will be
+---Chase_Lead seconds on while the range opens and it is in reach. The hitpoints it loses, the metres
+---walked and where the walk ends. `att` is left as it was given.
+---@return number dealt
+---@return number walked
+---@return number ax
+---@return number az
+function AAI_Retreat.Run(att, tgt, ax, az, tx, tz, ux, uz, horizon, pace)
+	local P = AAI_Personality
+	local step, v = P.Retreat_Step, P.Retreat_Speed
+	local lead = P.Chase_Lead * v
+	local reach = att.row.rmax
+	local moving0 = att.moving
+	local dealt, walked, t = 0.0, 0.0, 0.0
+	while t < horizon do
+		local dx, dz = tx - ax, tz - az
+		local d = sqrt(dx * dx + dz * dz)
+		local opening = dx * ux + dz * uz > 0.0
+		if opening and d >= reach then break end
+		local walk = pace ~= nil and opening and d > P.Chase_Close
+		att.moving = walk
+		dealt = dealt + AAI_DPS.Damage(att, tgt, d) * step
+		tx, tz = tx + ux * v * step, tz + uz * v * step
+		if walk then
+			local px, pz = tx + ux * lead - ax, tz + uz * lead - az
+			local pl = sqrt(px * px + pz * pz)
+			if pl > eps then
+				local s = min(pl, pace * step)
+				ax, az = ax + px / pl * s, az + pz / pl * s
+				walked = walked + s
+			end
+		end
+		t = t + step
+	end
+	att.moving = moving0
+	return dealt, walked, ax, az
+end
+
+---The friends' fire on a run, each standing where it is: up to four of the nearest the target that are
+---not retreating and have a row, the squad itself left out.
+---@return number dealt
+local function friendsOnRun(friendSG, selfID, tgt, tx, tz, ux, uz, horizon)
+	local n = 0
+	for i = 1, SGroup_CountSpawned(friendSG) do
+		local f = SGroup_GetSpawnedSquadAt(friendSG, i)
+		if Squad_GetID(f) ~= selfID and not Squad_IsRetreating(f) then
+			local side = AAI_DPS.Side(f, BP_GetName(Squad_GetBlueprint(f)))
+			if side then
+				local fp = Squad_GetPosition(f)
+				local d = sqrt((fp.x - tx) ^ 2 + (fp.z - tz) ^ 2)
+				if d < side.row.rmax then
+					n = n + 1
+					fSide[n], fX[n], fZ[n] = side, fp.x, fp.z
+				end
+			end
+		end
+	end
+	-- nearest four, ties by order
+	for i = 2, n do
+		local s, x, z = fSide[i], fX[i], fZ[i]
+		local di = (x - tx) ^ 2 + (z - tz) ^ 2
+		local j = i - 1
+		while j >= 1 and (fX[j] - tx) ^ 2 + (fZ[j] - tz) ^ 2 > di do
+			fSide[j + 1], fX[j + 1], fZ[j + 1] = fSide[j], fX[j], fZ[j]
+			j = j - 1
+		end
+		fSide[j + 1], fX[j + 1], fZ[j + 1] = s, x, z
+	end
+	local dealt = 0.0
+	for i = 1, min(4, n) do
+		dealt = dealt + AAI_Retreat.Run(fSide[i], tgt, fX[i], fZ[i], tx, tz, ux, uz, horizon, nil)
+	end
+	return dealt
+end
+
+---The enemies a read prices besides its target: the seen squads of the set with a row, each with its
+---worth and the share of its fire that comes this squad's way (one over the squads of ours in its reach).
+---@return integer n
+local function others(enemySG, player, friendSG, selfPos, skipID)
+	local n = 0
+	for i = 1, SGroup_CountSpawned(enemySG) do
+		local e = SGroup_GetSpawnedSquadAt(enemySG, i)
+		local id = Squad_GetID(e)
+		if id ~= skipID and not Squad_IsRetreating(e) and Player_CanSeeSquad(player, e, false) then
+			local side = AAI_DPS.Side(e, BP_GetName(Squad_GetBlueprint(e)))
+			if side then
+				local ep = Squad_GetPosition(e)
+				local reach2 = side.row.rmax * side.row.rmax
+				local mates = 1
+				for j = 1, SGroup_CountSpawned(friendSG) do
+					local f = SGroup_GetSpawnedSquadAt(friendSG, j)
+					local fp = Squad_GetPosition(f)
+					if (fp.x - ep.x) ^ 2 + (fp.z - ep.z) ^ 2 <= reach2
+							and (fp.x - selfPos.x) ^ 2 + (fp.z - selfPos.z) ^ 2 > 1.0 then
+						mates = mates + 1
+					end
+				end
+				n = n + 1
+				oSide[n], oX[n], oZ[n], oVal[n], oShare[n] = side, ep.x, ep.z, valueOf(e, side), 1.0 / mates
+			end
+		end
+	end
+	return n
+end
+
+---What the other enemies put on a squad standing or walking at (x, z) for `dt` seconds, in hitpoints.
+local function incoming(n, me, x, z, dt)
+	local hp = 0.0
+	for i = 1, n do
+		hp = hp + AAI_DPS.Damage(oSide[i], me, sqrt((oX[i] - x) ^ 2 + (oZ[i] - z) ^ 2)) * oShare[i] * dt
+	end
+	return hp
+end
+
+--#endregion
+
+--#region The chase
+
+---Stand or chase, one episode: the run of the retreater, the squad's fire on it while it is in reach and on
+---the best other enemy in reach once it is not, and the other enemies' fire on the squad. Standing it keeps
+---its cover; walking it is in the open.
+---@return number dealt hitpoints on the retreater
+---@return number othersWorth the worth of its fire on the others
+---@return number taken hitpoints the others put on it
+---@return number walked
+---@return number ax
+---@return number az
+local function episode(me, foe, ax, az, tx, tz, ux, uz, horizon, pace, n)
+	local P = AAI_Personality
+	local step, v = P.Retreat_Step, P.Retreat_Speed
+	local lead = P.Chase_Lead * v
+	local reach = me.row.rmax
+	local cover0, moving0 = me.cover, me.moving
+	local dealt, othersWorth, taken, walked, t = 0.0, 0.0, 0.0, 0.0, 0.0
+	while t < horizon do
+		local dx, dz = tx - ax, tz - az
+		local d = sqrt(dx * dx + dz * dz)
+		local opening = dx * ux + dz * uz > 0.0
+		local walk = pace ~= nil and opening and d > P.Chase_Close and d < reach
+		me.moving = walk
+		me.cover = walk and 0 or cover0
+		if d < reach then
+			dealt = dealt + AAI_DPS.Damage(me, foe, d) * step
+		else
+			local best = 0.0
+			for i = 1, n do
+				local w = AAI_DPS.Damage(me, oSide[i], sqrt((oX[i] - ax) ^ 2 + (oZ[i] - az) ^ 2)) * oVal[i].perHp
+				if w > best then best = w end
+			end
+			othersWorth = othersWorth + best * step
+		end
+		taken = taken + incoming(n, me, ax, az, step)
+		tx, tz = tx + ux * v * step, tz + uz * v * step
+		if walk then
+			local px, pz = tx + ux * lead - ax, tz + uz * lead - az
+			local pl = sqrt(px * px + pz * pz)
+			if pl > eps then
+				local s = min(pl, pace * step)
+				ax, az = ax + px / pl * s, az + pz / pl * s
+				walked = walked + s
+			end
+		end
+		t = t + step
+	end
+	me.cover, me.moving = cover0, moving0
+	return dealt, othersWorth, taken, walked, ax, az
+end
+
+---Whether to chase the retreating squad `r`, and the order when it does. Both standing and chasing are
+---run out over Chase_Horizon, with the friends' fire on the retreater counted toward the wipe; the chase
+---goes when it nets Chase_MinNet worth (the module's head and Chase_* in the settings).
+---@param squadInfo AAI_SquadInfo
+---@param r Squad
+---@param pos Position
+---@param player Player
+---@param friendSG SGroup
+---@param time number
+---@return boolean went
+---@return number cost
+function AAI_Retreat.Chase(squadInfo, r, pos, player, friendSG, time)
+	local P = AAI_Personality
+	local log = AAI_CombatLog
+	if not P.Chase_Enabled or not AAI_DPS.Trusted() or not Squad_IsRetreating(r) then return false, 0.0 end
+	local rid = Squad_GetID(r)
+	local squad = squadInfo.squad
+	local me0 = AAI_DPS.Side(squad, squadInfo.bpName)
+	local foe = AAI_DPS.Side(r, BP_GetName(Squad_GetBlueprint(r)))
+	if not me0 or not foe then return false, 0.0 end
+	local rp = Squad_GetPosition(r)
+	local d0 = World_DistancePointToPoint(pos, rp)
+	-- Out of reach and leaving: neither standing nor any walk can fire on it again.
+	local ux, uz = AAI_Retreat.Heading(r, rp, time)
+	if d0 >= me0.row.rmax and (rp.x - pos.x) * ux + (rp.z - pos.z) * uz >= 0.0 then return false, 0.0 end
+	-- A chase under way ends MaxWalk from where it began, whatever it reads. Under way: an order for it
+	-- stands from the last update or the one before. A vehicle keeps pace, so it reads further and goes further.
+	local vehicle = TEUtils.IsSquadVehicle(squad)
+	local maxWalk = vehicle and P.Chase_VehicleMaxWalk or P.Chase_MaxWalk
+	local going = squadInfo.chaseID == rid and squadInfo.chaseX ~= nil
+		and time - (squadInfo.chaseAt or -1e9) <= 2.0 * P.Assault_DefaultTimer
+	if going and (pos.x - squadInfo.chaseX) ^ 2 + (pos.z - squadInfo.chaseZ) ^ 2 >= maxWalk ^ 2 then
+		if log then log.ch_max = 1 end
+		return false, 0.0
+	end
+	local cost = P.CombatUnitControl_ChaseCost
+	local me = copySide(me0)
+	local horizon = vehicle and P.Chase_VehicleHorizon or P.Chase_Horizon
+	local pace = AAI_POI.SquadSpeed(squad) * (vehicle and P.Chase_VehiclePace or P.Chase_Pace)
+	-- The enemies that could fire on the walk: the update's set reaches only round the squad, and a chase
+	-- can run on past it, so the scan is laid along the way the run goes, as far as the walk could reach
+	-- and a rifle's range beyond.
+	local reachWalk = min(maxWalk, pace * horizon)
+	local mid = World_Pos(pos.x + ux * reachWalk * 0.5, pos.y, pos.z + uz * reachWalk * 0.5)
+	local scan = SGroup_CreateIfNotFound("aai_retreat_scan")
+	World_GetSquadsNearPoint(player, scan, mid, reachWalk * 0.5 + P.Chase_ScanReach, OT_Enemy)
+	AAI_C.FilterNearbySquads(scan)
+	local n = others(scan, player, friendSG, pos, rid)
+	local val, ours = valueOf(r, foe), valueOf(squad, me0)
+	local friends = friendsOnRun(friendSG, squadInfo.squadID, foe, rp.x, rp.z, ux, uz, horizon)
+	local sD, sO, sT = episode(me, foe, pos.x, pos.z, rp.x, rp.z, ux, uz, horizon, nil, n)
+	local cD, cO, cT, walked, ex, ez = episode(me, foe, pos.x, pos.z, rp.x, rp.z, ux, uz, horizon, pace, n)
+	local gain = worth(val, friends + cD) - worth(val, friends + sD)
+	local fire = cO - sO
+	local exposure = worth(ours, cT) - worth(ours, sT)
+	local team = TEUtils.TeamIndex(player)
+	local danger = AAI_C.DangerWalk(team, pos.x, pos.z, ex, ez) / max(eps, pace)
+		* P.RetreatLean_DangerRate * ours.perHp * ours.hp
+	-- The believed enemy beyond what is seen, where the walk ends against where the squad stands.
+	local unseen = 0.0
+	if walked > 1.0 and P.Chase_UnseenShare > 0.0 then
+		local w = AAI_D_Var.SquadWeightsCur[squadInfo.squadID]
+		local mine = max(eps, w and w[AAI_D_WeightType.Base] or 1.0)
+		local _, uEnd = AAI_C.UnseenScale(team, World_Pos(ex, pos.y, ez), {})
+		local _, uHere = AAI_C.UnseenScale(team, pos, {})
+		local extra = max(0.0, uEnd - uHere)
+		unseen = P.Chase_UnseenShare * extra / (extra + mine) * ours.perHp * ours.hp
+		cost = cost + P.Tasking_PoiQueryCost * 2.0
+	end
+	-- What the walk leaves behind for good, which the horizon does not see: a capture, a building held.
+	local left = 0.0
+	if walked > 1.0 then
+		if AAI_C.IsSquadCapturing(squad) then left = left + P.Chase_CaptureWorth end
+		if Squad_IsInHoldEntity(squad) then left = left + P.Chase_GarrisonWorth end
+	end
+	-- A vehicle's drive in is read as the dive verdict reads one: the rush anti-tank superiority here
+	-- (snares in it, which the table does not carry) and the anti-tank believed where the drive ends beyond
+	-- what is believed here, each over the most a dive accepts, at Chase_VehicleATShare of the vehicle's
+	-- worth a unit of that.
+	local at = 0.0
+	if vehicle and walked > 1.0 and P.Chase_VehicleATShare > 0.0 then
+		local enemy = TEUtils.EnemyTeamIndex(team)
+		local function believed(x, z)
+			if P.VehicleControl_ATBeliefMode <= 0 then return 0.0 end
+			local known, fog = AAI_POI.VehicleATBelief(World_Pos(x, pos.y, z), enemy, P.Tasking_VehicleBeliefReach,
+				0.35, P.VehicleControl_ATBeliefSpan, P.VehicleControl_HardATWeight, P.VehicleControl_ATBeliefSoftSpan)
+			return known + fog * P.VehicleControl_ATFogShare
+		end
+		local deeper = max(0.0, believed(ex, ez) - believed(pos.x, pos.z))
+		local risk = (max(0.0, AAI_Snare.read.supRush) + AAI_Snare.ATSuperiority(deeper, 0.0, 0.0, 0.0))
+			/ max(eps, P.Theatre_DiveMaxATSuperiority)
+		at = P.Chase_VehicleATShare * risk * (ours.perHp * ours.hp + ours.wipe)
+		cost = cost + P.Tasking_PoiQueryCost * 2.0
+	end
+	local net = gain + fire - exposure - danger - unseen - left - at
+	local go = net > P.Chase_MinNet and walked > 1.0
+	if log then
+		log.ch_v, log.ch_r, log.ch_o, log.ch_x = net, gain, fire, exposure
+		if danger > 0.0 then log.ch_dg = danger end
+		if unseen > 0.0 then log.ch_u = unseen end
+		if left > 0.0 then log.ch_left = left end
+		if at > 0.0 then log.ch_at = at end
+		log.ch_w, log.ch_d, log.ch_n = walked, d0, n
+		log.ch_s, log.ch_c, log.ch_f = sD, cD, friends
+		log.ch_ang = math.deg(math.acos(max(-1.0, min(1.0, ((rp.x - pos.x) * ux + (rp.z - pos.z) * uz) / max(eps, d0)))))
+	end
+	if not go then return false, cost end
+	-- Toward where it will be Chase_Lead seconds on: a plain move, which fires on the way.
+	local lead = P.Chase_Lead * P.Retreat_Speed
+	local lx, lz = rp.x + ux * lead, rp.z + uz * lead
+	if not going then
+		squadInfo.chaseX, squadInfo.chaseZ = pos.x, pos.z
+	end
+	squadInfo.chaseID, squadInfo.chaseAt = rid, time
+	local sx, sz = lx - squadInfo.chaseX, lz - squadInfo.chaseZ
+	local sl = sqrt(sx * sx + sz * sz)
+	if sl > maxWalk then
+		lx, lz = squadInfo.chaseX + sx / sl * maxWalk, squadInfo.chaseZ + sz / sl * maxWalk
+	end
+	local dest = World_GetNearestInteractablePoint(World_Pos(lx, pos.y, lz))
+	local sg = SGroup_CreateIfNotFound("aai_retreat_chase")
+	SGroup_Single(sg, squad)
+	QueuedMovement_ClearForSquadID(squadInfo.squadID)
+	LocalCommand_SquadMovePos(player, sg, dest, false, false, false, AAI_Personality.Assault_ArrivalRadius)
+	squadInfo.movePos, squadInfo.chaseDest = dest, dest
+	squadInfo.assaultTime = time
+	squadInfo.assaultLockTimer = time + P.Assault_DefaultTimer
+	squadInfo.assaultBearingUntil = 0.0
+	if log then
+		log.dec = "chase"
+		log.mv = "chase"
+		log.dst_x, log.dst_z = dest.x, dest.z
+	end
+	return true, cost
+end
+
+---A chase still walking to its last lead point when the read no longer pays for it stops where it is:
+---walking on only takes it further into the open. False when there is no such chase.
+---@param squadInfo AAI_SquadInfo
+---@param player Player
+---@param time number
+---@return boolean
+function AAI_Retreat.EndChase(squadInfo, player, time)
+	local dest = squadInfo.chaseDest
+	if not dest then return false end
+	squadInfo.chaseDest = nil
+	if squadInfo.movePos ~= dest or time - (squadInfo.chaseAt or -1e9) > 2.0 * AAI_Personality.Assault_DefaultTimer then
+		return false
+	end
+	local sg = SGroup_CreateIfNotFound("aai_retreat_chase")
+	SGroup_Single(sg, squadInfo.squad)
+	QueuedMovement_ClearForSquadID(squadInfo.squadID)
+	LocalCommand_Squad(player, sg, SCMD_Stop, false)
+	squadInfo.movePos = nil
+	return true
+end
+
+--#endregion
+
+--#region The lean
+
+---The waypoints of a walk round a target from `pos` to `dest`, when the straight walk would pass nearer
+---it than RetreatLean_ArcClear of the close-in: a spiral from the squad's distance to the close-in's,
+---RetreatLean_ArcStep radians a point. Nil for a walk that keeps clear.
+---@param pos Position
+---@param tp Position the target
+---@param dest Position
+---@param closeIn number
+---@return Position[]?
+function AAI_Retreat.ArcPath(pos, tp, dest, closeIn)
+	local P = AAI_Personality
+	local ax, az = pos.x - tp.x, pos.z - tp.z
+	local bx, bz = dest.x - tp.x, dest.z - tp.z
+	local dx, dz = bx - ax, bz - az
+	local len2 = dx * dx + dz * dz
+	if len2 < eps then return nil end
+	local f = max(0.0, min(1.0, -(ax * dx + az * dz) / len2))
+	local cx, cz = ax + dx * f, az + dz * f
+	if cx * cx + cz * cz >= (closeIn * P.RetreatLean_ArcClear) ^ 2 then return nil end
+	local r0, r1 = sqrt(ax * ax + az * az), sqrt(bx * bx + bz * bz)
+	local a0 = atan(az, ax)
+	local turn = atan(bz, bx) - a0
+	if turn > pi then turn = turn - 2.0 * pi elseif turn < -pi then turn = turn + 2.0 * pi end
+	local steps = ceil(abs(turn) / max(eps, P.RetreatLean_ArcStep))
+	if steps < 2 then return nil end
+	local path = {}
+	for k = 1, steps - 1 do
+		local a = a0 + turn * k / steps
+		local r = max(r1, r0 + (r1 - r0) * k / steps)
+		path[#path + 1] = World_GetNearestInteractablePoint(World_Pos(tp.x + cos(a) * r, pos.y, tp.z + sin(a) * r))
+	end
+	return path
+end
+
+local wX, wZ = {}, {}
+
+---Metres of the walk from `pos` to `dest`, round the target when ArcPath would lay it so, and its points
+---every few metres into the scratch arrays.
+---@return number len
+---@return integer points
+local function walkPoints(pos, tp, dest, closeIn)
+	local path = AAI_Retreat.ArcPath(pos, tp, dest, closeIn)
+	local n, len = 0, 0.0
+	local px, pz = pos.x, pos.z
+	local legs = path and #path + 1 or 1
+	for k = 1, legs do
+		local q = (path and k <= #path) and path[k] or dest
+		local lx, lz = q.x - px, q.z - pz
+		local l = sqrt(lx * lx + lz * lz)
+		local m = max(1, ceil(l / 3.0))
+		for j = 1, m do
+			n = n + 1
+			wX[n], wZ[n] = px + lx * (j - 0.5) / m, pz + lz * (j - 0.5) / m
+		end
+		len = len + l
+		px, pz = q.x, q.z
+	end
+	return len, n
+end
+
+---How far to turn the close-in bearing (target -> squad, unit `bx`, `bz`) toward the target's way home,
+---signed radians, 0 for none (the module's head; RetreatLean_* in the settings). Each of RetreatLean_Turns
+---toward the home's side is priced against the straight close-in over one window, the longest walk and
+---RetreatLean_Hold, the target retreating at its hazard: what its retreat would lose to the squad (and to
+---the friends' fire) from the spot the squad stands at when it goes -- the straight close-in's when it goes
+---during the walk; the squad's fire on it while it still fights, walking and then standing; every seen
+---enemy's fire on the squad, the target's while it fights, walking and then standing there; and hard
+---dangers on the way and at the spot.
+---@param squadInfo AAI_SquadInfo
+---@param target Squad
+---@param tp Position
+---@param pos Position
+---@param bx number
+---@param bz number
+---@param closeIn number
+---@param enemySG SGroup
+---@param friendSG SGroup
+---@param time number
+---@return number turn
+function AAI_Retreat.Lean(squadInfo, target, tp, pos, bx, bz, closeIn, enemySG, friendSG, time)
+	local P = AAI_Personality
+	local log = AAI_CombatLog
+	local turns = P.RetreatLean_Turns
+	if not turns or #turns == 0 or not AAI_DPS.Trusted() or TEUtils.IsSquadVehicle(target)
+			or Squad_IsRetreating(target) or Squad_HasSetupTeamWeapon(target) then
+		return 0.0
+	end
+	local squad = squadInfo.squad
+	local me0 = AAI_DPS.Side(squad, squadInfo.bpName)
+	local foe0 = AAI_DPS.Side(target, BP_GetName(Squad_GetBlueprint(target)))
+	local home = AAI_Retreat.Home(target, tp)
+	if not me0 or not foe0 or not home then return 0.0 end
+	local ux, uz = home.x - tp.x, home.z - tp.z
+	local ul = sqrt(ux * ux + uz * uz)
+	if ul < closeIn then return 0.0 end
+	ux, uz = ux / ul, uz / ul
+	local lam, hp, loss = AAI_Retreat.Hazard(target, time)
+	-- The target as it stands, fighting, and as it would run.
+	local foeRun = copySide(foe0)
+	foeRun.state, foeRun.retreating = 2, true
+	local val = valueOf(target, foeRun)
+	local pace = max(eps, AAI_POI.SquadSpeed(squad) * P.Chase_Pace)
+	-- Not even the whole squad and its wipe, by the chance it goes before the longest walk and the hold are
+	-- over, could clear the bar: nothing to price.
+	local d0 = sqrt((pos.x - tp.x) ^ 2 + (pos.z - tp.z) ^ 2)
+	local longest = P.RetreatLean_Hold + d0 * (1.0 + turns[#turns]) / pace
+	if (1.0 - exp(-lam * longest)) * (val.perHp * val.hp + val.wipe) <= P.RetreatLean_MinNet then
+		if log then log.rl_p, log.rl_hp, log.rl_loss = 1.0 - exp(-lam * P.RetreatLean_Hold), hp, loss end
+		return 0.0
+	end
+	spent = spent + P.CombatUnitControl_LeanCost
+	local player = Squad_GetPlayerOwner(squad)
+	local n = others(enemySG, player, friendSG, pos, Squad_GetID(target))
+	local ours, valFight = valueOf(squad, me0), valueOf(target, foe0)
+	local friends = friendsOnRun(friendSG, squadInfo.squadID, foeRun, tp.x, tp.z, ux, uz, P.Retreat_Horizon)
+	local me = copySide(me0)
+	me.cover = 0
+	local walker = copySide(me0)
+	walker.moving, walker.cover = true, 0
+	local team = TEUtils.TeamIndex(player)
+	local sign = (bx * uz - bz * ux) >= 0.0 and 1.0 or -1.0
+	local dest = World_Pos(0.0, pos.y, 0.0)
+	local nt = #turns
+	---@param c integer
+	local function spot(c)
+		local a = c == 0 and 0.0 or sign * turns[c]
+		local ca, sa = cos(a), sin(a)
+		local rx, rz = bx * ca - bz * sa, bx * sa + bz * ca
+		dest.x, dest.z = tp.x + rx * closeIn, tp.z + rz * closeIn
+		return a
+	end
+	-- The window: the longest walk, then the hold.
+	local window = 0.0
+	for c = 0, nt do
+		spot(c)
+		window = max(window, walkPoints(pos, tp, dest, closeIn) / pace)
+	end
+	window = window + P.RetreatLean_Hold
+	local topA, topNet, net0 = 0.0, nil, 0.0
+	local topGain, topCost = 0.0, 0.0
+	local run0 = 0.0
+	local all = log and {} or nil
+	for c = 0, nt do
+		local a = spot(c)
+		local len, k = walkPoints(pos, tp, dest, closeIn)
+		local tWalk = len / pace
+		local dt = tWalk / max(1, k)
+		-- On the way: the squad's fire on the target while it still fights, and every seen enemy's on the
+		-- squad, the target's while it fights.
+		local taken, fired = 0.0, 0.0
+		for j = 1, k do
+			local stay = exp(-lam * (j - 0.5) * dt)
+			local dT = sqrt((wX[j] - tp.x) ^ 2 + (wZ[j] - tp.z) ^ 2)
+			taken = taken + (AAI_DPS.Damage(foe0, walker, dT) * stay + incoming(n, walker, wX[j], wZ[j], 1.0)) * dt
+			fired = fired + AAI_DPS.Damage(walker, foe0, dT) * stay * dt
+		end
+		-- There, for the rest of the window, the target fighting for the expected part of it.
+		local there = max(0.0, window - tWalk)
+		local fighting = lam > eps and (exp(-lam * tWalk) - exp(-lam * window)) / lam or there
+		fired = fired + AAI_DPS.Damage(me, foe0, closeIn) * fighting
+		taken = taken + AAI_DPS.Damage(foe0, me, closeIn) * fighting + incoming(n, me, dest.x, dest.z, there)
+		local runDealt = AAI_Retreat.Run(me, foeRun, dest.x, dest.z, tp.x, tp.z, ux, uz, P.Retreat_Horizon, nil)
+		if c == 0 then run0 = runDealt end
+		local pWalk = 1.0 - exp(-lam * tWalk)
+		local pThere = exp(-lam * tWalk) - exp(-lam * window)
+		local gain = pThere * worth(val, friends + runDealt) + pWalk * worth(val, friends + run0)
+			+ fired * valFight.perHp
+		local danger = (AAI_C.DangerWalk(team, pos.x, pos.z, dest.x, dest.z) / pace
+			+ (AAI_Tasking.DangerAt(team, dest.x, dest.z, true) > 0 and there or 0.0))
+			* P.RetreatLean_DangerRate * ours.perHp * ours.hp
+		local cost = worth(ours, taken) + danger
+		local net = gain - cost
+		if c == 0 then
+			net0 = net
+		elseif not topNet or net > topNet then
+			topA, topNet, topGain, topCost = a, net, gain, cost
+		end
+		if all then all[#all + 1] = string.format("%.2f:%.1f", a, net - net0) end
+	end
+	local margin = (topNet or net0) - net0
+	local best = margin > P.RetreatLean_MinNet and topA or 0.0
+	if log then
+		log.rl_p = 1.0 - exp(-lam * P.RetreatLean_Hold)
+		log.rl_hp, log.rl_loss, log.rl_n = hp, loss, n
+		log.rl_tt, log.rl_net, log.rl_g, log.rl_c = topA, margin, topGain, topCost
+		if all then log.rl_all = table.concat(all, ",") end
+		if best ~= 0.0 then log.rl_t = best end
+	end
+	return best
+end
+
+--#endregion

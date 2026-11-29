@@ -1,0 +1,692 @@
+
+local VerifyCostRequirements = TEUtils.VerifyCostRequirements
+local sqrt = math.sqrt
+local max = math.max
+
+---@class AAI_ConstructAction_SquadData
+---@field constructAction AAI_ConstructAction
+---@field squadID SquadID
+---@field pos1 Position
+---@field pos2 Position
+---@field startedConstruction boolean
+---@field constructionEntityID EntityID
+---@field timeout number
+---@field orderedAt number game time of the order
+---@field progress number? a fence's summed segment progress at its last read
+---@field progressAt number? game time it last constructed or added progress
+---@field movedAt number? game time the squad was last seen walking, while its order has not begun
+---@field lastPos Position? where it stood then
+---@field segments integer? a fence's segments found on its line at the last read
+---@field built integer? of those, built
+---@field seen table<EntityID, boolean>? a fence's own segments seen on its line, still counted once neutral
+---@field endWhy string? why the action ended, for the recorder
+---@field bpName string? the blueprint of the line it tracks once that is a follow-on rather than the action's own
+---@field followPbg EntityPBG? the same, as a blueprint
+---@field stage integer? 1 while follow-ons are queued behind the order, 2 and on as the action moves on to each
+---@field queue AAI_ConstructAction_FollowOnLine[]? the follow-ons still queued behind the line it tracks, in order
+---@field followOnAsked boolean? the preset's followOn was asked
+---@field followStarted boolean? a follow-on has begun
+---@field prior table<EntityID, boolean>? the segments of its blueprint on its line when it was ordered (FencePrior)
+---@field walking boolean? a building order still walking to its site, not yet placed (ConstructAction_PlaceNear)
+---@field walkPos Position? where it stood at the last check of the walk
+---@field walkAt number? game time of that check
+AAI_ConstructAction_SquadDataClass = {
+	__skipsave = true,
+}
+
+---@class AAI_ConstructAction_FollowOnLine
+---@field pbg EntityPBG
+---@field bpName string
+---@field pos1 Position
+---@field pos2 Position
+---@field seen table<EntityID, boolean>
+---@field prior table<EntityID, boolean>? the segments of its blueprint on its line when it was queued (FencePrior)
+
+---Fences to build straight after a fence order, queued behind it: their blueprint and each one's ends, or nil for none.
+---@alias AAI_ConstructAction_FollowOn fun(action: AAI_ConstructAction, squadInfo: AAI_SquadInfo, squadData: AAI_ConstructAction_SquadData): EntityPBG?, Position[][]?
+
+---@param constructAction AAI_ConstructAction
+---@param squadID SquadID
+---@param pos1 Position
+---@param pos2 Position
+---@param timeout number
+---@return AAI_ConstructAction_SquadData
+function AAI_ConstructAction_SquadDataClass:new(constructAction, squadID, pos1, pos2, timeout)
+	local instance = {
+		constructAction = constructAction,
+		squadID = squadID,
+		pos1 = pos1,
+		pos2 = pos2,
+		startedConstruction = false,
+		constructionEntity = nil,
+		timeout = timeout,
+		orderedAt = World_GetGameTime(),
+		__index = self,
+	}
+	setmetatable(instance, instance)
+	return instance
+end
+
+AAI_ConstructAction_SquadData = {}
+AAI_ConstructAction_EntityData = {}
+
+---@class AAI_ConstructAction : AAI_ConstructActionBase
+---@field fence boolean
+---@field timeout number
+---@field requirement? AAI_UnitAction_Requirement
+---@field requirementParams? table
+---@field validate? AbilityMonitor_ValidateFunc
+---@field followOn? AAI_ConstructAction_FollowOn a fence order's next fences, asked once its first segment is up
+---@field extraLines? AAI_ConstructAction_FollowOn a fence order's further fences, asked as it is ordered
+---@field followOnHold? fun(action: AAI_ConstructAction, squadInfo: AAI_SquadInfo): string? why a follow-on not begun yet is called off, or nil
+---@field followOnEnd? string while on_deactivate runs: how a queued follow-on ended -- done, unstarted (never begun), cut
+---@field endWhy? string while on_deactivate runs: why the order ended, as its `cend` row says
+---@field endLine? Position[] while on_deactivate runs: the ended order's line, its two ends
+---@field endBuilt? integer while on_deactivate runs: of the ended fence order's segments, those last seen built
+AAI_ConstructAction = {
+	__skipsave = true,
+	__index = AAI_ConstructActionBase,
+
+	type = AAI_UnitActionType_ConstructAction,
+
+	timeout = 50.0,
+}
+setmetatable(AAI_ConstructAction, AAI_ConstructAction)
+
+---@type AAI_ConstructActionBase_TargetFunc
+function AAI_ConstructAction:defaultTargetFunc(squadInfo, params)
+	local player = Squad_GetPlayerOwner(squadInfo.squad)
+	local pos, facing = TEUtils.FindConstructPosition(player, Squad_GetPosition(squadInfo.squad), self.pbg--[[@as EntityPBG]], 0.0, 3.5)
+	if pos then
+		local eg = EGroup_CreateIfNotFound("aai_constructactiondefaulttargetcheck")
+		World_GetEntitiesNearPoint(player, eg, pos, 12.5, OT_Ally)
+		if EGroup_CountSpawned(eg) == 0 then
+			return pos, facing
+		end
+	end
+end
+
+---@param pbg EntityPBG
+---@param target? Position|Squad|Entity
+---@param facing? Position
+---@param o? AAI_ConstructAction
+---@return AAI_ConstructAction
+function AAI_ConstructAction:newActive(pbg, target, facing, o)
+	o = AAI_ConstructActionBase:newActive(pbg, target, facing, o) --[[@as AAI_ConstructAction]]
+
+	o.__index = self
+	setmetatable(o, o)
+	return o
+end
+
+---@param fence? boolean
+---@param targetFunc? AAI_ConstructActionBase_TargetFunc
+---@param targetFuncParams? table
+---@param requirement? AAI_UnitAction_Requirement
+---@param requirementParams? table
+---@param timeout? number
+---@param o? AAI_ConstructAction
+---@return AAI_ConstructAction
+function AAI_ConstructAction:newPreset(fence, targetFunc, targetFuncParams, requirement, requirementParams, timeout, o)
+	o = AAI_ConstructActionBase:newDefault(requirement, requirementParams, o) --[[@as AAI_ConstructAction]]
+
+	o.fence = fence or false
+	o.targetFunc = targetFunc or AAI_ConstructAction.defaultTargetFunc
+	o.targetFuncParams = targetFuncParams or {}
+
+	o.__index = self
+	setmetatable(o, o)
+	return o
+end
+
+---@param weight integer
+---@param pbg EntityPBG
+---@param preset? AAI_ConstructAction
+---@return AAI_ConstructAction
+function AAI_ConstructAction:newWeighted(weight, pbg, preset)
+	local instance = AAI_ConstructActionBase:new(preset) --[[@as AAI_ConstructAction]]
+	instance.pbg = pbg
+	instance.bpName = BP_GetName(pbg)
+	instance.weight = weight
+
+	instance.__index = self
+	setmetatable(instance, instance)
+	return instance
+end
+
+---@param squadInfo AAI_SquadInfo
+---@return boolean
+function AAI_ConstructAction:ValidateRequirement(squadInfo)
+	local player = Squad_GetPlayerOwner(squadInfo.squad)
+	return VerifyCostRequirements(player, Player_GetEntityBPCost(player, self.pbg--[[@as EntityPBG]]))
+		and AAI_ConstructActionBase.ValidateRequirement(self, squadInfo)
+end
+
+---@param squadInfo AAI_SquadInfo
+---@param taskAway? boolean
+---@return boolean
+function AAI_ConstructAction:Do(squadInfo, taskAway)
+	local squad = squadInfo.squad
+	if Squad_IsUnderAttack(squad, 5.0) then return false end
+
+	local pos1, pos2
+	if self.target and self.facing then
+		pos1 = self.target
+		pos2 = self.facing
+	elseif not self.targetFunc then
+		print("[a] Warning: No target function defined for construct action "..self.bpName)
+		TEUtils.DumpVar(self)
+	else
+		pos1, pos2 = self:targetFunc(squadInfo)
+	end
+	if pos1 and pos2 then
+		---@cast pos1 Position
+
+		squadInfo:Lock(AAI_LockStatus.UnitAction, taskAway)
+		squadInfo.activeAction = self
+
+		--print("[ai] Activating construct action "..BP_GetName(Squad_GetBlueprint(squad)).." -> "..self.bpName)
+
+		local squadData = AAI_ConstructAction_SquadDataClass:new(self, squadInfo.squadID, pos1, pos2, World_GetGameTime() + self.timeout)
+		AAI_ConstructAction_SquadData[squadInfo.squadID] = squadData
+
+		local entityData = AAI_ConstructAction_EntityData[self.bpName]
+		if not entityData then
+			entityData = {}
+			AAI_ConstructAction_EntityData[self.bpName] = entityData
+		end
+		entityData[#entityData+1] = squadData
+
+		QueuedMovement_ClearForSquadID(squadInfo.squadID)
+		local sg = SGroup_CreateIfNotFound("aai_constructaction")
+		SGroup_Single(sg, squad)
+		if self.fence then
+			squadData.prior = AAI_ConstructAction.FencePrior(Squad_GetPlayerOwner(squad), self.bpName, pos1, pos2)
+			LocalCommand_PlayerSquadConstructFence(Squad_GetPlayerOwner(squad), sg, self.pbg--[[@as EntityPBG]], pos1, pos2, false)
+			if self.extraLines then
+				local pbg, lines = self:extraLines(squadInfo, squadData)
+				if pbg and lines then self:QueueLines(squadInfo, squadData, pbg, lines) end
+			end
+		else
+			local near = AAI_Personality.ConstructAction_PlaceNear
+			local p = Squad_GetPosition(squad)
+			if near > 0.0 and World_DistanceSquaredPointToPoint(p, pos1) > near * near then
+				-- Placed only on arrival: a planned structure left standing is the enemy's to destroy.
+				squadData.walking, squadData.walkPos, squadData.walkAt = true, p, World_GetGameTime()
+				squadData.timeout = squadData.timeout
+					+ 2.0 * World_DistancePointToPoint(p, pos1) / max(1.0, AAI_POI.SquadSpeed(squad))
+				QueuedMovement_Move(squad, pos1)
+			else
+				LocalCommand_PlayerSquadConstructBuilding(Squad_GetPlayerOwner(squad), sg, self.pbg--[[@as EntityPBG]], pos1, pos2, false)
+			end
+		end
+
+		return AAI_UnitAction.Do(self, squadInfo, taskAway)
+	end
+
+	return false
+end
+
+-- How far, squared, a squad must have walked since it was last seen walking to count as walking still: men standing at
+-- a site shuffle less.
+local constructAction_stepSq = 0.5 * 0.5
+
+---Whether `p` stands on the fence line from `pos1` (unit `ux`, `uz`, length `len`): within 1.5 m of it and no more than
+---3 m past either end.
+local function onFenceLine(p, pos1, ux, uz, len)
+	local ox, oz = p.x - pos1.x, p.z - pos1.z
+	local along = ox * ux + oz * uz
+	local across = ox * uz - oz * ux
+	return along >= -3.0 and along <= len + 3.0 and across >= -1.5 and across <= 1.5
+end
+
+---Adds the fence segments in `eg` on the line from `pos1` (unit `ux`, `uz`, length `len`) to the tallies: the
+---player's own (`own`), noting each in `seen`, or the neutral ones `seen` holds -- or, given `prior`, that were not there
+---when the order was given (noted in `seen` from then on).
+local function fenceTally(eg, bpName, pos1, ux, uz, len, own, seen, n, built, progress, prior)
+	for i = 1, EGroup_CountSpawned(eg) do
+		local e = EGroup_GetSpawnedEntityAt(eg, i)
+		local id = Entity_GetID(e)
+		if BP_GetName(Entity_GetBlueprint(e)) == bpName and (own or seen[id] or (prior and not prior[id])) then
+			if onFenceLine(Entity_GetPosition(e), pos1, ux, uz, len) then
+				if seen then seen[id] = true end
+				n = n + 1
+				if not Entity_IsPlannedStructure(e) then
+					local f = Entity_GetBuildingProgress(e)
+					progress = progress + f
+					if f >= 1.0 then built = built + 1 end
+				end
+			end
+		end
+	end
+	return n, built, progress
+end
+
+---The segments of a fence's blueprint already on its line, the player's and the world's, by ID: what stood there when an
+---order was given. A one-segment fence goes up in a second or two and a finished segment turns the world's, so its
+---builder's order can be done between two reads without ever showing the segment as the player's; a world segment
+---on the line that was not there at the order is the order's (FenceSegments' `prior`).
+---@param player Player
+---@param bpName string
+---@param pos1 Position
+---@param pos2 Position
+---@return table<EntityID, boolean>
+function AAI_ConstructAction.FencePrior(player, bpName, pos1, pos2)
+	local dx, dz = pos2.x - pos1.x, pos2.z - pos1.z
+	local len = sqrt(dx * dx + dz * dz)
+	local ux, uz = 1.0, 0.0
+	if len > 0.001 then ux, uz = dx / len, dz / len end
+	local eg = EGroup_CreateIfNotFound("aai_constructaction_fence")
+	local mid, radius = World_Pos((pos1.x + pos2.x) * 0.5, pos1.y, (pos1.z + pos2.z) * 0.5), len * 0.5 + 3.0
+	local prior = {}
+	for pass = 1, 2 do
+		EGroup_Clear(eg)
+		if pass == 1 then
+			World_GetEntitiesNearPoint(player, eg, mid, radius, OT_Player)
+		else
+			World_GetNeutralEntitiesNearPoint(eg, mid, radius)
+		end
+		for i = 1, EGroup_CountSpawned(eg) do
+			local e = EGroup_GetSpawnedEntityAt(eg, i)
+			if BP_GetName(Entity_GetBlueprint(e)) == bpName and onFenceLine(Entity_GetPosition(e), pos1, ux, uz, len) then
+				prior[Entity_GetID(e)] = true
+			end
+		end
+	end
+	EGroup_Clear(eg)
+	return prior
+end
+
+---The segments of a fence order standing on its line: entities of its blueprint the player owns, within 1.5 m of the line
+---from `pos1` to `pos2` and no more than 3 m past either end. Given `seen`, also the neutral ones it saw the player's
+---own before: a finished segment turns neutral, so without them the last segment's finish read as no fence at all.
+---Given `prior` (FencePrior at the order), also the neutral ones that were not there then.
+---@param player Player
+---@param bpName string
+---@param pos1 Position
+---@param pos2 Position
+---@param seen? table<EntityID, boolean> the order's own segments seen so far, added to
+---@param prior? table<EntityID, boolean> the segments on the line when the order was given
+---@return integer segments
+---@return integer built
+---@return number progress summed over them, a planned one counting 0
+function AAI_ConstructAction.FenceSegments(player, bpName, pos1, pos2, seen, prior)
+	local dx, dz = pos2.x - pos1.x, pos2.z - pos1.z
+	local len = sqrt(dx * dx + dz * dz)
+	local ux, uz = 1.0, 0.0
+	if len > 0.001 then ux, uz = dx / len, dz / len end
+	local eg = EGroup_CreateIfNotFound("aai_constructaction_fence")
+	local mid, radius = World_Pos((pos1.x + pos2.x) * 0.5, pos1.y, (pos1.z + pos2.z) * 0.5), len * 0.5 + 3.0
+	World_GetEntitiesNearPoint(player, eg, mid, radius, OT_Player)
+	local n, built, progress = fenceTally(eg, bpName, pos1, ux, uz, len, true, seen, 0, 0, 0.0)
+	if seen then
+		-- The neutral query adds to the group.
+		EGroup_Clear(eg)
+		World_GetNeutralEntitiesNearPoint(eg, mid, radius)
+		n, built, progress = fenceTally(eg, bpName, pos1, ux, uz, len, false, seen, n, built, progress, prior)
+	end
+	return n, built, progress
+end
+
+---A fence order goes up a segment at a time, the builder stepping between them, so a moment not constructing says
+---nothing about it: it ends finished when every segment on its line stands built and the builder has stopped, and
+---unfinished once the builder has neither constructed nor added progress for ConstructAction_FenceStall seconds, a
+---stuck order. With no segment on its line once it has started, the first moment not constructing ends it as before.
+---@param squadInfo AAI_SquadInfo
+---@param squadData AAI_ConstructAction_SquadData
+function AAI_ConstructAction:UpdateFence(squadInfo, squadData)
+	local squad = squadInfo.squad
+	local now = World_GetGameTime()
+	local constructing = Squad_IsConstructing(squad)
+	if constructing then
+		squadData.startedConstruction = true
+		if (squadData.stage or 0) >= 2 then squadData.followStarted = true end
+		if Squad_IsUnderAttack(squad, 5.0) then
+			squadData.endWhy = "attack"
+			self:Deactivate(squadInfo, false)
+			return
+		end
+	end
+	-- A follow-on not begun yet is called off on the preset's word.
+	if (squadData.stage or 0) >= 2 and not squadData.startedConstruction and self.followOnHold then
+		local why = self:followOnHold(squadInfo)
+		if why then
+			squadData.endWhy = why
+			self:Deactivate(squadInfo, false)
+			return
+		end
+	end
+	local player = Squad_GetPlayerOwner(squad)
+	squadData.seen = squadData.seen or {}
+	local n, built, progress = AAI_ConstructAction.FenceSegments(player, squadData.bpName or self.bpName,
+		squadData.pos1, squadData.pos2, squadData.seen, squadData.prior)
+	squadData.segments, squadData.built = n, built
+	if n > 0 and self.followOn and not squadData.followOnAsked then self:QueueFollowOn(squadInfo, squadData) end
+	-- The engine spawns a fence's segments one at a time as the builder starts each, so every segment seen standing says
+	-- the fence is done only once the builder has stopped -- or, with a follow-on queued, has begun that.
+	local nxt = squadData.queue and squadData.queue[1]
+	local onNext = nxt ~= nil and n > 0 and built == n
+		and AAI_ConstructAction.FenceSegments(player, nxt.bpName, nxt.pos1, nxt.pos2, nxt.seen, nxt.prior) > 0
+	if n > 0 and built == n and (not constructing or onNext) then
+		if nxt then
+			self:StartFollowOn(squadInfo, squadData, now, onNext)
+			return
+		end
+		squadData.endWhy = "done"
+		self:Deactivate(squadInfo, true)
+		return
+	end
+	if constructing or progress > (squadData.progress or 0.0) then
+		squadData.progress = max(progress, squadData.progress or 0.0)
+		squadData.progressAt = now
+		return
+	end
+	if not squadData.startedConstruction then
+		-- An order the game dropped leaves the squad standing: neither walking to the line nor building for
+		-- ConstructAction_FenceStall is a fault, not a long walk. Walking is read from its position: Squad_IsMoving
+		-- stays false while a squad walks to build.
+		local p, last = Squad_GetPosition(squad), squadData.lastPos
+		if not last or (p.x - last.x) ^ 2 + (p.z - last.z) ^ 2 > constructAction_stepSq then
+			squadData.lastPos, squadData.movedAt = p, now
+		end
+		if now - (squadData.movedAt or squadData.orderedAt) > AAI_Personality.ConstructAction_FenceStall then
+			squadData.endWhy = "dropped"
+			if AAI_CombatLog then
+				local followOn = squadData.bpName and squadData.bpName ~= self.bpName and squadData.followPbg
+				AAI_CombatLog_ConstructDrop(squad, followOn or self.pbg--[[@as EntityPBG]], squadData)
+			end
+			self:Deactivate(squadInfo, false)
+		elseif now > squadData.timeout then
+			squadData.endWhy = "timeout"
+			self:Deactivate(squadInfo, false)
+		end
+		return
+	end
+	if n == 0 then
+		squadData.endWhy = "paused"
+		self:Deactivate(squadInfo, true)
+	elseif now - (squadData.progressAt or now) > AAI_Personality.ConstructAction_FenceStall then
+		squadData.endWhy = "stall"
+		self:Deactivate(squadInfo, false)
+	end
+end
+
+---Orders fences queued behind the order, each `lines` entry's two ends, and tracks them after it.
+---@param squadInfo AAI_SquadInfo
+---@param squadData AAI_ConstructAction_SquadData
+---@param pbg EntityPBG
+---@param lines Position[][]
+function AAI_ConstructAction:QueueLines(squadInfo, squadData, pbg, lines)
+	local sg = SGroup_CreateIfNotFound("aai_constructaction")
+	SGroup_Single(sg, squadInfo.squad)
+	local player = Squad_GetPlayerOwner(squadInfo.squad)
+	local queue = squadData.queue or {}
+	for i = 1, #lines do
+		local a, b = lines[i][1], lines[i][2]
+		if a and b then
+			queue[#queue + 1] = { pbg = pbg, bpName = BP_GetName(pbg), pos1 = a, pos2 = b, seen = {},
+				prior = AAI_ConstructAction.FencePrior(player, BP_GetName(pbg), a, b) }
+			LocalCommand_PlayerSquadConstructFence(player, sg, pbg, a, b, true)
+		end
+	end
+	if #queue > 0 then
+		squadData.queue = queue
+		squadData.stage = squadData.stage or 1
+	end
+end
+
+---Asks the preset's followOn, once, for fences to build after this one, and orders them queued behind it.
+---@param squadInfo AAI_SquadInfo
+---@param squadData AAI_ConstructAction_SquadData
+function AAI_ConstructAction:QueueFollowOn(squadInfo, squadData)
+	squadData.followOnAsked = true
+	local pbg, lines = self:followOn(squadInfo, squadData)
+	if pbg and lines then self:QueueLines(squadInfo, squadData, pbg, lines) end
+end
+
+---This fence stands: its row is written and the action carries on with the next follow-on queued behind it, which
+---has ConstructAction_FenceStall to begin unless the builder is on it already.
+---@param squadInfo AAI_SquadInfo
+---@param squadData AAI_ConstructAction_SquadData
+---@param now number
+---@param begun boolean a segment of the follow-on is up
+function AAI_ConstructAction:StartFollowOn(squadInfo, squadData, now, begun)
+	squadData.endWhy = "done"
+	if AAI_CombatLog then AAI_CombatLog_ConstructEnd(squadInfo.squad, self, squadData, true) end
+	local nxt = table.remove(squadData.queue, 1)
+	---@cast nxt AAI_ConstructAction_FollowOnLine
+	if #squadData.queue == 0 then squadData.queue = nil end
+	squadData.stage, squadData.endWhy = (squadData.stage or 1) + 1, nil
+	if begun then squadData.followStarted = true end
+	squadData.bpName, squadData.pos1, squadData.pos2, squadData.seen = nxt.bpName, nxt.pos1, nxt.pos2, nxt.seen
+	squadData.prior = nxt.prior
+	squadData.followPbg = nxt.pbg
+	squadData.progress, squadData.progressAt, squadData.segments, squadData.built = nil, nil, nil, nil
+	squadData.startedConstruction = begun
+	squadData.orderedAt, squadData.timeout = now, now + AAI_Personality.ConstructAction_FenceStall
+end
+
+---A building order still walking to its site: placed once the builder is within ConstructAction_PlaceNear, the walk
+---given again when the builder has stood still for a few seconds short of it; under fire or past its timeout it ends.
+---@param squadInfo AAI_SquadInfo
+---@param squadData AAI_ConstructAction_SquadData
+function AAI_ConstructAction:UpdateWalk(squadInfo, squadData)
+	local squad = squadInfo.squad
+	local now = World_GetGameTime()
+	local p = Squad_GetPosition(squad)
+	local near = AAI_Personality.ConstructAction_PlaceNear
+	if World_DistanceSquaredPointToPoint(p, squadData.pos1) <= near * near then
+		squadData.walking, squadData.walkPos, squadData.walkAt = nil, nil, nil
+		QueuedMovement_ClearForSquadID(squadInfo.squadID)
+		local sg = SGroup_CreateIfNotFound("aai_constructaction")
+		SGroup_Single(sg, squad)
+		LocalCommand_PlayerSquadConstructBuilding(Squad_GetPlayerOwner(squad), sg, self.pbg--[[@as EntityPBG]],
+			squadData.pos1, squadData.pos2, false)
+		squadData.orderedAt, squadData.timeout = now, now + self.timeout
+		return
+	end
+	if Squad_IsUnderAttack(squad, 5.0) then
+		squadData.endWhy = "attack"
+		self:Deactivate(squadInfo, false)
+		return
+	end
+	if now > squadData.timeout then
+		squadData.endWhy = "timeout"
+		self:Deactivate(squadInfo, false)
+		return
+	end
+	local last = squadData.walkPos
+	if not last or World_DistanceSquaredPointToPoint(p, last) > constructAction_stepSq then
+		squadData.walkPos, squadData.walkAt = p, now
+	elseif now - (squadData.walkAt or now) > 4.0 then
+		squadData.walkAt = now
+		QueuedMovement_Move(squad, squadData.pos1)
+	end
+end
+
+---@param squadInfo AAI_SquadInfo
+function AAI_ConstructAction:Update(squadInfo)
+	local squad = squadInfo.squad
+	local squadID = squadInfo.squadID
+	local squadData = AAI_ConstructAction_SquadData[squadID]
+	if self.fence and AAI_Personality.ConstructAction_FenceStall > 0.0 then
+		self:UpdateFence(squadInfo, squadData)
+		return
+	end
+	if squadData.walking then
+		self:UpdateWalk(squadInfo, squadData)
+		return
+	end
+	if Squad_IsConstructing(squad) then
+		--if not squadData.startedConstruction then print("[ai] Started construction ("..BP_GetName(self.blueprint)..")") end
+		squadData.startedConstruction = true
+		if not self.fence and not squadData.constructionEntityID then
+			local player = Squad_GetPlayerOwner(squad)
+			local playerIndex = World_GetPlayerIndex(player)
+			local eg = EGroup_CreateIfNotFound("aai_constructaction_update")
+			World_GetEntitiesNearPoint(player, eg, squadData.pos1, 5.0, OT_Player)
+			for i=1,EGroup_CountSpawned(eg) do
+				local e = EGroup_GetSpawnedEntityAt(eg, i)
+				if BP_GetName(Entity_GetBlueprint(e)) == self.bpName then
+					squadData.constructionEntityID = Entity_GetID(e)
+					--print("[ai] Construct entity found ("..BP_GetName(self.blueprint)..")")
+					--DText(squadID.."constructentityfound", "Construct entity found", squadData.pos1, 5.0)
+					AAI_C.GetNewUnderConstructionEntities(playerIndex)[squadData.constructionEntityID] = nil
+					break
+				end
+			end
+		end
+		if Squad_IsUnderAttack(squad, 5.0) then
+			--print("[ai] Construct cancelled because under attack! ("..BP_GetName(self.blueprint)..")")
+			--DSText(squad, "constructcancel", "Construct cancelled because under attack!", nil, 5.0)
+			squadData.endWhy = "attack"
+			self:Deactivate(squadInfo, false)
+		elseif squadData.constructionEntityID then
+			if Entity_IsValid(squadData.constructionEntityID) then
+				local constructionEntity = Entity_FromID(squadData.constructionEntityID)
+				if Entity_IsUnderAttack(constructionEntity, 5.0) and Entity_GetHealthPercentage(constructionEntity) < 0.75 then
+					--print("[ai] Construct cancelled because entity is under attack ("..BP_GetName(self.blueprint)..")")
+					--DSText(squad, "constructcancel", "Construct cancelled because entity is under attack", nil, 5.0)
+					squadData.endWhy = "hit"
+					self:Deactivate(squadInfo, false)
+				elseif not Entity_IsPlannedStructure(constructionEntity) and Entity_GetBuildingProgress(constructionEntity) >= 1.0 then
+					--print("[ai] Construct finished! ("..BP_GetName(self.blueprint)..")")
+					--DSText(squad, "constructcancel", "Construct finished!", nil, 5.0)
+					squadData.endWhy = "done"
+					self:Deactivate(squadInfo, true)
+				end
+			else
+				--print("[ai] Construct cancelled because entity is invalid ("..BP_GetName(self.blueprint)..")")
+				--DSText(squad, "constructcancel", "Construct cancelled because entity is invalid", nil, 5.0)
+				squadData.endWhy = "gone"
+				self:Deactivate(squadInfo, false)
+			end
+		end
+	elseif squadData.startedConstruction then
+		--DSText(squad, "constructcancel", "Construct cancelled because not constructing ("..BP_GetName(self.blueprint)..")", nil, 5.0)
+		squadData.endWhy = "paused"
+		self:Deactivate(squadInfo, true)
+	elseif World_GetGameTime() > squadData.timeout then
+		--print("[ai] Warning: Construct action timed out!")
+		--DSText(squad, "constructcancel", "Construct cancelled because of timeout ("..BP_GetName(self.blueprint)..")", nil, 5.0)
+		squadData.endWhy = "timeout"
+		self:Deactivate(squadInfo, false)
+	end
+end
+
+---@param squadInfo AAI_SquadInfo
+---@param finished boolean
+function AAI_ConstructAction:Deactivate(squadInfo, finished)
+	local squadID = squadInfo.squadID
+	local squadData = AAI_ConstructAction_SquadData[squadID]
+	if AAI_CombatLog and squadData then AAI_CombatLog_ConstructEnd(squadInfo.squad, self, squadData, finished) end
+	local entityData = AAI_ConstructAction_EntityData[self.bpName]
+	if entityData then
+		for i=1,#entityData do
+			if entityData[i] == squadData then
+				for j=i,#entityData do
+					entityData[j] = entityData[j+1]
+				end
+				break
+			end
+		end
+		if #entityData == 0 then
+			AAI_ConstructAction_EntityData[self.bpName] = nil
+		end
+	end
+	if squadData.constructionEntityID and Entity_IsValid(squadData.constructionEntityID) then
+		local squad = squadInfo.squad
+		local player = Squad_GetPlayerOwner(squad)
+		local constructionEntity = Entity_FromID(squadData.constructionEntityID)
+		if Entity_IsPlannedStructure(constructionEntity) or Entity_GetBuildingProgress(constructionEntity) < 1.0 then
+			--print("[ai] Construction cancelled")
+			local eg = EGroup_CreateIfNotFound("aai_constructaction_deactivate")
+			EGroup_Single(eg, constructionEntity)
+			LocalCommand_Entity(player, eg, CMD_CancelConstruction)
+		end
+		squadData.constructionEntityID = nil
+	end
+	-- A follow-on queued behind the order: how it ended, for the preset's on_deactivate. An order the action gave up on
+	-- also stops the squad, whose queue would carry it on into the follow-on.
+	local followOnEnd
+	if squadData.stage then
+		if squadData.stage >= 2 then
+			followOnEnd = finished and "done" or squadData.followStarted and "cut" or "unstarted"
+		else
+			followOnEnd = "cut"
+		end
+		if not finished and squadData.endWhy then
+			local sg = SGroup_CreateIfNotFound("aai_constructaction")
+			SGroup_Single(sg, squadInfo.squad)
+			LocalCommand_Squad(Squad_GetPlayerOwner(squadInfo.squad), sg, SCMD_Stop, false)
+		end
+	end
+	AAI_ConstructAction_SquadData[squadID] = nil
+	AAI_ConstructAction.followOnEnd, AAI_ConstructAction.endWhy = followOnEnd, squadData.endWhy
+	AAI_ConstructAction.endLine = squadData.pos1 and squadData.pos2 and { squadData.pos1, squadData.pos2 } or nil
+	AAI_ConstructAction.endBuilt = squadData.built
+	AAI_UnitAction.Deactivate(self, squadInfo, finished)
+	AAI_ConstructAction.followOnEnd, AAI_ConstructAction.endWhy, AAI_ConstructAction.endLine = nil, nil, nil
+	AAI_ConstructAction.endBuilt = nil
+end
+
+function AAI_ConstructAction_ConstructionStart(context)
+	local entity = context.entity
+	local pos = Entity_GetPosition(entity)
+	local playerIndex = World_GetPlayerIndex(context.player)
+	local bpName = BP_GetName(context.pbg)
+	--print("[ai] construction start "..bpName)
+	local entityData = AAI_ConstructAction_EntityData[bpName]
+	if entityData then
+		for i=1,#entityData do
+			local squadData = entityData[i]
+			if squadData.constructAction.fence then
+				break
+			end
+			local squadID = squadData.squadID
+			if Squad_IsValid(squadID) then
+				local squad = Squad_FromID(squadID)
+				if World_GetPlayerIndex(Squad_GetPlayerOwner(squad)) == playerIndex and World_DistanceSquaredPointToPoint(pos, squadData.pos1) < 9.0 then
+					squadData.constructionEntityID = Entity_GetID(entity)
+					--print("[ai] Construct entity found")
+					--DText(squadID.."constructentityfound", "Construct entity found", squadData.pos, 5.0)
+					break
+				end
+			end
+		end
+	end
+end
+
+function AAI_ConstructAction_ConstructionComplete(context)
+	local entity = context.entity
+	local pos = Entity_GetPosition(entity)
+	local playerIndex = World_GetPlayerIndex(context.player)
+	local bpName = BP_GetName(context.pbg)
+	--print("[ai] construction complete "..bpName)
+	local entityData = AAI_ConstructAction_EntityData[bpName]
+	if entityData then
+		for i=1,#entityData do
+			local squadData = entityData[i]
+			if squadData.constructAction.fence then
+				break
+			end
+			local squadID = squadData.squadID
+			if Squad_IsValid(squadID) then
+				local squad = Squad_FromID(squadID)
+				if World_GetPlayerIndex(Squad_GetPlayerOwner(squad)) == playerIndex and World_DistanceSquaredPointToPoint(pos, squadData.pos1) < 1.0 then
+					--print("[ai] Construct finished!")
+					--DSText(squad, "constructcancel", "Construct finished!", nil, 5.0)
+					squadData.constructAction:Deactivate(AAI_C.GetSquadInfo(squadID), true)
+					break
+				end
+			end
+		end
+	end
+end
+
+Core_RegisterModule("AAI_ConstructAction")
+
+function AAI_ConstructAction_OnInit()
+	Rule_AddGlobalEvent(AAI_ConstructAction_ConstructionStart, GE_ConstructionStart)
+	Rule_AddGlobalEvent(AAI_ConstructAction_ConstructionComplete, GE_ConstructionComplete)
+end

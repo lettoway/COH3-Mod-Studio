@@ -1,0 +1,2478 @@
+-- Helping friendly fights (docs/context/aai.md, *Going to help*). The team's fight list: every
+-- squad of the team that is shooting or being shot at, a person's squads included, with what it
+-- and its foes have lost, whether it is leaving, and what it asks of the squads around it. The
+-- task draw's lean, the gun lean and the vehicle repair read all read it through
+-- AAI_Help.FightNear. Then going to help: a free squad weighs each fight in reach against what it
+-- would give up (AAI_Help.Consider), walks to its friend's side, holds there while the fight
+-- lasts, and gives a walk up into cover when the friend no longer needs it (AAI_Help.Own).
+
+AAI_Help = {}
+
+local max = math.max
+local min = math.min
+local exp = math.exp
+local log = math.log
+local sqrt = math.sqrt
+local huge = math.huge
+local cos, sin, asin = math.cos, math.sin, math.asin
+local ln2 = log(2.0)
+local eps = 0.0001
+
+---@class AAI_Help_Foe
+---@field id integer squad id
+---@field t number game time it was last reported shooting or shot at
+---@field hp number? health share when last seen; nil until seen
+---@field x number?
+---@field z number?
+---@field kind string? "infantry" | "teamWeapon" | "vehicle", read while seen
+---@field armor number? a vehicle's Armor weight (AAI_D), read while seen
+
+---@class AAI_Help_Fight
+---@field engaged integer? the team's other squads fighting within Help_AloneRadius of it, at the last refresh
+---@field nearFoes integer? the foes it and they have between them
+---@field id integer the fighting squad's id
+---@field p integer its player's index
+---@field hum boolean a person is playing it
+---@field kind string "infantry" | "teamWeapon" | "vehicle"
+---@field x number
+---@field z number
+---@field x1 number? position a read earlier, then two reads earlier
+---@field z1 number?
+---@field x2 number?
+---@field z2 number?
+---@field hp number health share now
+---@field hp0 number health share when the fight began
+---@field own number health it lost, halving every Help_ExchangeHalfLife
+---@field foe number health its foes lost, the same
+---@field ownT number health it lost over the whole fight
+---@field foeT number
+---@field t number game time the two above were last decayed
+---@field since number game time the fight began
+---@field battle number? game time the battle it is part of began (AAI_Help.Refresh)
+---@field last number game time of its last shot, fired or taken
+---@field leave number 0 retreating, Help_PullbackMult pulling back, 1 staying
+---@field wd integer reads that saw a person's squad backing off
+---@field ret boolean it retreated at some point
+---@field alone boolean none of the team's other fights within Help_AloneRadius
+---@field helpers integer helpers on their way or holding
+---@field holding integer of them, holding beside it
+---@field sent integer? helpers sent to it
+---@field arr integer? of them, arrived
+---@field canc integer? walks given up into cover
+---@field need number what it asks, AAI_Help.Need at the last read
+---@field needMax number
+---@field fed boolean? every foe it reports now is a stall the team's answer already meets (Stall_HelpCut)
+---@field seen boolean reached by the current pass
+---@field foes AAI_Help_Foe[]
+
+---A held point calling for defenders on the help round (Help_DefendCall).
+---@class AAI_Help_Call
+---@field id integer minus the point's entity id, apart from every squad's
+---@field e integer the point's entity id
+---@field call boolean always true
+---@field x number its flag
+---@field z number
+---@field base number what it asks with no helper: Help_DefendCall x need x defWorth (AAI_C.DefendCall)
+---@field dneed number that need, read without its helpers' mass
+---@field worth number the point's defWorth
+---@field ee number the believed attack (defEe)
+---@field want integer squads that attack counts, at least one
+---@field hold number the team's hold on the flag, 0..1
+---@field since number game time it was first posted
+---@field helpers integer helpers on their way or holding
+---@field holding integer of them, holding there
+---@field sent integer helpers sent to it
+---@field arr integer of them, arrived
+---@field need number what it asks now: base x (1 - helpers / want), at least 0
+
+---@class AAI_Help_Mark
+---@field id integer a person's squad
+---@field x number where it last fought
+---@field z number
+---@field t number when
+
+---An enemy squad standing alone in the team's fights (Stall_*, AAI_Help.Stalls).
+---@class AAI_Help_Stall
+---@field id integer the enemy squad
+---@field x number where it was last seen
+---@field z number
+---@field x0 number where it settled
+---@field z0 number
+---@field since number game time it settled there
+---@field t number game time it was last a foe of one of the team's fights
+---@field mass number its believed mass
+---@field others number other believed enemy mass within Stall_LoneRadius
+---@field own number the team's mass within Stall_Radius, undecayed
+---@field ox number? the centre of that mass
+---@field oz number?
+---@field n integer the team's fights it is a foe of
+---@field lone boolean nothing much of the enemy beside it
+---@field stalled boolean held its ground Stall_Settle seconds
+---@field fed boolean the team's answer to it is at Stall_AnswerRatio or more
+---@field hx number? its way home: the nearest HQ of its team
+---@field hz number?
+---@field cut integer? the team's squad sent across its way home
+---@field side number? the side of the way home that squad stands on, +1 or -1
+---@field cx number? where that squad stands
+---@field cz number?
+---@field why string? why no squad is across its way home
+---@field logAt number? game time its next `stall` row is due
+
+-- Saved: plain numbers and booleans, per team, the ids of each team's squads helping, and where a
+-- person's squads last fought. Rebuilt empty when a save has none.
+---@type { fights: AAI_Help_Fight[][], helpers: integer[][], front: AAI_Help_Mark[][], calls: AAI_Help_Call[][], stalls: AAI_Help_Stall[][] }?
+AAI_Help_Var = nil
+
+local help_var = nil
+
+---The team's calls for defenders (Help_DefendCall), or nil.
+---@param teamIndex integer
+---@return AAI_Help_Call[]?
+local function help_calls(teamIndex)
+	local v = AAI_Help_Var
+	local calls = v and v.calls
+	return calls and calls[teamIndex]
+end
+
+---The team's stall read (AAI_Help.Stalls), or an empty list.
+---@param teamIndex integer
+---@return AAI_Help_Stall[]
+local function help_stalls(teamIndex)
+	local v = AAI_Help_Var
+	local stalls = v and v.stalls
+	local list = stalls and stalls[teamIndex]
+	if not list then
+		list = {}
+		if stalls then stalls[teamIndex] = list end
+	end
+	return list
+end
+
+-- An empty list read in place of a team's missing calls; never written.
+---@type AAI_Help_Call[]
+local help_none = {}
+
+---The team's helper ids, or an empty list.
+---@param teamIndex integer
+---@return integer[]
+local function help_helpers(teamIndex)
+	local v = AAI_Help_Var
+	return v and v.helpers[teamIndex] or {}
+end
+
+-- Scratch for one pass, emptied before it returns.
+local help_build = {}
+-- The foes one fight and its engaged friends have between them, by id and in a list to empty it by, after each count.
+local help_foeIds, help_foeList = {}, {}
+---@type table<integer, AAI_Help_Fight>
+local help_byId = {}
+---@type SGroup?
+local help_sg = nil
+
+---The kind a squad fights as, or nil for one that is never an entry: indirect fire is never in
+---the fight it shoots at, and planes, emplacements and the excluded helpers are not squads a
+---friend could stand beside.
+---@param squad Squad
+---@return string?
+local function help_kind(squad)
+	local bp = BP_GetName(Squad_GetBlueprint(squad))
+	if AAI_C_ExcludedSquads[bp] then return nil end
+	local uc = AAI_Personality.UnitControl_UnitSettings[bp]
+	if uc and uc.indirect then return nil end
+	if TEUtils.IsSquadPlane(squad) or TEUtils.IsSquadStatic(squad) then return nil end
+	if TEUtils.IsSquadVehicle(squad) then return "vehicle" end
+	if uc or Squad_IsOfType(squad, "teamweapon") then return "teamWeapon" end
+	return "infantry"
+end
+
+---@param squad Squad
+---@param id integer
+---@param playerIndex integer
+---@param human boolean
+---@param kind string
+---@param now number
+---@return AAI_Help_Fight
+local function help_new(squad, id, playerIndex, human, kind, now)
+	local hp = Squad_GetHealthPercentage(squad, true)
+	return {
+		id = id, p = playerIndex, hum = human, kind = kind,
+		hp = hp, hp0 = hp, own = 0.0, foe = 0.0, ownT = 0.0, foeT = 0.0,
+		t = now, since = now, last = now, battle = now,
+		leave = 1.0, wd = 0, ret = false, alone = false, helpers = 0, holding = 0,
+		sent = 0, arr = 0, canc = 0,
+		need = 0.0, needMax = 0.0, seen = false, foes = {},
+	}
+end
+
+---What the team sees of a foe: its health, where it stands, and whether it is a vehicle, with its
+---armour.
+---@param fo AAI_Help_Foe
+---@param fs Squad
+---@param hp number
+local function help_foeSeen(fo, fs, hp)
+	local fp = Squad_GetPosition(fs)
+	fo.hp, fo.x, fo.z = hp, fp.x, fp.z
+	if TEUtils.IsSquadVehicle(fs) then
+		fo.kind = "vehicle"
+		local w = AAI_D_Var.SquadWeightsCur[fo.id]
+		if w then fo.armor = w[AAI_D_WeightType.Armor] end
+	elseif Squad_IsOfType(fs, "teamweapon") then
+		fo.kind = "teamWeapon"
+	else
+		fo.kind = "infantry"
+	end
+end
+
+---@param e AAI_Help_Fight
+---@param lost number
+local function help_foeLost(e, lost)
+	e.foe = e.foe + lost
+	e.foeT = e.foeT + lost
+end
+
+---Adds the squads in `sg` to the fight's foes, or marks them reported again.
+---@param e AAI_Help_Fight
+---@param sg SGroup
+---@param player Player whose sight reads the foe
+---@param teamIndex integer
+---@param now number
+local function help_addFoes(e, sg, player, teamIndex, now)
+	local foes = e.foes
+	local slots = AAI_Personality.Help_FoeSlots
+	for i = 1, SGroup_CountSpawned(sg) do
+		local fs = SGroup_GetSpawnedSquadAt(sg, i)
+		local id = Squad_GetID(fs)
+		local fo = nil
+		for f = 1, #foes do
+			if foes[f].id == id then
+				fo = foes[f]
+				break
+			end
+		end
+		if fo then
+			fo.t = now
+		elseif #foes < slots and TEUtils.TeamIndex(Squad_GetPlayerOwner(fs)) ~= teamIndex then
+			fo = { id = id, t = now }
+			if Player_CanSeeSquad(player, fs, false) then
+				help_foeSeen(fo, fs, Squad_GetHealthPercentage(fs, true))
+			end
+			foes[#foes + 1] = fo
+		end
+	end
+end
+
+---What the fight's foes lost since the last read, as far as the team saw it, then who it is
+---shooting and who shot it lately.
+---@param e AAI_Help_Fight
+---@param squad Squad
+---@param player Player
+---@param teamIndex integer
+---@param now number
+---@param sg SGroup
+local function help_readFoes(e, squad, player, teamIndex, now, sg)
+	local P = AAI_Personality
+	local memory = P.Help_FightMemory
+	local foes = e.foes
+	local k = 0
+	for f = 1, #foes do
+		local fo = foes[f]
+		local keep = now - fo.t <= memory
+		if not Squad_IsValid(fo.id) then
+			-- Killed: whatever of it was last seen went with it.
+			if fo.hp then help_foeLost(e, fo.hp) end
+			keep = false
+		else
+			local fs = Squad_FromID(fo.id)
+			if Player_CanSeeSquad(player, fs, false) then
+				local hp = Squad_GetHealthPercentage(fs, true)
+				if fo.hp and hp < fo.hp then help_foeLost(e, fo.hp - hp) end
+				help_foeSeen(fo, fs, hp)
+			end
+		end
+		if keep then
+			k = k + 1
+			foes[k] = fo
+		end
+	end
+	for f = #foes, k + 1, -1 do foes[f] = nil end
+	-- Both calls clear the group, but a stub that does nothing would hand the next one the last
+	-- one's squads.
+	SGroup_Clear(sg)
+	Squad_GetAttackTargets(squad, sg)
+	help_addFoes(e, sg, player, teamIndex, now)
+	SGroup_Clear(sg)
+	Squad_GetLastAttackers(squad, sg, P.Help_FightWindow)
+	help_addFoes(e, sg, player, teamIndex, now)
+end
+
+---A person's squad backing off: its own walk over the last two reads, measured along the line
+---from its first foe as last seen. The foe walking away moves nothing here.
+---@param e AAI_Help_Fight
+---@return boolean
+local function help_withdrawing(e)
+	local fo = e.foes[1]
+	if not (fo and fo.x and e.x2) then return false end
+	local ax, az = e.x2 - fo.x, e.z2 - fo.z
+	local d = sqrt(ax * ax + az * az)
+	if d < eps then return false end
+	return ((e.x - e.x2) * ax + (e.z - e.z2) * az) / d > AAI_Personality.Help_WithdrawMetres
+end
+
+---@param e AAI_Help_Fight
+---@param squad Squad
+---@param player Player
+---@param teamIndex integer
+---@param now number
+---@param sg SGroup
+local function help_read(e, squad, player, teamIndex, now, sg)
+	local P = AAI_Personality
+	local pos = Squad_GetPosition(squad)
+	e.x2, e.z2 = e.x1, e.z1
+	e.x1, e.z1 = e.x, e.z
+	e.x, e.z = pos.x, pos.z
+	local decay = 0.5 ^ ((now - e.t) / max(eps, P.Help_ExchangeHalfLife))
+	e.own, e.foe, e.t = e.own * decay, e.foe * decay, now
+	local ownT0, foeT0 = e.ownT, e.foeT
+	local hp = Squad_GetHealthPercentage(squad, true)
+	if hp < e.hp then
+		e.own = e.own + (e.hp - hp)
+		e.ownT = e.ownT + (e.hp - hp)
+	end
+	e.hp = hp
+	help_readFoes(e, squad, player, teamIndex, now, sg)
+	local leave = 1.0
+	local info = not e.hum and AAI_C.GetSquadInfo(e.id) or nil
+	if info then AAI_Help.LedgerAdd(info, e.ownT - ownT0, e.foeT - foeT0) end
+	if Squad_IsRetreating(squad) then
+		leave = 0.0
+		e.ret = true
+	elseif e.hum then
+		if help_withdrawing(e) then
+			leave = P.Help_PullbackMult
+			e.wd = e.wd + 1
+		end
+	else
+		if info and info.lockStatus == AAI_LockStatus.Pullback then leave = P.Help_PullbackMult end
+	end
+	e.leave = leave
+end
+
+---Adds a fight list read's losses to the squad's ledger of its present fight (fightSince). The list's own entry
+---lapses Help_FightMemory after the last shot, so in a fight with lulls it starts again many times; this one runs as
+---long as the squad's fight does.
+---@param info AAI_SquadInfo
+---@param own number
+---@param foe number
+function AAI_Help.LedgerAdd(info, own, foe)
+	local since = info.fightSince
+	if not since then return end
+	if info.ldSince ~= since then info.ldOwn, info.ldFoe, info.ldSince = 0.0, 0.0, since end
+	info.ldOwn = (info.ldOwn or 0.0) + own
+	info.ldFoe = (info.ldFoe or 0.0) + foe
+end
+
+---How the exchange stands: the log of what its foes lost over what it lost, the prior on both
+---sides; positive while it is winning.
+---@param e AAI_Help_Fight
+---@return number
+function AAI_Help.Exchange(e)
+	local prior = AAI_Personality.Help_ExchangePrior
+	return log((e.foe + prior) / (e.own + prior))
+end
+
+---How even a fight is, 1 at an even exchange, less as either side pulls ahead.
+---@param e AAI_Help_Fight
+---@return number
+local function help_even(e)
+	local P = AAI_Personality
+	local lo = AAI_Help.Exchange(e)
+	return exp(-max(0.0, lo) / P.Help_WinK) * exp(-max(0.0, -lo) / P.Help_LoseK)
+end
+
+---What a held point's call asks now: its ask with no helper, less by each helper of the squads its
+---believed attack counts.
+---@param c AAI_Help_Call
+---@return number
+local function help_callNeed(c)
+	return c.base * max(0.0, 1.0 - (c.helpers or 0) / max(1, c.want or 1))
+end
+
+---The foes a fight's squad has within GunGo_ChargeRadius where they were last seen: infantry (team weapons
+---with it) and vehicles.
+---@param e AAI_Help_Fight
+---@return integer infantry
+---@return integer vehicles
+function AAI_Help.CloseFoes(e)
+	local r2 = AAI_Personality.GunGo_ChargeRadius ^ 2
+	local inf, veh = 0, 0
+	local foes = e.foes
+	for f = 1, #foes do
+		local fo = foes[f]
+		if fo.x and fo.kind and (fo.x - e.x) ^ 2 + (fo.z - e.z) ^ 2 <= r2 then
+			if fo.kind == "vehicle" then veh = veh + 1 else inf = inf + 1 end
+		end
+	end
+	return inf, veh
+end
+
+---What a fight asks of the squads around it: who is fighting it, how even it is, whether it is
+---staying, how healthy it is, whether it is alone and how many are already helping -- and for an AI
+---team weapon with only infantry on it, the screen it calls for (Help_GunScreenCall).
+---@param e AAI_Help_Fight
+---@return number
+function AAI_Help.Need(e)
+	local P = AAI_Personality
+	local who = (P.Help_KindWeight[e.kind] or 1.0) * (e.hum and P.Help_HumanMult or 1.0)
+	local even = help_even(e)
+	local health = P.Help_HealthFloor + (1.0 - P.Help_HealthFloor) * e.hp
+	local alone = (e.alone and (e.holding or 0) == 0) and 1.0 + P.Help_AloneBonus or 1.0
+	-- the friends already fighting there beyond its foes (one at least: it is a fight) damp it as helpers do, by
+	-- Help_EngagedDamp each
+	local beyond = max(0, (e.engaged or 0) + 1 - max(1, e.nearFoes or (e.foes and #e.foes or 0)))
+	local crowd = (1.0 + P.Help_HelperDamp) ^ -((e.helpers or 0) + P.Help_EngagedDamp * beyond)
+	local need = who * even * e.leave * health * alone * crowd
+	if e.fed then need = need * max(0.0, 1.0 - P.Stall_HelpCut) end
+	-- A stopped push left it too close to break off (AAI_C.PushStop): it is helped first.
+	if P.Help_PushPinned > 0.0 and not e.hum then
+		local si = AAI_C.GetSquadInfo(e.id)
+		if si and (si.pushPinnedUntil or 0.0) > World_GetGameTime() then need = need * (1.0 + P.Help_PushPinned) end
+	end
+	if P.Help_GunScreenCall > 0.0 and e.kind == "teamWeapon" and not e.hum then
+		local inf, veh = AAI_Help.CloseFoes(e)
+		if inf > 0 and veh == 0 then need = need * (1.0 + P.Help_GunScreenCall / inf) end
+	end
+	return need
+end
+
+---How many seconds more the fight is expected to last: longer the longer the squad can go on
+---losing health at the rate it is losing it now.
+---@param e AAI_Help_Fight
+---@return number
+function AAI_Help.FightSeconds(e)
+	local P = AAI_Personality
+	local rate = e.own * ln2 / max(eps, P.Help_ExchangeHalfLife)
+	local left = 1.0
+	if rate > eps then
+		local ttd = e.hp / rate
+		if e.hum then ttd = ttd * P.Help_HumanTtdMult end
+		left = 1.0 - exp(-ttd / P.Help_TtdScale)
+	end
+	local scale = P.Help_FightScale[e.hum and "human" or e.kind] or 1.0
+	return max(P.Help_FightFloor, scale * P.Help_FightMean * left)
+end
+
+--#region Stalling enemies
+
+local stall_index, stall_ids, stall_n, stall_x, stall_z = {}, {}, {}, {}, {}
+
+---Whether any part of the stall read is on (Stall_*).
+---@return boolean
+function AAI_Help.StallsOn()
+	local P = AAI_Personality
+	return P.Stall_AnswerCut > 0.0 or P.Stall_HelpCut > 0.0 or P.Stall_FlankCapture > 0.0 or P.Stall_CutRatio > 0.0
+end
+
+---The team's stall read (AAI_Help.Stalls), or nil when it is off or empty.
+---@param teamIndex integer
+---@return AAI_Help_Stall[]?
+function AAI_Help.StallList(teamIndex)
+	local list = help_stalls(teamIndex)
+	if #list == 0 then return nil end
+	return list
+end
+
+---Where a squad on side `side` of a stall's way home stands across it: Stall_CutDepth toward its home and
+---Stall_CutSide to that side, brought onto the nearest walkable ground.
+---@param s AAI_Help_Stall
+---@param side number +1 or -1
+---@return Position?
+local function stall_spot(s, side)
+	local P = AAI_Personality
+	if not s.hx then return nil end
+	local ux, uz = s.hx - s.x, s.hz - s.z
+	local d = sqrt(ux * ux + uz * uz)
+	if d < eps then return nil end
+	ux, uz = ux / d, uz / d
+	local depth = min(P.Stall_CutDepth, d)
+	return World_GetNearestInteractablePoint(World_Pos(s.x + ux * depth - uz * side * P.Stall_CutSide, 0.0,
+		s.z + uz * depth + ux * side * P.Stall_CutSide))
+end
+
+---The side of a stall's way home a position stands on: +1 or -1.
+---@param s AAI_Help_Stall
+---@param x number
+---@param z number
+---@return number
+local function stall_side(s, x, z)
+	if not s.hx then return 1.0 end
+	local ux, uz = s.hx - s.x, s.hz - s.z
+	return ((x - s.x) * -uz + (z - s.z) * ux) >= 0.0 and 1.0 or -1.0
+end
+
+---Whether a spot across a stall's way home is clear to stand on: no barrage on it, outside every remembered set-up
+---gun's arc, and no more than Stall_LoneShare of the stall's mass of other believed enemy within Stall_LoneRadius.
+---@param s AAI_Help_Stall
+---@param teamIndex integer
+---@param p Position
+---@return boolean
+---@return string? why not
+local function stall_clear(s, teamIndex, p)
+	local P = AAI_Personality
+	if AAI_Tasking.BarrageAt(teamIndex, p.x, p.z) then return false, "barrage" end
+	local _, gun = AAI_Tasking.ArcGun(teamIndex, p.x, p.z)
+	if gun then return false, "arc" end
+	local R = P.Stall_LoneRadius
+	local enemy = AAI_POI.BalanceAt(p, teamIndex, R)
+	local d = sqrt((p.x - s.x) ^ 2 + (p.z - s.z) ^ 2)
+	local self = s.mass * max(0.0, 1.0 - d / max(eps, R))
+	if enemy - self > P.Stall_LoneShare * s.mass then return false, "others" end
+	return true, nil
+end
+
+---A squad of the team's that may be sent across a stall's way home: the AI's infantry, fighting, able to walk -- not
+---retreating, pulling back or dodging, not suppressed or pinned, aboard nothing, helping nobody, taking no point --
+---and at least Stall_CutHealth.
+---@param si AAI_SquadInfo?
+---@return boolean
+local function stall_cutter(si)
+	local P = AAI_Personality
+	if not si then return false end
+	local squad = si.squad
+	if not squad or not Squad_IsValid(si.squadID) or Squad_AliveCount(squad) == 0 then return false end
+	if si.ucSetting or si.homeTrip or si.activeAction or si.helpState or (si.ridingID or 0) ~= 0 then return false end
+	local lock = si.lockStatus
+	if lock == AAI_LockStatus.Retreat or lock == AAI_LockStatus.Pullback or lock == AAI_LockStatus.AvoidDanger
+			or lock == AAI_LockStatus.Breakthrough or lock == AAI_LockStatus.Formation then
+		return false
+	end
+	if TEUtils.IsSquadVehicle(squad) or Squad_HasTeamWeapon(squad) or Squad_IsRetreating(squad)
+			or Squad_IsInHoldEntity(squad) or Squad_IsInHoldSquad(squad) then
+		return false
+	end
+	if Squad_IsSuppressed(squad) or Squad_IsPinned(squad) then return false end
+	if Squad_GetHealthPercentage(squad, true) < P.Stall_CutHealth then return false end
+	if si.fightCapID and AAI_C.FightCapturePoint(si) then return false end
+	return true
+end
+
+---The lone enemy squad holding its ground that an enemy group is (Stall_*): the lone, stalled one of the team's read
+---nearest the group's centre within its radius plus Stall_AimSlack, the group believing no more than
+---1 + Stall_LoneShare of that squad's mass; nil when there is none.
+---@param teamIndex integer the team reading
+---@param group AAI_POI_Group?
+---@return AAI_Help_Stall?
+function AAI_Help.StallOfGroup(teamIndex, group)
+	if not group then return nil end
+	local P = AAI_Personality
+	local list = help_stalls(teamIndex)
+	local best, bestD = nil, nil
+	for i = 1, #list do
+		local s = list[i]
+		if s.lone and s.stalled and (group.believed or 0.0) <= (1.0 + P.Stall_LoneShare) * s.mass then
+			local d = sqrt((s.x - group.x) ^ 2 + (s.z - group.z) ^ 2)
+			if d <= (group.radius or 0.0) + P.Stall_AimSlack and (not bestD or d < bestD) then best, bestD = s, d end
+		end
+	end
+	return best
+end
+
+---The stall a squad was sent across the way home of, while that still holds: the stall is in the team's read, fed
+---past Stall_CutRatio, this squad its cutter, and Stall_CutHold has not run out. Clears the mark otherwise.
+---@param si AAI_SquadInfo
+---@param now number
+---@return AAI_Help_Stall?
+function AAI_Help.StallCut(si, now)
+	local id = si.stallCutID
+	if not id then return nil end
+	local list = help_stalls(TEUtils.TeamIndex(Squad_GetPlayerOwner(si.squad)))
+	local s = nil
+	for i = 1, #list do
+		if list[i].id == id then
+			s = list[i]
+			break
+		end
+	end
+	if not s or s.cut ~= si.squadID or now - (si.stallCutAt or 0.0) > AAI_Personality.Stall_CutHold
+			or not Squad_IsValid(id) or Squad_IsRetreating(Squad_FromID(id)) then
+		si.stallCutID, si.stallCutAt = nil, nil
+		return nil
+	end
+	return s
+end
+
+---The enemy squads standing alone in the team's fights (Stall_*): every foe the team's fights reported within
+---Help_FightWindow, infantry or a team weapon and not retreating, with no more than Stall_LoneShare of its own mass
+---of other believed enemy within Stall_LoneRadius (lone), that has held within Stall_Move metres for Stall_Settle
+---seconds (stalled). The team's mass within Stall_Radius of it, undecayed, is its answer; at Stall_AnswerRatio
+---times its own mass or more it is fed, and a fight that reports fed foes alone asks Stall_HelpCut less help. At
+---Stall_CutRatio or more, with two or more of the team's fights on it, the fighting squad with the shortest walk to
+---a clear spot across its way home (the side it stands on, Stall_CutDepth toward its home, Stall_CutSide out) within
+---Stall_CutMaxWalk seconds is sent there (AAI_C.StallCutCover). Kept in the order the fights first report them.
+---@param teamIndex integer
+---@param now number
+---@param list AAI_Help_Fight[] the team's fight list
+---@return number cost
+function AAI_Help.Stalls(teamIndex, now, list)
+	local P = AAI_Personality
+	local stalls = help_stalls(teamIndex)
+	if not AAI_Help.StallsOn() then
+		for i = #stalls, 1, -1 do stalls[i] = nil end
+		for i = 1, #list do list[i].fed = nil end
+		return 0.0
+	end
+	local window = P.Help_FightWindow
+	local m = 0
+	for i = 1, #list do
+		local foes = list[i].foes
+		for f = 1, #foes do
+			local fo = foes[f]
+			if fo.x and fo.kind ~= "vehicle" and now - fo.t <= window then
+				local k = stall_index[fo.id]
+				if not k then
+					m = m + 1
+					k = m
+					stall_index[fo.id], stall_ids[k], stall_n[k] = k, fo.id, 0
+					stall_x[k], stall_z[k] = fo.x, fo.z
+				end
+				stall_n[k] = stall_n[k] + 1
+			end
+		end
+	end
+	local units = AAI_POI_Var and AAI_POI_Var.Units
+	local ownUnits = AAI_POI_Var and AAI_POI_Var.OwnUnits
+	local perRead = P.MilitaryPoint_DefendUnitCost * ((AAI_POI_Var and AAI_POI_Var.UnitCount or 0)
+		+ (AAI_POI_Var and AAI_POI_Var.OwnUnitCount or 0))
+	local cost = 0.0
+	local R2 = P.Stall_Radius * P.Stall_Radius
+	local out = {}
+	for k = 1, m do
+		local id = stall_ids[k]
+		stall_index[id] = nil
+		local fs = Squad_IsValid(id) and Squad_FromID(id) or nil
+		local unit = units and units[id]
+		local mass = unit and unit.mass or 0.0
+		if fs and not Squad_IsRetreating(fs) and mass > 0.0 then
+			local s = nil
+			for i = 1, #stalls do
+				if stalls[i].id == id then
+					s = stalls[i]
+					break
+				end
+			end
+			local x, z = stall_x[k], stall_z[k]
+			if not s then
+				s = { id = id, x0 = x, z0 = z, since = now }
+			elseif (x - s.x0) ^ 2 + (z - s.z0) ^ 2 > P.Stall_Move * P.Stall_Move then
+				s.x0, s.z0, s.since = x, z, now
+			end
+			s.x, s.z, s.t, s.n, s.mass = x, z, now, stall_n[k], mass
+			local pos = World_Pos(x, 0.0, z)
+			local enemy = AAI_POI.BalanceAt(pos, teamIndex, P.Stall_LoneRadius)
+			cost = cost + 2.0 * perRead
+			s.others = max(0.0, enemy - mass)
+			local own, ox, oz = 0.0, 0.0, 0.0
+			if ownUnits then
+				for _, u in pairs(ownUnits) do
+					if u.team == teamIndex and not u.gone and u.mass > 0.0 and (u.x - x) ^ 2 + (u.z - z) ^ 2 <= R2 then
+						own = own + u.mass
+						ox, oz = ox + u.mass * u.x, oz + u.mass * u.z
+					end
+				end
+			end
+			s.own = own
+			if own > 0.0 then s.ox, s.oz = ox / own, oz / own else s.ox, s.oz = nil, nil end
+			s.lone = s.others <= P.Stall_LoneShare * mass
+			s.stalled = now - s.since >= P.Stall_Settle
+			s.fed = s.lone and s.stalled and own >= P.Stall_AnswerRatio * mass
+			local home = AAI_Retreat.Home(fs, pos)
+			if home then s.hx, s.hz = home.x, home.z else s.hx, s.hz = nil, nil end
+			out[#out + 1] = s
+		end
+		stall_ids[k], stall_n[k], stall_x[k], stall_z[k] = nil, nil, nil, nil
+	end
+	-- Squads sent across a way home that the read no longer keeps are released.
+	for i = 1, #stalls do
+		local s = stalls[i]
+		local keep = false
+		for j = 1, #out do
+			if out[j] == s then
+				keep = true
+				break
+			end
+		end
+		if not keep and s.cut then
+			local si = Squad_IsValid(s.cut) and AAI_C.GetSquadInfo(s.cut) or nil
+			if si and si.stallCutID == s.id then si.stallCutID, si.stallCutAt = nil, nil end
+			s.cut = nil
+		end
+	end
+	for i = 1, #out do
+		cost = cost + AAI_Help.StallCutSend(out[i], teamIndex, list, now)
+	end
+	for i = 1, #out do stalls[i] = out[i] end
+	for i = #stalls, #out + 1, -1 do stalls[i] = nil end
+	-- A fight against nothing but fed stalls.
+	for i = 1, #list do
+		local e = list[i]
+		local foes = e.foes
+		local any, all = false, true
+		for f = 1, #foes do
+			local fo = foes[f]
+			if fo.x and now - fo.t <= window then
+				any = true
+				local fed = false
+				for j = 1, #out do
+					if out[j].id == fo.id then
+						fed = out[j].fed
+						break
+					end
+				end
+				if not fed then
+					all = false
+					break
+				end
+			end
+		end
+		e.fed = (any and all) or nil
+	end
+	if AAI_CombatLog then
+		for i = 1, #out do
+			local s = out[i]
+			if s.lone and now >= (s.logAt or 0.0) then
+				s.logAt = now + P.Stall_LogEvery
+				AAI_CombatLog_Stall(teamIndex, "read", s, now)
+			end
+		end
+	end
+	return cost + P.Stall_Cost * m
+end
+
+---A stall's squad across its way home (Stall_CutRatio): kept while it still qualifies and the read keeps it, else
+---the fighting squad with the shortest walk to a clear spot there, within Stall_CutMaxWalk seconds.
+---@param s AAI_Help_Stall
+---@param teamIndex integer
+---@param list AAI_Help_Fight[]
+---@param now number
+---@return number cost
+function AAI_Help.StallCutSend(s, teamIndex, list, now)
+	local P = AAI_Personality
+	local strong = P.Stall_CutRatio > 0.0 and s.lone and s.stalled and s.n >= 2 and s.own >= P.Stall_CutRatio * s.mass
+	local cur = s.cut and Squad_IsValid(s.cut) and AAI_C.GetSquadInfo(s.cut) or nil
+	if cur and (not strong or cur.stallCutID ~= s.id or not stall_cutter(cur)
+			or now - (cur.stallCutAt or 0.0) > P.Stall_CutHold) then
+		if cur.stallCutID == s.id then cur.stallCutID, cur.stallCutAt = nil, nil end
+		cur = nil
+	end
+	if not cur then s.cut = nil end
+	if not strong then
+		s.why = nil
+		if P.Stall_CutRatio > 0.0 then
+			s.why = not s.lone and "company" or not s.stalled and "moving" or s.n < 2 and "alone" or "ratio"
+		end
+		return 0.0
+	end
+	if cur then
+		local p = stall_spot(s, s.side or 1.0)
+		if p then s.cx, s.cz = p.x, p.z end
+		return 0.0
+	end
+	local cost = 0.0
+	local best, bestWalk, bestSide, bestSpot, why = nil, math.huge, nil, nil, "none"
+	local window = P.Help_FightWindow
+	for i = 1, #list do
+		local e = list[i]
+		if not e.hum and e.kind == "infantry" then
+			local on = false
+			local foes = e.foes
+			for f = 1, #foes do
+				if foes[f].id == s.id and now - foes[f].t <= window then
+					on = true
+					break
+				end
+			end
+			local si = on and AAI_C.GetSquadInfo(e.id) or nil
+			if si and stall_cutter(si) then
+				local side = stall_side(s, e.x, e.z)
+				local p = stall_spot(s, side)
+				cost = cost + P.Stall_SpotCost + P.MilitaryPoint_DefendUnitCost
+					* ((AAI_POI_Var and AAI_POI_Var.UnitCount or 0) + (AAI_POI_Var and AAI_POI_Var.OwnUnitCount or 0))
+				if p then
+					local ok, no = stall_clear(s, teamIndex, p)
+					if ok then
+						local walk = P.Capture_RouteFactor * sqrt((p.x - e.x) ^ 2 + (p.z - e.z) ^ 2)
+							/ max(eps, AAI_POI.SquadSpeed(si.squad))
+						if walk > P.Stall_CutMaxWalk then
+							why = "walk"
+						elseif walk < bestWalk or (walk == bestWalk and best and si.squadID < best.squadID) then
+							best, bestWalk, bestSide, bestSpot = si, walk, side, p
+						end
+					else
+						why = no or why
+					end
+				end
+			end
+		end
+	end
+	if not best or not bestSpot then
+		s.why = why
+		return cost
+	end
+	best.stallCutID, best.stallCutAt = s.id, now
+	s.cut, s.side, s.cx, s.cz, s.why = best.squadID, bestSide, bestSpot.x, bestSpot.z, nil
+	if AAI_CombatLog then AAI_CombatLog_Stall(teamIndex, "cut", s, now, "walk", bestWalk) end
+	return cost
+end
+
+---What a point's task weight is multiplied by for the team's stalls (Stall_*), for a squad standing at (sx, sz): a
+---point within Stall_AnswerReach of a fed stall, for a squad not already within Stall_Radius of it, by
+---1 / (1 + Stall_AnswerCut x (answer / need - 1)); a point the team does not hold, past Stall_AnswerReach of a lone,
+---stalled stall and within Stall_FlankReach, for a squad that captures, by 1 + Stall_FlankCapture x the side its
+---flag stands on (0 beside the team's answer, 1 across the stall from it) x (1 - its distance / Stall_FlankReach).
+---@param list AAI_Help_Stall[]
+---@param x number the point
+---@param z number
+---@param sx number the squad
+---@param sz number
+---@param unheld boolean
+---@param capturer boolean
+---@return number answer
+---@return number flank
+function AAI_Help.StallTask(list, x, z, sx, sz, unheld, capturer)
+	local P = AAI_Personality
+	local answer, flank = 1.0, 1.0
+	local reach, flankReach = P.Stall_AnswerReach, P.Stall_FlankReach
+	local R2 = P.Stall_Radius * P.Stall_Radius
+	for i = 1, #list do
+		local s = list[i]
+		if s.lone and s.stalled then
+			local dx, dz = x - s.x, z - s.z
+			local d = sqrt(dx * dx + dz * dz)
+			if d <= reach then
+				if s.fed and P.Stall_AnswerCut > 0.0 and (sx - s.x) ^ 2 + (sz - s.z) ^ 2 > R2 then
+					local excess = s.own / max(eps, P.Stall_AnswerRatio * s.mass) - 1.0
+					local a = 1.0 / (1.0 + P.Stall_AnswerCut * max(0.0, excess))
+					if a < answer then answer = a end
+				end
+			elseif unheld and capturer and P.Stall_FlankCapture > 0.0 and d < flankReach and s.ox then
+				local ax, az = s.ox - s.x, s.oz - s.z
+				local al = sqrt(ax * ax + az * az)
+				local side = 0.5
+				if al > eps then side = 0.5 * (1.0 - (dx * ax + dz * az) / (d * al)) end
+				local f = 1.0 + P.Stall_FlankCapture * side * (1.0 - d / flankReach)
+				if f > flank then flank = f end
+			end
+		end
+	end
+	return answer, flank
+end
+
+--#endregion
+
+---One pass over the team's squads: players in index order, each one's squads in group order,
+---so the list is in that order too. A squad fighting now gets an entry or keeps its own; one that
+---stopped keeps it until Help_FightMemory past its last shot, and a squad the walk no longer
+---reaches loses it.
+---@param teamIndex integer
+---@param now number
+---@return number cost
+function AAI_Help.Refresh(teamIndex, now)
+	if not help_var then AAI_Help_InitLocals() end
+	local P = AAI_Personality
+	local list = help_var.fights[teamIndex]
+	for i = 1, #list do
+		local e = list[i]
+		e.seen = false
+		help_byId[e.id] = e
+	end
+	local window, memory = P.Help_FightWindow, P.Help_FightMemory
+	help_sg = help_sg or SGroup_CreateIfNotFound("aai_help_foes")
+	local sg = help_sg
+	local n, walked = 0, 0
+	for i = 1, World_GetPlayerCount() do
+		local player = World_GetPlayerAt(i)
+		if TEUtils.TeamIndex(player) == teamIndex then
+			local human = AAI_IsHuman(player) and not (AAI_Players and AAI_Players[i])
+			local squads = Player_GetSquads(player)
+			local count = SGroup_CountSpawned(squads)
+			walked = walked + count
+			for j = 1, count do
+				local squad = SGroup_GetSpawnedSquadAt(squads, j)
+				local id = Squad_GetID(squad)
+				local e = help_byId[id]
+				local fighting = Squad_IsUnderAttack(squad, window) or Squad_IsAttacking(squad, window)
+				if not e and fighting then
+					local kind = help_kind(squad)
+					if kind then e = help_new(squad, id, i, human, kind, now) end
+				end
+				if e and (fighting or now - e.last <= memory) then
+					if fighting then e.last = now end
+					e.seen = true
+					help_read(e, squad, player, teamIndex, now, sg)
+					n = n + 1
+					help_build[n] = e
+				end
+			end
+		end
+	end
+	for i = 1, #list do
+		local e = list[i]
+		help_byId[e.id] = nil
+		if not e.seen and AAI_CombatLog then AAI_CombatLog_HelpFight(teamIndex, e, now) end
+	end
+	for i = 1, n do
+		list[i] = help_build[i]
+		help_build[i] = nil
+	end
+	for i = #list, n + 1, -1 do list[i] = nil end
+	local stallCost = AAI_Help.Stalls(teamIndex, now, list)
+
+	-- A battle is as old as the oldest fight it has run through: each fight takes the earliest start
+	-- among the team's fights within Tasking_HelpRadius, so the start carries across the squads that
+	-- come and go in it.
+	local r2 = P.Help_AloneRadius * P.Help_AloneRadius
+	local h2 = P.Tasking_HelpRadius * P.Tasking_HelpRadius
+	local ids, seen = help_foeIds, help_foeList
+	for a = 1, n do
+		local ea = list[a]
+		local alone = true
+		local battle = ea.battle or ea.since
+		local engaged, foes = 0, 0
+		for f = 1, #ea.foes do
+			local id = ea.foes[f].id
+			if not ids[id] then ids[id], foes = true, foes + 1 seen[foes] = id end
+		end
+		for b = 1, n do
+			local eb = list[b]
+			if b ~= a then
+				local dx, dz = eb.x - ea.x, eb.z - ea.z
+				local d2 = dx * dx + dz * dz
+				if eb.leave > 0.0 and d2 <= r2 then
+					alone, engaged = false, engaged + 1
+					for f = 1, #eb.foes do
+						local id = eb.foes[f].id
+						if not ids[id] then ids[id], foes = true, foes + 1 seen[foes] = id end
+					end
+				end
+				if d2 <= h2 then battle = min(battle, eb.battle or eb.since) end
+			end
+		end
+		for f = 1, foes do
+			ids[seen[f]] = nil
+			seen[f] = nil
+		end
+		ea.alone, ea.battle, ea.engaged, ea.nearFoes = alone, battle, engaged, foes
+		ea.need = AAI_Help.Need(ea)
+		if ea.need > ea.needMax then ea.needMax = ea.need end
+	end
+	AAI_Help.Front(teamIndex, now)
+	local cost = P.Help_RefreshCost * walked + P.Help_RefreshFightCost * n + stallCost
+	local calls = help_calls(teamIndex)
+	if P.Help_DefendCall > 0.0 then
+		cost = cost + AAI_Help.PostCalls(teamIndex, now)
+	elseif calls and #calls > 0 then
+		for i = #calls, 1, -1 do calls[i] = nil end
+	end
+	return cost
+end
+
+---The team's held points calling for defenders on the help round (Help_DefendCall), rebuilt in point
+---order each pass. A point calls at MilitaryPoint_DefendCallNeed, and a call with helpers stays open
+---while the need without their mass stays at MilitaryPoint_DefendReleaseNeed (AAI_C.DefendCall); the
+---helper counts carry over.
+---@param teamIndex integer
+---@param now number
+---@return number cost
+function AAI_Help.PostCalls(teamIndex, now)
+	local P = AAI_Personality
+	local calls = help_calls(teamIndex)
+	if not calls then return 0.0 end
+	local ids = help_helpers(teamIndex)
+	local own = AAI_POI_Var and AAI_POI_Var.OwnUnits
+	local player = AAI_FirstPlayers and AAI_FirstPlayers[teamIndex]
+	local pts = AAI_C_MilitaryPoints
+	local n = 0
+	for i = 1, #pts do
+		local mp = pts[i]
+		local eid = mp.entityID
+		local old = nil
+		for k = 1, #calls do
+			if calls[k].e == eid then
+				old = calls[k]
+				break
+			end
+		end
+		local Ee = mp.defEe and mp.defEe[teamIndex] or 0.0
+		local v, need, worth
+		if old and (old.helpers or 0) > 0 then
+			-- Its helpers stand in the point's own mass once there: the call reads the need without them.
+			local mass = 0.0
+			for k = 1, #ids do
+				local si = AAI_C.GetSquadInfo(ids[k])
+				if si and si.helpID == old.id then
+					local unit = own and own[ids[k]]
+					mass = mass + (unit and unit.mass or 0.0)
+				end
+			end
+			local O = mp.defO and mp.defO[teamIndex] or 0.0
+			v, need, worth = AAI_C.DefendCall(mp, teamIndex, P.MilitaryPoint_DefendReleaseNeed,
+				AAI_C.DefenceNeedOf(Ee, max(0.0, O - mass), 0.0))
+		else
+			v, need, worth = AAI_C.DefendCall(mp, teamIndex)
+		end
+		if v > 0.0 and eid then
+			local c = old or { id = -eid, e = eid, call = true, since = now, helpers = 0, holding = 0, sent = 0, arr = 0 }
+			local flag = Entity_GetPosition(mp.entity)
+			c.x, c.z = flag.x, flag.z
+			c.base, c.dneed, c.worth, c.ee = P.Help_DefendCall * v, need, worth, Ee
+			c.want = max(1, math.floor(Ee / P.MilitaryPoint_DefendSquadMass + 0.5))
+			c.hold = player and max(0.0, min(1.0, Player_GetStrategicPointCaptureProgress(player, mp.entity) or 0.0)) or 1.0
+			c.need = help_callNeed(c)
+			n = n + 1
+			help_build[n] = c
+		end
+	end
+	for i = 1, n do
+		calls[i] = help_build[i]
+		help_build[i] = nil
+	end
+	for i = #calls, n + 1, -1 do calls[i] = nil end
+	return P.Capture_PairCost * #pts + P.Help_RefreshFightCost * n
+end
+
+---A person's front: where each of the team's people's squads last fought, kept Help_FrontMemory.
+---Updated from the list after every pass.
+---@param teamIndex integer
+---@param now number
+function AAI_Help.Front(teamIndex, now)
+	if not help_var then AAI_Help_InitLocals() end
+	local list, marks = help_var.fights[teamIndex], help_var.front[teamIndex]
+	for i = 1, #list do
+		local e = list[i]
+		if e.hum and e.last >= now then
+			local m = nil
+			for k = 1, #marks do
+				if marks[k].id == e.id then
+					m = marks[k]
+					break
+				end
+			end
+			if m then
+				m.x, m.z, m.t = e.x, e.z, now
+			else
+				marks[#marks + 1] = { id = e.id, x = e.x, z = e.z, t = now }
+			end
+		end
+	end
+	local memory = AAI_Personality.Help_FrontMemory
+	local k = 0
+	for i = 1, #marks do
+		local m = marks[i]
+		if now - m.t <= memory then
+			k = k + 1
+			marks[k] = m
+		end
+	end
+	for i = #marks, k + 1, -1 do marks[i] = nil end
+end
+
+---How much of a person's front lies by a spot: each mark within Help_FrontRadius, fading with its
+---age over Help_FrontMemory and with distance. Also how many marks it read, for the cost.
+---@param teamIndex integer
+---@param x number
+---@param z number
+---@return number
+---@return integer marks
+function AAI_Help.FrontNear(teamIndex, x, z)
+	local marks = help_var and help_var.front[teamIndex]
+	if not marks or #marks == 0 then return 0.0, 0 end
+	local P = AAI_Personality
+	local radius, memory = P.Help_FrontRadius, P.Help_FrontMemory
+	local now = World_GetGameTime()
+	local sum = 0.0
+	for i = 1, #marks do
+		local m = marks[i]
+		local d = sqrt((m.x - x) ^ 2 + (m.z - z) ^ 2)
+		if d < radius then sum = sum + max(0.0, 1.0 - (now - m.t) / memory) * (1.0 - d / radius) end
+	end
+	return sum, #marks
+end
+
+---What the team's fights within Tasking_HelpRadius of a spot ask for, summed.
+---@param teamIndex integer
+---@param x number
+---@param z number
+---@param excludeID integer? a squad whose own fight is left out
+---@return number
+function AAI_Help.FightNear(teamIndex, x, z, excludeID)
+	local list = help_var and help_var.fights[teamIndex]
+	if not list then return 0.0 end
+	local P = AAI_Personality
+	local r2 = P.Tasking_HelpRadius * P.Tasking_HelpRadius
+	local memory = P.Help_FightMemory
+	local now = World_GetGameTime()
+	local sum = 0.0
+	for i = 1, #list do
+		local e = list[i]
+		if e.id ~= excludeID and now - e.last <= memory then
+			local dx, dz = e.x - x, e.z - z
+			if dx * dx + dz * dz <= r2 then sum = sum + e.need end
+		end
+	end
+	return sum
+end
+
+---The opening's commitment: 1 at the start, falling to nothing at Help_OpeningFull.
+---@param now number
+---@return number
+function AAI_Help.Opening(now)
+	local full = AAI_Personality.Help_OpeningFull
+	if full <= 0.0 then return 0.0 end
+	return max(0.0, 1.0 - now / full)
+end
+
+---What holds a squad in its fight against pulling back, taken off its danger read: Help_CommitAny, and
+---for a helper or a squad being helped Help_CommitHelp more (Help_CommitHelpLate of it past the opening),
+---in full while the fight is even or better and gone once it is losing by Help_CommitLoseBand; none for a
+---squad suppressed or pinned.
+---@param squadInfo AAI_SquadInfo
+---@param teamIndex integer
+---@param now number
+---@return number
+function AAI_Help.CommitHold(squadInfo, teamIndex, now)
+	local P = AAI_Personality
+	-- Under a machine gun's fire staying is the gun's win: suppression still sends a squad back.
+	local squad = squadInfo.squad
+	if squad and (Squad_IsSuppressed(squad) or Squad_IsPinned(squad)) then return 0.0 end
+	local helping = squadInfo.helpState ~= nil
+	local e = AAI_Help.Entry(teamIndex, squadInfo.squadID)
+	if not e and helping then e = AAI_Help.Entry(teamIndex, squadInfo.helpID) end
+	if not e then return 0.0 end
+	local w = min(1.0, max(0.0, 1.0 + AAI_Help.Exchange(e) / max(eps, P.Help_CommitLoseBand)))
+	if w <= 0.0 then return 0.0 end
+	local hold = P.Help_CommitAny
+	if helping or (e.helpers or 0) > 0 then
+		local late = P.Help_CommitHelpLate
+		hold = hold + P.Help_CommitHelp * (late + (1.0 - late) * AAI_Help.Opening(now))
+	end
+	return w * hold
+end
+
+---How much of its present fight a squad has already paid into, 0..1 (AAI_C.PullbackLedgerHold): the health the two
+---sides have exchanged in it (its ledger, AAI_Help.LedgerAdd), over PullBack_LedgerFull and at most 1, times how even
+---it stands -- the worse of the whole fight's exchange and, while its fight list entry is open, the recent one, in full
+---at even or better and gone Help_CommitLoseBand behind. None for a squad suppressed or pinned, as CommitHold.
+---@param squadInfo AAI_SquadInfo
+---@param teamIndex integer
+---@return number
+---@return number own the ledger's own loss, 0 outside the present fight
+---@return number foe
+function AAI_Help.Ledger(squadInfo, teamIndex)
+	local P = AAI_Personality
+	if not squadInfo.ldSince or squadInfo.ldSince ~= squadInfo.fightSince then return 0.0, 0.0, 0.0 end
+	local own, foe = squadInfo.ldOwn or 0.0, squadInfo.ldFoe or 0.0
+	local squad = squadInfo.squad
+	if squad and (Squad_IsSuppressed(squad) or Squad_IsPinned(squad)) then return 0.0, own, foe end
+	local paid = min(1.0, (own + foe) / max(eps, P.PullBack_LedgerFull))
+	if paid <= 0.0 then return 0.0, own, foe end
+	local prior = P.Help_ExchangePrior
+	local lo = log((foe + prior) / (own + prior))
+	local e = AAI_Help.Entry(teamIndex, squadInfo.squadID)
+	if e then lo = min(lo, AAI_Help.Exchange(e)) end
+	return paid * min(1.0, max(0.0, 1.0 + lo / max(eps, P.Help_CommitLoseBand))), own, foe
+end
+
+---The soonest a helper already walking to a squad's fight gets there, in seconds at its own speed, and how
+---many are walking (*Strongpoints*: the danger read's help term). Nil with none on the way.
+---@param teamIndex integer
+---@param squadID integer
+---@return number? seconds
+---@return integer walking
+function AAI_Help.ArrivalSeconds(teamIndex, squadID)
+	local ids = help_helpers(teamIndex)
+	local best, n = nil, 0
+	for i = 1, #ids do
+		local si = AAI_C.GetSquadInfo(ids[i])
+		-- A helper's info outlives its squad for an update: the squad nil, or dead and still set (a fatal position read).
+		if si and si.squad and Squad_IsValid(ids[i]) and Squad_Count(si.squad) > 0
+				and si.helpID == squadID and si.helpState == "walk" and si.helpX and si.helpZ then
+			local p = Squad_GetPosition(si.squad)
+			local t = sqrt((p.x - si.helpX) ^ 2 + (p.z - si.helpZ) ^ 2) / max(0.5, AAI_POI.SquadSpeed(si.squad))
+			n = n + 1
+			if not best or t < best then best = t end
+		end
+	end
+	return best, n
+end
+
+---What the team's fights beside a line ask (AAI_Help.Need, summed): fights not of its members, last
+---shot within Help_FightMemory and not leaving, within Breakthrough_FriendFightRadius of a member. Those
+---fights are marked on the formation (`friendFights`, for Breakthrough_LocalFightHold), and its members
+---weigh them as fights of their own line.
+---@param teamIndex integer
+---@param formation AAI_C_Formation
+---@param squads Squad[]
+---@param now number
+---@return number ask
+---@return number cost
+function AAI_Help.FriendFightAt(teamIndex, formation, squads, now)
+	local list = help_var and help_var.fights[teamIndex]
+	if not list or #list == 0 or #squads == 0 then return 0.0, 0.0 end
+	local P = AAI_Personality
+	local r = P.Breakthrough_FriendFightRadius
+	local r2 = r * r
+	local memory = P.Help_FightMemory
+	local xs, zs = {}, {}
+	for i = 1, #squads do
+		local pos = Squad_GetPosition(squads[i])
+		xs[i], zs[i] = pos.x, pos.z
+	end
+	local ask, marked = 0.0, nil
+	for i = 1, #list do
+		local e = list[i]
+		if formation.members[e.id] == nil and now - e.last <= memory and e.leave > 0.0 then
+			for j = 1, #xs do
+				local dx, dz = e.x - xs[j], e.z - zs[j]
+				if dx * dx + dz * dz <= r2 then
+					ask = ask + e.need
+					marked = marked or {}
+					marked[e.id] = true
+					break
+				end
+			end
+		end
+	end
+	if marked then
+		formation.friendFights, formation.friendUntil = marked, now + P.Breakthrough_LocalFightHold
+	end
+	return ask, P.Help_ConsiderFightCost * #list
+end
+--#region Going to help
+
+-- Scratch for the arc read, written from index 1 by AAI_Tasking.HMGArcs.
+local help_arcX, help_arcZ, help_arcHX, help_arcHZ, help_arcR = {}, {}, {}, {}, {}
+
+local help_kindCode = { infantry = "a", teamWeapon = "g", vehicle = "v" }
+
+---The recorder's letter for whose fight it is: h a person's, else a / g / v an AI squad's
+---infantry, team weapon or vehicle.
+---@param e AAI_Help_Fight
+---@return string
+function AAI_Help.KindCode(e)
+	return e.hum and "h" or help_kindCode[e.kind] or "?"
+end
+
+---The team's call with this id (minus a point's entity id), or nil.
+---@param teamIndex integer
+---@param id integer?
+---@return AAI_Help_Call?
+local function help_callOf(teamIndex, id)
+	local calls = help_calls(teamIndex)
+	if not calls or not id then return nil end
+	for i = 1, #calls do
+		if calls[i].id == id then return calls[i] end
+	end
+	return nil
+end
+
+---The entry of a squad's fight on the team's list, or nil.
+---@param teamIndex integer
+---@param id integer?
+---@return AAI_Help_Fight?
+function AAI_Help.Entry(teamIndex, id)
+	local list = help_var and help_var.fights[teamIndex]
+	if not list or not id then return nil end
+	for i = 1, #list do
+		if list[i].id == id then return list[i] end
+	end
+	return nil
+end
+
+---The team's fights in a machine gun's lane: those of its infantry and team weapons (a person's too)
+---standing ahead of the gun at (x, z), facing (fx, fz), within `lane` of that line and `far` along it.
+---Each is read by its foe nearest the gun as last seen, armour left out (a machine gun's fire does not hurt
+---it). `fight` is the one whose foe is nearest for how much it is staying (distance over its `leave`, so a
+---retreat is never it); `held` how much of the lane ahead our side still holds, their `leave` averaged, so
+---one squad retreating out of two leaves it half held; `nx, nz` the nearest foe of any of them, retreating
+---or not. Only fights shot in within Help_FightMemory, as AAI_Help.FightNear: a list nothing refreshes (fight
+---fixtures, AAI_Isolate) keeps fights long over.
+---@param teamIndex integer
+---@param x number
+---@param z number
+---@param fx number the lane's unit direction
+---@param fz number
+---@param lane number metres either side of the line
+---@param far number metres ahead
+---@param selfID integer? the gun's own fight, left out
+---@return AAI_Help_Fight? fight
+---@return number? foeX
+---@return number? foeZ
+---@return number held 0..1
+---@return number? nx
+---@return number? nz
+function AAI_Help.LaneFight(teamIndex, x, z, fx, fz, lane, far, selfID)
+	local list = help_var and help_var.fights[teamIndex]
+	if not list then return nil, nil, nil, 0.0, nil, nil end
+	local best, bx, bz, bk, held, n = nil, nil, nil, huge, 0.0, 0
+	local nx, nz, nd = nil, nil, huge
+	local memory, now = AAI_Personality.Help_FightMemory, World_GetGameTime()
+	for i = 1, #list do
+		local e = list[i]
+		if e.id ~= selfID and e.kind ~= "vehicle" and now - e.last <= memory then
+			local dx, dz = e.x - x, e.z - z
+			local s = dx * fx + dz * fz
+			if s > 0.0 and s <= far and math.abs(dz * fx - dx * fz) <= lane then
+				held, n = held + e.leave, n + 1
+				local foes = e.foes
+				local ex, ez, ed = nil, nil, huge
+				for f = 1, #foes do
+					local fo = foes[f]
+					if fo.x and fo.kind ~= "vehicle" then
+						local d = sqrt((fo.x - x) ^ 2 + (fo.z - z) ^ 2)
+						if d < ed then ex, ez, ed = fo.x, fo.z, d end
+					end
+				end
+				if ex then
+					if ed < nd then nx, nz, nd = ex, ez, ed end
+					if e.leave > 0.0 and ed / e.leave < bk then best, bx, bz, bk = e, ex, ez, ed / e.leave end
+				end
+			end
+		end
+	end
+	return best, bx, bz, n > 0 and held / n or 0.0, nx, nz
+end
+
+---Where a helper stands: as far from the friend's nearest seen foe as the friend stands, turned round
+---that foe toward the side the helper comes from until it is the fight's spread (Spread_Wide) from the
+---friend, at most Assault_SpreadMaxTurn; with no foe seen, that far from the friend toward the helper.
+---Also that foe, which the helper faces.
+---@param e AAI_Help_Fight
+---@param hx number
+---@param hz number
+---@return number sx
+---@return number sz
+---@return number? fx
+---@return number? fz
+local function help_spot(e, hx, hz)
+	local P = AAI_Personality
+	local fx, fz, best = nil, nil, nil
+	local foes = e.foes
+	for f = 1, #foes do
+		local fo = foes[f]
+		if fo.x then
+			local d2 = (fo.x - e.x) ^ 2 + (fo.z - e.z) ^ 2
+			if not best or d2 < best then fx, fz, best = fo.x, fo.z, d2 end
+		end
+	end
+	local off = P.Spread_Wide
+	if fx and best > eps then
+		-- Not level with the friend and off to its side: that stands out of range of the foe.
+		local d = sqrt(best)
+		local ux, uz = (e.x - fx) / d, (e.z - fz) / d
+		local lx, lz = uz, -ux
+		if (hx - e.x) * lx + (hz - e.z) * lz < 0.0 then lx, lz = -lx, -lz end
+		local a = min(P.Assault_SpreadMaxTurn, 2.0 * asin(min(1.0, off / (2.0 * d))))
+		local ca, sa = cos(a), sin(a)
+		return fx + (ux * ca + lx * sa) * d, fz + (uz * ca + lz * sa) * d, fx, fz
+	end
+	local dx, dz = hx - e.x, hz - e.z
+	local d = sqrt(dx * dx + dz * dz)
+	if d < eps then dx, dz, d = 1.0, 0.0, 1.0 end
+	return e.x + dx / d * off, e.z + dz / d * off, fx, fz
+end
+
+---Metres of the straight walk from (x0, z0) to (x1, z1) inside the arcs of the machine guns the
+---team remembers.
+---@return number
+local function help_arcMetres(teamIndex, x0, z0, x1, z1)
+	local dx, dz = x1 - x0, z1 - z0
+	local n = AAI_Tasking.HMGArcs(teamIndex, (x0 + x1) * 0.5, (z0 + z1) * 0.5, 0.5 * sqrt(dx * dx + dz * dz),
+		help_arcX, help_arcZ, help_arcHX, help_arcHZ, help_arcR)
+	local m = 0.0
+	for i = 1, n do
+		m = m + AAI_C.GunArcWalk(help_arcX[i], help_arcZ[i], help_arcHX[i], help_arcHZ[i], x0, z0, x1, z1, help_arcR[i])
+	end
+	return m
+end
+
+---Seconds of walk from (x, z) to (sx, sz) for a squad of this speed.
+local function help_walkSeconds(x, z, sx, sz, speed)
+	local dx, dz = sx - x, sz - z
+	return AAI_Personality.Help_RouteFactor * sqrt(dx * dx + dz * dz) / max(eps, speed * AAI_Personality.Help_WalkSpeedShare)
+end
+
+---What going to a fight is worth to a squad standing at (x, z): what the fight asks, times the
+---chance it is still on when the squad gets there (the walk to its side spot against
+---AAI_Help.FightSeconds), the machine-gun arcs on the way, and what the squad brings by its health; nothing
+---when a barrage the team reacted to is falling on the side spot.
+---@param e AAI_Help_Fight
+---@param teamIndex integer
+---@param x number
+---@param z number
+---@param speed number metres per second
+---@param hp number the squad's health share
+---@return number value
+---@return number walk seconds
+---@return number fightSeconds
+---@return number arc metres
+---@return number sx
+---@return number sz
+---@return number? fx
+---@return number? fz
+function AAI_Help.Value(e, teamIndex, x, z, speed, hp)
+	local P = AAI_Personality
+	local sx, sz, fx, fz = help_spot(e, x, z)
+	local walk = help_walkSeconds(x, z, sx, sz, speed)
+	local fs = AAI_Help.FightSeconds(e)
+	local arc = help_arcMetres(teamIndex, x, z, sx, sz)
+	if AAI_Tasking.BarrageAt(teamIndex, sx, sz) then return 0.0, walk, fs, arc, sx, sz, fx, fz end
+	local brings = P.Help_HealthFloor + (1.0 - P.Help_HealthFloor) * hp
+	return e.need * exp(-walk / fs) * exp(-P.Help_ArcPerMetre * arc) * brings, walk, fs, arc, sx, sz, fx, fz
+end
+
+---What answering a held point's call is worth to a squad at (x, z), as AAI_Help.Value: the walk to the flag
+---races Help_FightFloor + Capture_PointSeconds x the hold the team still has on it.
+---@param c AAI_Help_Call
+---@param teamIndex integer
+---@param x number
+---@param z number
+---@param speed number metres per second
+---@param hp number the squad's health share
+---@return number value
+---@return number walk seconds
+---@return number raceSeconds
+---@return number arc metres
+function AAI_Help.CallValue(c, teamIndex, x, z, speed, hp)
+	local P = AAI_Personality
+	local walk = help_walkSeconds(x, z, c.x, c.z, speed)
+	local race = P.Help_FightFloor + P.Capture_PointSeconds * c.hold
+	local arc = help_arcMetres(teamIndex, x, z, c.x, c.z)
+	if AAI_Tasking.BarrageAt(teamIndex, c.x, c.z) then return 0.0, walk, race, arc end
+	local brings = P.Help_HealthFloor + (1.0 - P.Help_HealthFloor) * hp
+	return c.need * exp(-walk / race) * exp(-P.Help_ArcPerMetre * arc) * brings, walk, race, arc
+end
+
+---Where a machine gun walking from (x, z) toward the side spot (sx, sz) first has the foe at (fx, fz)
+---within `reach`; the side spot itself when the walk never gets it that close.
+---@return number x
+---@return number z
+local function help_gunSpot(x, z, sx, sz, fx, fz, reach)
+	local dx, dz = sx - x, sz - z
+	local a = dx * dx + dz * dz
+	if a < eps then return sx, sz end
+	local ox, oz = x - fx, z - fz
+	local b = 2.0 * (ox * dx + oz * dz)
+	local c = ox * ox + oz * oz - reach * reach
+	local disc = b * b - 4.0 * a * c
+	if disc < 0.0 then return sx, sz end
+	local t = (-b - sqrt(disc)) / (2.0 * a)
+	if t < 0.0 or t > 1.0 then return sx, sz end
+	return x + dx * t, z + dz * t
+end
+
+---How long a battle is expected to go on, for a gun that must walk and deploy into it:
+---Help_GunBattleShare of how long it has gone on already -- a battle that has lasted goes on about as
+---long again, and a fresh one is no reason to pack up.
+---@param e AAI_Help_Fight
+---@param now number
+---@return number
+function AAI_Help.BattleSeconds(e, now)
+	return max(eps, AAI_Personality.Help_GunBattleShare * (now - (e.battle or e.since)))
+end
+
+---What moving up to a fight is worth to a machine gun at (x, z) that reaches `range`: nil when the
+---fight's nearest seen foe is already within Help_GunReach of its range, or none is seen. Otherwise
+---as AAI_Help.Value, with the walk ending where that foe first comes in reach, Help_GunDeploySeconds
+---for packing and deploying, and what is left of the battle (AAI_Help.BattleSeconds) as what it races.
+---@return number? value
+---@return number walk seconds
+---@return number battleSeconds
+---@return number arc metres
+---@return number sx
+---@return number sz
+---@return number fx
+---@return number fz
+function AAI_Help.GunValue(e, teamIndex, x, z, speed, hp, range, now)
+	local P = AAI_Personality
+	local sx, sz, fx, fz = help_spot(e, x, z)
+	if not fx then return nil end
+	local reach = P.Help_GunReach * range
+	if (fx - x) ^ 2 + (fz - z) ^ 2 <= reach * reach then return nil end
+	sx, sz = help_gunSpot(x, z, sx, sz, fx, fz, reach)
+	local walk = help_walkSeconds(x, z, sx, sz, speed) + P.Help_GunDeploySeconds
+	local fs = AAI_Help.BattleSeconds(e, now)
+	local arc = help_arcMetres(teamIndex, x, z, sx, sz)
+	local brings = P.Help_HealthFloor + (1.0 - P.Help_HealthFloor) * hp
+	return e.need * exp(-walk / fs) * exp(-P.Help_ArcPerMetre * arc) * brings, walk, fs, arc, sx, sz, fx, fz
+end
+
+---A machine gun's reach, from the engine, with the formation's fallback.
+---@param squad Squad
+---@return number
+local function help_gunRange(squad)
+	local range = Squad_GetEffectiveMaxWeaponRange(squad)
+	if not range or range < eps then range = AAI_Personality.Breakthrough_TeamWeaponFallbackRange end
+	return range
+end
+
+---The team's fight asking most within Tasking_HelpRadius of (x, z), not leaving and not `selfID`'s:
+---the battle a gun stays with when the friend it came for is gone.
+---@return AAI_Help_Fight?
+local function help_battleEntry(teamIndex, x, z, selfID)
+	local list = help_var.fights[teamIndex]
+	local r2 = AAI_Personality.Tasking_HelpRadius ^ 2
+	local best = nil
+	for i = 1, #list do
+		local e = list[i]
+		if e.id ~= selfID and e.leave > 0.0 and (e.x - x) ^ 2 + (e.z - z) ^ 2 <= r2
+				and (not best or e.need > best.need) then
+			best = e
+		end
+	end
+	return best
+end
+
+---The team's formation a squad is a member of, or nil.
+---@param teamIndex integer
+---@param squadID integer
+---@return AAI_C_Formation?
+local function help_formationOf(teamIndex, squadID)
+	local lines = AAI_C_Var and AAI_C_Var.formation and AAI_C_Var.formation[teamIndex]
+	if not lines then return nil end
+	for i = 1, #lines do
+		local f = lines[i]
+		if f.members and f.members[squadID] ~= nil then return f end
+	end
+	return nil
+end
+
+---What a member gives up by leaving its formation, before the fight is known (Help_Form*): the
+---squads past itself, the share standing in place, how long it has gathered, and how ready it is to
+---do what it gathers for -- a rally by its fill or its wait against the timeout, a line by its odds
+---against the push bar (formation.ready, from aai_c_formationTick), a dispatched group in full.
+---@param formation AAI_C_Formation
+---@param now number
+---@param gun boolean? a team weapon's: the opening's commitment does not apply to it
+---@return string state
+---@return number plan
+---@return integer members
+---@return number share
+---@return number age
+---@return number ready
+---@return number gather what the line's push readiness multiplied the plan by (Help_FormGatherWeight)
+function AAI_Help.FormationPlan(formation, now, gun)
+	local P = AAI_Personality
+	local n = formation.count or 0
+	local share = n > 0 and min(1.0, (formation.inpos or 0) / n) or 0.0
+	local age = max(0.0, now - (formation.opened or now))
+	local det = formation.detachment and AAI_Tasking.ByFormation(formation) or nil
+	local state, ready = "line", formation.ready or 0.0
+	if det and det.state == "moving" then
+		state, share, ready = "moving", 1.0, 1.0
+	elseif formation.rally then
+		local w = det and det.want
+		local size = w and ((w.line or 0) + (w.sup or 0) + (w.at or 0) + (w.armor or 0) + (w.vehicles or 0)) or 0
+		ready = size > 0 and min(1.0, n / size) or 1.0
+		if det and det.state == "forming" then
+			local timeout = det.kind == "vehicle" and P.Tasking_VehicleRallyTimeout or P.Tasking_RallyTimeout
+			ready = max(ready, min(1.0, age / max(eps, timeout)))
+			state = "rally"
+		else
+			state = "hold"
+		end
+	end
+	local plan = P.Help_FormPlan * max(0, n - 1) ^ P.Help_FormSizePow * sqrt(share)
+		* age / (age + max(eps, P.Help_FormTimeHalf))
+		* (P.Help_FormReadyFloor + (1.0 - P.Help_FormReadyFloor) * min(1.0, max(0.0, ready)))
+		* (gun and 1.0 or 1.0 - AAI_Help.Opening(now))
+		* (formation.team and AAI_Tasking.ReadinessMult(AAI_Tasking.ReadinessLast(formation.team), now) or 1.0)
+	-- The line's own push reading, not the rally's fill above: what leaving now would cost its push.
+	local gather = 1.0
+	if P.Help_FormGatherWeight > 0.0 then
+		gather = 1.0 + P.Help_FormGatherWeight * min(1.0, max(0.0, formation.ready or 0.0))
+		plan = plan * gather
+	end
+	return state, plan, n, share, age, ready, gather
+end
+
+---What of a member's plan a given fight takes: none for a fight of its own formation (it converges),
+---less the shorter the detour the help adds to its way to its place, and less inside a battle the
+---team's other fights beside it ask for.
+---@param fm AAI_C_Formation
+---@param e AAI_Help_Fight|AAI_Help_Call
+---@param squadID integer
+---@param teamIndex integer
+---@param x number where the member stands
+---@param z number
+---@param sx number the help's spot
+---@param sz number
+---@param call boolean? a held point's call: no fight of its own among the others
+---@return number share of the plan
+---@return number detour metres
+---@return number rest what the other fights beside it ask
+local function help_formFight(fm, e, squadID, teamIndex, x, z, sx, sz, call)
+	local P = AAI_Personality
+	if not call then
+		if fm.members[e.id] ~= nil then return P.Help_FormSameShare, 0.0, 0.0 end
+		if fm.friendFights and fm.friendFights[e.id] and World_GetGameTime() < (fm.friendUntil or 0.0) then
+			return P.Help_FormSameShare, 0.0, 0.0
+		end
+	end
+	local cp = fm.coverPos and fm.coverPos[squadID]
+	local px, pz = x, z
+	if cp then px, pz = cp.x, cp.z elseif fm.x then px, pz = fm.x, fm.z end
+	local toSpot = sqrt((sx - x) ^ 2 + (sz - z) ^ 2)
+	local back = sqrt((px - sx) ^ 2 + (pz - sz) ^ 2)
+	local direct = sqrt((px - x) ^ 2 + (pz - z) ^ 2)
+	local detour = max(0.0, toSpot + back - direct)
+	local rest = AAI_Help.FightNear(teamIndex, e.x, e.z)
+	if not call then rest = max(0.0, rest - e.need) end
+	return (1.0 - exp(-detour / max(eps, P.Help_FormDetourScale))) / (1.0 + P.Help_FormBattle * rest), detour, rest
+end
+
+---What a squad gives up to go, and the name of what it is doing: a formation's member by
+---AAI_Help.FormationPlan (its fight's share comes later), anyone else by Help_Plan.
+---@param squadInfo AAI_SquadInfo
+---@param now number
+---@param formation AAI_C_Formation? the one it is a member of, when the caller knows it
+---@return string state
+---@return number plan
+---@return AAI_C_Formation? formation
+function AAI_Help.TaskPlan(squadInfo, now, formation)
+	local P = AAI_Personality
+	local plans = P.Help_Plan
+	local squad = squadInfo.squad
+	local player = Squad_GetPlayerOwner(squad)
+	local team = TEUtils.TeamIndex(player)
+	local fm = formation or help_formationOf(team, squadInfo.squadID)
+	-- The opening's commitment: what is near a fight goes to it, whatever it was walking to. Not a
+	-- team weapon: a machine gun walked off its ground to every fight it heard.
+	local gun = squadInfo.ucSetting ~= nil
+	if fm then
+		local state, plan = AAI_Help.FormationPlan(fm, now, gun)
+		return state, plan, fm
+	end
+	local keep = gun and 1.0 or 1.0 - AAI_Help.Opening(now)
+	local task = squadInfo.task
+	if not task then return "free", plans.free * keep end
+	-- Sent out to a flank: the fights gather in the middle, and every squad they pull in from the
+	-- edge leaves it. Whatever it is doing out there is worth that much more -- and more again on, or
+	-- just after, ground a sortie went for.
+	local out = P.Help_PlanFlank * AAI_C.PointLateral(task) + AAI_Tasking.GroundPlan(squadInfo, now)
+	-- A victory point as the ticket race makes it matter (AAI_Tasking.VPPressure): squads walking to one, holding
+	-- or guarding it were the ones fights elsewhere pulled off it most.
+	if task.isVP then out = out + P.Help_PlanVP * AAI_Tasking.VPPressure(team) end
+	if AAI_C.IsSquadCapturing(squad) then
+		-- The point it is taking: its task's, or the one a fight gave it (AAI_C.FightCapturePoint), whatever its task is.
+		local mp = task.capturerSquadsIDs and task.capturerSquadsIDs[team] == squadInfo.squadID and task
+			or AAI_C.FightCapturePoint(squadInfo) or task
+		local progress = Entity_IsStrategicPoint(mp.entity) and Player_GetStrategicPointCaptureProgress(player, mp.entity) or 0.0
+		return "capture", plans.capture + P.Help_PlanCaptureProgress * max(0.0, progress) + out
+	end
+	-- Classic's rule: the squad that holds a point's capture is not taken off it, walking there or not.
+	if P.Help_SpareCapturer and task.capturerSquadsIDs and task.capturerSquadsIDs[team] == squadInfo.squadID then
+		return "capture", plans.capture + out
+	end
+	local ours = not World_OwnsEntity(task.entity) and TEUtils.TeamIndex(Entity_GetPlayerOwner(task.entity)) == team
+	if ours and now < (squadInfo.holdUntil or 0.0) then return "held", (plans.held + out) * keep end
+	-- Sent to a point of ours an attack is expected on: guarding it is holding it.
+	local need = ours and task.defNeed and task.defNeed[team] or 0.0
+	if need > 0.0 then return "guard", (plans.held + out) * keep end
+	if QueuedMovement_SquadIDHasWaypoints(squadInfo.squadID) or Squad_HasDestination(squad) then
+		-- A walk out to fuel the team does not hold is worth what the point is to its economy.
+		return "walk", (plans.walk + P.Help_PlanFuel * AAI_C.TaskFuel(squadInfo, team) + out) * keep
+	end
+	return "free", (plans.free + out) * keep
+end
+
+---Why a squad cannot go and help, or nil when it can.
+---@param squadInfo AAI_SquadInfo
+---@param now number
+---@return string?
+local function help_refuse(squadInfo, now)
+	local P = AAI_Personality
+	local squad = squadInfo.squad
+	if TEUtils.IsSquadVehicle(squad) then return "vehicle" end
+	if squadInfo.ucSetting and AAI_C.GunClass(squad) ~= "hmg" then return "teamweapon" end
+	if P.Help_GunHolding and squadInfo.ucSetting and AAI_C.TeamWeaponHolding(squad) then return "holding" end
+	if squadInfo.homeTrip then return "home" end
+	-- On its way through a point it defends (Capture_DefendThrough): released into the fight once through.
+	if P.Capture_DefendThrough > 0.0 and AAI_C.Defending(squadInfo) then return "defend" end
+	if AAI_C.IsEngineer(squadInfo)
+			and not (P.Help_EngineerHelps and squadInfo.lockStatus ~= AAI_LockStatus.EngineerControl) then
+		return "engineer"
+	end
+	if squadInfo.breakthrough then return "push" end
+	if Squad_IsInHoldEntity(squad) then return "garrison" end
+	if Squad_IsInHoldSquad(squad) then return "transport" end
+	if squadInfo.activeAction then return "ability" end
+	if squadInfo.entityToPickUp ~= 0 then return "pickup" end
+	if Squad_IsConstructing(squad) then return "building" end
+	if P.Formation_ExcludedUnits[squadInfo.bpName] then return "excluded" end
+	if Squad_IsUnderAttack(squad, P.InCombatDuration) or Squad_IsAttacking(squad, P.InCombatDuration) then
+		return "combat"
+	end
+	local contact = squadInfo.nearbyInCombatTime or 0.0
+	if contact > eps and now - contact < P.NearbyInCombatMaxIdleTime then return "contact" end
+	return nil
+end
+
+---A fight a squad could go to: not its own, not leaving, not the one it last helped, in reach --
+---Help_Reach, or Help_ReachFar for a person's fight or a machine gun moving up, which exist to go further --
+---or, for a member of a line at a rally, anywhere in that line's lane (AAI_Tasking.LineLane), within Cover_LaneWidth of it.
+---@param e AAI_Help_Fight
+---@param squadInfo AAI_SquadInfo
+---@param pos Position
+---@param lane table? { x, z, ux, uz, len }
+---@return boolean
+local function help_candidate(e, squadInfo, pos, lane)
+	if e.id == squadInfo.squadID or e.leave <= 0.0 then return false end
+	if e.id == squadInfo.helpLast and e.since == squadInfo.helpLastSince then return false end
+	local P = AAI_Personality
+	local reach = (e.hum or squadInfo.ucSetting) and P.Help_ReachFar or P.Help_Reach
+	local dx, dz = e.x - pos.x, e.z - pos.z
+	if dx * dx + dz * dz <= reach * reach then return true end
+	if not lane then return false end
+	dx, dz = e.x - lane.x, e.z - lane.z
+	local along = dx * lane.ux + dz * lane.uz
+	return along >= 0.0 and along <= lane.len and math.abs(dx * lane.uz - dz * lane.ux) <= P.Cover_LaneWidth
+end
+
+-- AAI_Help.Consider's scratch: the lane of a line at a rally that the squad stands in.
+local help_lane = { x = 0.0, z = 0.0, ux = 0.0, uz = 0.0, len = 0.0 }
+
+---A held point's call a squad could answer: asking something, not the call it last answered, not the
+---point the squad is already on, within Help_ReachFar; never a team weapon's.
+---@param c AAI_Help_Call
+---@param squadInfo AAI_SquadInfo
+---@param pos Position
+---@return boolean
+local function help_callCandidate(c, squadInfo, pos)
+	if c.need <= 0.0 or squadInfo.ucSetting then return false end
+	if c.id == squadInfo.helpLast and c.since == squadInfo.helpLastSince then return false end
+	local task = squadInfo.task
+	if task and task.entityID == c.e then return false end
+	local reach = AAI_Personality.Help_ReachFar
+	local dx, dz = c.x - pos.x, c.z - pos.z
+	return dx * dx + dz * dz <= reach * reach
+end
+
+---Metres a spot stands nearer the line between the HQs than the squad (AAI_C.LateralOffset), for the recorder.
+---@param x number
+---@param z number
+---@param sx number
+---@param sz number
+---@return number
+local function help_inward(x, z, sx, sz)
+	return math.abs(AAI_C.LateralOffset(x, z)) - math.abs(AAI_C.LateralOffset(sx, sz))
+end
+
+---Walks a helper to its spot beside the friend, snapped to cover facing the friend's foe: an
+---attack-move, so retreat and combat control run on it as on any squad.
+---@param squadInfo AAI_SquadInfo
+---@param e AAI_Help_Fight
+---@param sx number
+---@param sz number
+---@param fx number?
+---@param fz number?
+---@param walk number seconds
+---@param now number
+local function help_walk(squadInfo, e, sx, sz, fx, fz, walk, now)
+	local P = AAI_Personality
+	local squad = squadInfo.squad
+	local pos = Squad_GetPosition(squad)
+	local facing = fx and World_Pos(fx, pos.y, fz) or nil
+	local spot = World_GetNearestInteractablePoint(World_Pos(sx, pos.y, sz))
+	local led = false
+	if squadInfo.ucSetting then
+		-- A gun walks, not attack-moves, into its reach, and deploys there facing the foe; cover that
+		-- cannot see the foe is no place for it.
+		local covered = GetBestCoverPosition(spot, P.MilitaryPoint_CoverSearchRadius, facing, Squad_GetPlayerOwner(squad),
+			squad, AAI_CoverSearchParams_formationWeapon)
+		if covered and (not facing or AAI_C.WeaponHasSightline(covered, facing)) then spot = covered end
+		QueuedMovement_ClearForSquadID(squadInfo.squadID)
+		QueuedMovement_Move(squad, spot, facing, facing and AAI_C.MoveReverse(squad, spot, facing) or false,
+			P.Help_ArriveDist, nil, false)
+		if facing then AAI_C.DeployOnArrival(squad, facing) end
+	else
+		local within = fx and sqrt((sx - fx) ^ 2 + (sz - fz) ^ 2) or nil
+		local covered, _, coverLed = AAI_C.StandCover(squad, spot, facing, P.MilitaryPoint_CoverSearchRadius,
+			P.CoverMap_HelpLead, within)
+		spot, led = covered, coverLed
+		QueuedMovement_ClearForSquadID(squadInfo.squadID)
+		QueuedMovement_Move(squad, spot, facing, false, P.Help_ArriveDist, nil, true)
+	end
+	squadInfo.helpState = "walk"
+	squadInfo.helpX, squadInfo.helpZ = spot.x, spot.z
+	squadInfo.helpFX, squadInfo.helpFZ = e.x, e.z
+	if fx then squadInfo.helpEX, squadInfo.helpEZ = fx, fz end
+	squadInfo.helpUntil = min((squadInfo.helpT or now) + P.Help_MaxWalk, now + walk + P.Help_WalkSlack)
+	squadInfo.walkInUntil = squadInfo.helpUntil
+	local log = AAI_CombatLog
+	if log then log.mv, log.dst_x, log.dst_z, log.hl_lead = "help", spot.x, spot.z, led and 1 or nil end
+end
+
+---Walks a squad answering a held point's call into the point's capture circle, in its best cover facing
+---the enemy's HQ (AAI_C.CircleStand): one squad there stops the enemy's capture.
+---@param squadInfo AAI_SquadInfo
+---@param c AAI_Help_Call
+---@param walk number seconds
+---@param now number
+local function help_callWalk(squadInfo, c, walk, now)
+	local P = AAI_Personality
+	local squad = squadInfo.squad
+	local player = Squad_GetPlayerOwner(squad)
+	local enemy = AAI_FirstPlayers[TEUtils.EnemyTeamIndex(TEUtils.TeamIndex(player))]
+	local facing = enemy and AAI_D_Var.HQPositions[World_GetPlayerIndex(enemy)] or nil
+	local mp = nil
+	for i = 1, #AAI_C_MilitaryPoints do
+		if AAI_C_MilitaryPoints[i].entityID == c.e then
+			mp = AAI_C_MilitaryPoints[i]
+			break
+		end
+	end
+	local spot
+	if mp then
+		spot = AAI_C.CircleStand(mp, Entity_GetPosition(mp.entity), player, squad, facing)
+	else
+		spot = World_GetNearestInteractablePoint(World_Pos(c.x, Squad_GetPosition(squad).y, c.z))
+	end
+	QueuedMovement_ClearForSquadID(squadInfo.squadID)
+	QueuedMovement_Move(squad, spot, facing, false, P.Capture_InsideMargin, nil, true)
+	squadInfo.helpState = "walk"
+	squadInfo.helpX, squadInfo.helpZ = spot.x, spot.z
+	squadInfo.helpFX, squadInfo.helpFZ = c.x, c.z
+	squadInfo.helpUntil = min((squadInfo.helpT or now) + P.Help_MaxWalk, now + walk + P.Help_WalkSlack)
+	squadInfo.walkInUntil = squadInfo.helpUntil
+	local log = AAI_CombatLog
+	if log then log.mv, log.dst_x, log.dst_z = "help", spot.x, spot.z end
+end
+
+---Ends a squad's help. A walk given up takes cover where the squad stands, facing the friend's
+---last foe, with combat control's own radius and hold.
+---@param squadInfo AAI_SquadInfo
+---@param e AAI_Help_Fight|AAI_Help_Call|nil
+---@param why string
+---@param cover boolean
+---@param log table? the squad's own record, inside its update
+---@return boolean covered
+local function help_end(squadInfo, e, why, cover, log)
+	if e then
+		e.helpers = max(0, (e.helpers or 0) - 1)
+		if squadInfo.helpState == "hold" then e.holding = max(0, (e.holding or 0) - 1) end
+		if e.call then
+			---@cast e AAI_Help_Call
+			e.need = help_callNeed(e)
+		else
+			---@cast e AAI_Help_Fight
+			if cover then e.canc = (e.canc or 0) + 1 end
+			e.need = AAI_Help.Need(e)
+		end
+	end
+	local ex, ez = squadInfo.helpEX, squadInfo.helpEZ
+	squadInfo.helpLast, squadInfo.helpLastSince = squadInfo.helpID, squadInfo.helpSince
+	squadInfo.helpState, squadInfo.helpID, squadInfo.helpSince, squadInfo.helpUntil, squadInfo.helpT = nil, nil, nil, nil, nil
+	squadInfo.helpX, squadInfo.helpZ, squadInfo.helpFX, squadInfo.helpFZ = nil, nil, nil, nil
+	squadInfo.helpEX, squadInfo.helpEZ = nil, nil
+	squadInfo.walkInUntil = 0.0
+	if log then log.hl_end = why end
+	if not cover then return false end
+	QueuedMovement_ClearForSquadID(squadInfo.squadID)
+	local pos = Squad_GetPosition(squadInfo.squad)
+	local facing, dist = nil, huge
+	if ex then
+		facing = World_Pos(ex, pos.y, ez)
+		dist = World_DistancePointToPoint(pos, facing)
+	end
+	if squadInfo.ucSetting then
+		-- A gun gives its walk up by deploying where it stands, facing the foe.
+		if log then log.dec = "help_deploy" end
+		if facing then AAI_C.DeployFacing(squadInfo, squadInfo.squad, Squad_GetPlayerOwner(squadInfo.squad), facing) end
+		return true
+	end
+	if log then log.dec = "help_cover" end
+	AAI_C.TakeCover(squadInfo, facing, AAI_C.CoverRadius(dist), nil, nil, AAI_CoverSearchParams_hold)
+	return true
+end
+
+---Ends a squad's help from outside the help round, with no order of its own: unit control taking a gun's walk
+---over when contact catches it (the walk is not carried again once that ends).
+---@param squadInfo AAI_SquadInfo
+---@param why string the recorder's hl_end
+function AAI_Help.End(squadInfo, why)
+	if not help_var or not squadInfo.helpState then return end
+	local team = TEUtils.TeamIndex(Squad_GetPlayerOwner(squadInfo.squad))
+	local e
+	if (squadInfo.helpID or 0) < 0 then
+		e = help_callOf(team, squadInfo.helpID)
+	else
+		e = AAI_Help.Entry(team, squadInfo.helpID)
+		if e and e.since ~= squadInfo.helpSince then e = nil end
+	end
+	local log = AAI_CombatLog
+	help_end(squadInfo, e, why, false, log and log.sq == squadInfo.squadID and log or nil)
+end
+
+---Lists a squad among the team's helpers, once.
+---@param team integer
+---@param squadID integer
+local function help_listHelper(team, squadID)
+	local ids = help_helpers(team)
+	for i = 1, #ids do
+		if ids[i] == squadID then return end
+	end
+	ids[#ids + 1] = squadID
+end
+
+---A squad out of combat weighs the fights in Help_Reach and goes to the one worth the most over what
+---it would give up: Help_GoBar plus its plan (AAI_Help.TaskPlan, and for a formation's member the
+---fight's share of it). No draw -- it goes at this update or not at all.
+---@param squadInfo AAI_SquadInfo
+---@param now number
+---@param formation AAI_C_Formation? the one it is a member of, when the caller knows it
+---@param record table|false|nil where the reading goes: nil the squad's own row, false nowhere
+---@return boolean went
+---@return number cost
+function AAI_Help.Consider(squadInfo, now, formation, record)
+	if not help_var then AAI_Help_InitLocals() end
+	if squadInfo.helpState then return false, 0.0 end
+	local P = AAI_Personality
+	local squad = squadInfo.squad
+	local team = TEUtils.TeamIndex(Squad_GetPlayerOwner(squad))
+	local list = help_var.fights[team]
+	-- Held points' calls for defenders (Help_DefendCall), weighed beside the fights.
+	local calls = help_calls(team) or help_none
+	local nCalls = #calls
+	if not list or #list == 0 and nCalls == 0 then return false, 0.0 end
+	local pos = Squad_GetPosition(squad)
+	local lane = nil
+	if formation then
+		local lx, lz, lux, luz, len = AAI_Tasking.LineLane(formation)
+		if lx and lz and lux and luz and len then
+			lane = help_lane
+			lane.x, lane.z, lane.ux, lane.uz, lane.len = lx, lz, lux, luz, len
+		end
+	end
+	local n, nc = 0, 0
+	for i = 1, #list do
+		if help_candidate(list[i], squadInfo, pos, lane) then n = n + 1 end
+	end
+	for i = 1, nCalls do
+		if help_callCandidate(calls[i], squadInfo, pos) then nc = nc + 1 end
+	end
+	if n + nc == 0 then return false, 0.0 end
+	local log = record
+	if log == nil then log = AAI_CombatLog elseif log == false then log = nil end
+	if log then
+		log.hl_n = n
+		if nc > 0 then log.hl_nc = nc end
+	end
+	local no = help_refuse(squadInfo, now)
+	if no then
+		if log then log.hl_no = no end
+		return false, P.Help_ConsiderCost
+	end
+	local state, plan, fm = AAI_Help.TaskPlan(squadInfo, now, formation)
+	local speed, hp = AAI_POI.SquadSpeed(squad), Squad_GetHealthPercentage(squad, true)
+	-- A losing ticket race (AAI_Director.RaceLean): a fight away from the player's main effort keeps
+	-- 1 - Help_RaceAway x the lean x how far it lies from it of its worth.
+	local raceAway = AAI_Director.On() and P.Help_RaceAway * AAI_Director.RaceLean(team) or 0.0
+	local helpPlayer = World_GetPlayerIndex(Squad_GetPlayerOwner(squad))
+	-- A machine gun weighs only the fights it cannot already reach from where it stands.
+	local range = squadInfo.ucSetting and help_gunRange(squad) or nil
+	local best, gain, value, walk, fs, arc, sx, sz, fx, fz, bestPlan, detour, rest
+	local taskPos = squadInfo.task and squadInfo.task.entity and Entity_GetPosition(squadInfo.task.entity) or nil
+	-- Fights whose side spot, or the walk to it, lies in the reach of a vehicle or a gun it backed out of.
+	local cut, fireCut = 0, 0
+	for i = 1, #list do
+		local e = list[i]
+		if help_candidate(e, squadInfo, pos, lane) then
+			local v, w, s, a, x, z, ex, ez
+			if range then
+				v, w, s, a, x, z, ex, ez = AAI_Help.GunValue(e, team, pos.x, pos.z, speed, hp, range, now)
+			else
+				v, w, s, a, x, z, ex, ez = AAI_Help.Value(e, team, pos.x, pos.z, speed, hp)
+			end
+			if v and AAI_Backoff.Remembers(squadInfo) then
+				local k = AAI_Backoff.KeepWalk(squadInfo, pos.x, pos.z, x, z)
+				if k < 1.0 then
+					v = v * k
+					cut = cut + 1
+				end
+			end
+			if v and v > 0.0 then
+				local k = AAI_C.WalkFireKeep(squadInfo, pos.x, pos.z, x, z)
+				if k < 1.0 then
+					v = v * k
+					fireCut = fireCut + 1
+				end
+			end
+			if v and raceAway > 0.0 then
+				v = v * max(0.0, 1.0 - raceAway * (1.0 - AAI_Director.EffortAt(helpPlayer, e.x, e.z)))
+			end
+			if v then
+				local p, d, r = plan, nil, nil
+				-- A fight at the point the squad is taking or holding is that point's fight: losing it
+				-- loses the point anyway, so the plan it would give up is worth that much less.
+				local near = P.Help_TaskFightShare
+				if near > 0.0 and taskPos and (state == "capture" or state == "held" or state == "guard") then
+					local d0 = sqrt((e.x - taskPos.x) ^ 2 + (e.z - taskPos.z) ^ 2)
+					p = p * (1.0 - near * max(0.0, 1.0 - d0 / P.Help_TaskFightRadius))
+				end
+				if fm then
+					local k
+					k, d, r = help_formFight(fm, e, squadInfo.squadID, team, pos.x, pos.z, x, z)
+					p = plan * k
+				end
+				local g = v - (P.Help_GoBar + p)
+				if not best or g > gain then
+					best, gain, value, walk, fs, arc, sx, sz, fx, fz = e, g, v, w, s, a, x, z, ex, ez
+					bestPlan, detour, rest = p, d, r
+				end
+			end
+		end
+	end
+	local call, cGain, cValue, cWalk, cRace, cArc, cPlan, cDetour, cRest
+	for i = 1, nc > 0 and nCalls or 0 do
+		local c = calls[i]
+		if help_callCandidate(c, squadInfo, pos) then
+			local v, w, race, a = AAI_Help.CallValue(c, team, pos.x, pos.z, speed, hp)
+			if AAI_Backoff.Remembers(squadInfo) then
+				local k = AAI_Backoff.KeepWalk(squadInfo, pos.x, pos.z, c.x, c.z)
+				if k < 1.0 then
+					v = v * k
+					cut = cut + 1
+				end
+			end
+			if v > 0.0 then
+				local k = AAI_C.WalkFireKeep(squadInfo, pos.x, pos.z, c.x, c.z)
+				if k < 1.0 then
+					v = v * k
+					fireCut = fireCut + 1
+				end
+			end
+			if raceAway > 0.0 then
+				v = v * max(0.0, 1.0 - raceAway * (1.0 - AAI_Director.EffortAt(helpPlayer, c.x, c.z)))
+			end
+			local p, d, r = plan, nil, nil
+			local near = P.Help_TaskFightShare
+			if near > 0.0 and taskPos and (state == "capture" or state == "held" or state == "guard") then
+				local d0 = sqrt((c.x - taskPos.x) ^ 2 + (c.z - taskPos.z) ^ 2)
+				p = p * (1.0 - near * max(0.0, 1.0 - d0 / P.Help_TaskFightRadius))
+			end
+			if fm then
+				local k
+				k, d, r = help_formFight(fm, c, squadInfo.squadID, team, pos.x, pos.z, c.x, c.z, true)
+				p = plan * k
+			end
+			local g = v - (P.Help_GoBar + p)
+			if not call or g > cGain then
+				call, cGain, cValue, cWalk, cRace, cArc, cPlan, cDetour, cRest = c, g, v, w, race, a, p, d, r
+			end
+		end
+	end
+	local cost = P.Help_ConsiderCost + P.Help_ConsiderFightCost * (n + nc)
+	if log and AAI_Backoff.Remembers(squadInfo) then log.hl_bo = cut end
+	if log and fireCut > 0 then log.hl_fire = fireCut end
+	if call and (not best or cGain > gain) then
+		if log then
+			log.hl_st, log.hl_pl, log.hl_thr, log.hl_g, log.hl_v = state, cPlan, P.Help_GoBar + cPlan, cGain, cValue
+			log.hl_fr, log.hl_k, log.hl_mu = call.id, "d", call.helpers
+			log.hl_w, log.hl_fs, log.hl_arr, log.hl_arc = cWalk, cRace, exp(-cWalk / cRace), cArc
+			log.hl_in, log.hl_lat = help_inward(pos.x, pos.z, call.x, call.z), AAI_C.LateralShare(pos.x, pos.z)
+			log.hl_dn, log.hl_dw, log.hl_dwant = call.dneed, call.worth, call.want
+			if fm then
+				local _, whole, members, share, age, ready, gather = AAI_Help.FormationPlan(fm, now)
+				log.hl_fm, log.hl_fn, log.hl_fpl, log.hl_fsh, log.hl_fage, log.hl_frd = fm.id, members, whole, share, age, ready
+				if gather ~= 1.0 then log.hl_fgw = gather end
+				log.hl_fdt, log.hl_fbt = cDetour, cRest
+			end
+		end
+		if cGain <= 0.0 then return false, cost end
+		if squadInfo.task then AAI_MilitaryPoint_TaskAway(squadInfo.task, squadInfo, "help") end
+		squadInfo.holdUntil = nil
+		squadInfo.helpID, squadInfo.helpSince, squadInfo.helpT = call.id, call.since, now
+		help_callWalk(squadInfo, call, cWalk, now)
+		call.helpers = (call.helpers or 0) + 1
+		call.sent = (call.sent or 0) + 1
+		call.need = help_callNeed(call)
+		help_listHelper(team, squadInfo.squadID)
+		if log then log.hl_go, log.hl_state = 1, "walk" end
+		return true, cost + P.MilitaryPoint_MoveToTaskCost
+	end
+	if not best then
+		if log then log.hl_no = "reach" end
+		return false, cost
+	end
+	if log then
+		log.hl_st, log.hl_pl, log.hl_thr, log.hl_g, log.hl_v = state, bestPlan, P.Help_GoBar + bestPlan, gain, value
+		log.hl_fr, log.hl_k = best.id, AAI_Help.KindCode(best)
+		log.hl_x, log.hl_hp, log.hl_al, log.hl_mu = help_even(best), best.hp, best.alone and 1 or 0, best.helpers
+		log.hl_w, log.hl_fs, log.hl_arr, log.hl_arc = walk, fs, exp(-walk / fs), arc
+		log.hl_in, log.hl_lat = help_inward(pos.x, pos.z, sx, sz), AAI_C.LateralShare(pos.x, pos.z)
+		if range then log.hl_bage = now - (best.battle or best.since) end
+		if fm then
+			local _, whole, members, share, age, ready, gather = AAI_Help.FormationPlan(fm, now)
+			log.hl_fm, log.hl_fn, log.hl_fpl, log.hl_fsh, log.hl_fage, log.hl_frd = fm.id, members, whole, share, age, ready
+			if gather ~= 1.0 then log.hl_fgw = gather end
+			log.hl_fdt, log.hl_fbt = detour, rest
+		end
+	end
+	if gain <= 0.0 then return false, cost end
+
+	if squadInfo.task then AAI_MilitaryPoint_TaskAway(squadInfo.task, squadInfo, "help") end
+	squadInfo.holdUntil = nil
+	squadInfo.helpID, squadInfo.helpSince, squadInfo.helpT = best.id, best.since, now
+	help_walk(squadInfo, best, sx, sz, fx, fz, walk, now)
+	best.helpers = (best.helpers or 0) + 1
+	best.sent = (best.sent or 0) + 1
+	best.need = AAI_Help.Need(best)
+	help_listHelper(team, squadInfo.squadID)
+	if log then log.hl_go, log.hl_state = 1, "walk" end
+	return true, cost + P.MilitaryPoint_MoveToTaskCost
+end
+
+-- What the formation pass's looks cost, until aai_c_formationTick takes it (AAI_Help.TakeCost).
+local help_owed = 0.0
+
+---A formation's member at its placement, after the line's own contact test: true when it is not the
+---line's to place -- helping already, or sent to a fight now at what leaving costs it. A send is
+---recorded as a `form` row `help`, a member that weighed a fight and stayed as `helpno`.
+---@param formation AAI_C_Formation
+---@param squadInfo AAI_SquadInfo
+---@param now number
+---@return boolean released
+function AAI_Help.FormationMember(formation, squadInfo, now)
+	if squadInfo.helpState then return true end
+	local rec = AAI_CombatLog and {} or false
+	local went, cost = AAI_Help.Consider(squadInfo, now, formation, rec)
+	help_owed = help_owed + cost
+	if rec and rec.hl_g then
+		AAI_CombatLog_Formation(formation.team, went and "help" or "helpno", formation, nil, nil, nil, rec.hl_fn,
+			"sq", squadInfo.squadID, "fr", rec.hl_fr, "k", rec.hl_k, "st", rec.hl_st, "pl", rec.hl_pl,
+			"fpl", rec.hl_fpl, "v", rec.hl_v, "g", rec.hl_g, "w", rec.hl_w, "sh", rec.hl_fsh, "age", rec.hl_fage,
+			"rd", rec.hl_frd, "dt", rec.hl_fdt, "bt", rec.hl_fbt, "fgw", rec.hl_fgw)
+	end
+	return went
+end
+
+---The cost of the formation pass's looks since the last call.
+---@return number
+function AAI_Help.TakeCost()
+	local c = help_owed
+	help_owed = 0.0
+	return c
+end
+
+---A squad answering a held point's call: on arrival it holds while the call lasts, at most Help_HoldMax; a
+---walk whose order died is walked again; a call closed, a hold run out or a walk lapsed ends it where it
+---stands, back to its own life.
+---@param squadInfo AAI_SquadInfo
+---@param now number
+---@param team integer
+---@param log table?
+---@return boolean busy
+---@return number cost
+local function help_ownCall(squadInfo, now, team, log)
+	local P = AAI_Personality
+	local squad = squadInfo.squad
+	local cost = P.Help_ConsiderCost
+	local c = help_callOf(team, squadInfo.helpID)
+	if c and c.since ~= squadInfo.helpSince then c = nil end
+	local state = squadInfo.helpState
+	if not c then
+		help_end(squadInfo, nil, state == "hold" and "hold_end" or "cancel_closed", false, log)
+		return false, cost
+	end
+	if state ~= "walk" then
+		if now > (squadInfo.helpUntil or 0.0) then
+			help_end(squadInfo, c, "hold_end", false, log)
+			return false, cost
+		end
+		return true, cost
+	end
+	local pos = Squad_GetPosition(squad)
+	if (pos.x - squadInfo.helpX) ^ 2 + (pos.z - squadInfo.helpZ) ^ 2 <= P.Help_ArriveDist * P.Help_ArriveDist
+			or Squad_IsInHoldEntity(squad) then
+		squadInfo.helpState, squadInfo.helpUntil, squadInfo.walkInUntil = "hold", now + P.Help_HoldMax, 0.0
+		c.holding = (c.holding or 0) + 1
+		c.arr = (c.arr or 0) + 1
+		c.need = help_callNeed(c)
+		if log then log.hl_end, log.hl_state = "arrived", "hold" end
+		return true, cost
+	end
+	if now > (squadInfo.helpUntil or 0.0) then
+		help_end(squadInfo, c, "lapsed", false, log)
+		return false, cost
+	end
+	if QueuedMovement_SquadIDHasWaypoints(squadInfo.squadID) or Squad_HasDestination(squad) then return true, cost end
+	help_callWalk(squadInfo, c, help_walkSeconds(pos.x, pos.z, c.x, c.z, AAI_POI.SquadSpeed(squad)), now)
+	if log then log.hl_re, log.hl_state = 1, "walk" end
+	return true, cost + P.MilitaryPoint_MoveToTaskCost
+end
+
+---A helper's own update, ahead of everything else out of combat: on arrival it holds while the
+---fight lasts, a walk its friend no longer needs is given up into cover, and it follows a friend
+---that moves Help_RetargetDist or a walk whose order died.
+---@param squadInfo AAI_SquadInfo
+---@param now number
+---@return boolean busy the update ends here
+---@return number cost
+function AAI_Help.Own(squadInfo, now)
+	if not help_var then AAI_Help_InitLocals() end
+	local P = AAI_Personality
+	local log = AAI_CombatLog
+	local squad = squadInfo.squad
+	local team = TEUtils.TeamIndex(Squad_GetPlayerOwner(squad))
+	if (squadInfo.helpID or 0) < 0 then
+		if log then log.hl_state, log.hl_fr = squadInfo.helpState, squadInfo.helpID end
+		return help_ownCall(squadInfo, now, team, log)
+	end
+	local e = AAI_Help.Entry(team, squadInfo.helpID)
+	if e and e.since ~= squadInfo.helpSince then e = nil end
+	local state = squadInfo.helpState
+	local gun = squadInfo.ucSetting ~= nil
+	local cost = P.Help_ConsiderCost
+	if log then log.hl_state, log.hl_fr = state, squadInfo.helpID end
+	-- Not a gun still walking to a friend who is retreating: that fight is lost, and the gun deploys where it
+	-- is, facing the foe coming on, rather than walking on to the next fight.
+	if gun and (not e or e.leave <= 0.0) and not (e and state == "walk") then
+		-- A gun stays with the battle: its friend gone or leaving, it takes the fight asking most by its
+		-- spot, walking or set up, rather than packing up again.
+		local nb = help_battleEntry(team, squadInfo.helpX, squadInfo.helpZ, squadInfo.squadID)
+		if nb then
+			if e then
+				e.helpers = max(0, (e.helpers or 0) - 1)
+				if state == "hold" then e.holding = max(0, (e.holding or 0) - 1) end
+				e.need = AAI_Help.Need(e)
+			end
+			nb.helpers = (nb.helpers or 0) + 1
+			if state == "hold" then nb.holding = (nb.holding or 0) + 1 end
+			nb.need = AAI_Help.Need(nb)
+			squadInfo.helpID, squadInfo.helpSince, squadInfo.helpFX, squadInfo.helpFZ = nb.id, nb.since, nb.x, nb.z
+			if log then log.hl_bat, log.hl_fr = 1, nb.id end
+			e = nb
+		end
+	end
+	if not e or e.leave <= 0.0 then
+		local why = state == "hold" and "hold_end" or (e and "cancel_retreat" or "cancel_closed")
+		if help_end(squadInfo, e, why, state == "walk", log) then
+			return true, cost + P.CombatUnitControl_CoverSearchCost
+		end
+		return false, cost
+	end
+	local pos = Squad_GetPosition(squad)
+	local moved = (e.x - squadInfo.helpFX) ^ 2 + (e.z - squadInfo.helpFZ) ^ 2 > P.Help_RetargetDist * P.Help_RetargetDist
+	if state == "walk" then
+		if (pos.x - squadInfo.helpX) ^ 2 + (pos.z - squadInfo.helpZ) ^ 2 <= P.Help_ArriveDist * P.Help_ArriveDist
+				or Squad_IsInHoldEntity(squad) then
+			squadInfo.helpState, squadInfo.helpUntil, squadInfo.walkInUntil = "hold", now + P.Help_HoldMax, 0.0
+			e.holding = (e.holding or 0) + 1
+			e.arr = (e.arr or 0) + 1
+			e.need = AAI_Help.Need(e)
+			if log then log.hl_end, log.hl_state = "arrived", "hold" end
+			return true, cost
+		end
+		if now > (squadInfo.helpUntil or 0.0) then
+			help_end(squadInfo, e, "lapsed", true, log)
+			return true, cost + P.CombatUnitControl_CoverSearchCost
+		end
+		if not moved and (QueuedMovement_SquadIDHasWaypoints(squadInfo.squadID) or Squad_HasDestination(squad)) then
+			return true, cost
+		end
+	else
+		-- A gun holds while its battle lasts; infantry for Help_HoldMax.
+		if not gun and now > (squadInfo.helpUntil or 0.0) then
+			help_end(squadInfo, e, "hold_end", false, log)
+			return false, cost
+		end
+		if not moved and not gun and squadInfo.helpEX
+				and not Squad_IsAttacking(squad, P.InCombatDuration) and not Squad_IsUnderAttack(squad, P.InCombatDuration) then
+			-- Holding out of the fight: the foe it was placed against has gone elsewhere, and the friend
+			-- fighting on where it stands would leave it there until the hold ran out.
+			local _, _, fx, fz = help_spot(e, pos.x, pos.z)
+			moved = fx ~= nil and (fx - squadInfo.helpEX) ^ 2 + (fz - squadInfo.helpEZ) ^ 2
+				> P.Help_RetargetDist * P.Help_RetargetDist
+		end
+		if not moved then return true, cost end
+		-- A set-up gun packs up to follow only once the battle's foe has left its reach, and only when
+		-- following is worth the bar and what its own stand holds (AAI_C.GunStand).
+		if gun then
+			local v = AAI_Help.GunValue(e, team, pos.x, pos.z, AAI_POI.SquadSpeed(squad),
+				Squad_GetHealthPercentage(squad, true), help_gunRange(squad), now)
+			local stand = AAI_C.GunStand(squadInfo, team)
+			if log and stand > 0.0 then log.hl_stand = stand end
+			if not v or v <= P.Help_GoBar + P.GunFront_StandWeight * stand then
+				squadInfo.helpFX, squadInfo.helpFZ = e.x, e.z
+				return true, cost
+			end
+		end
+		e.holding = max(0, (e.holding or 0) - 1)
+		e.need = AAI_Help.Need(e)
+		squadInfo.helpT = now
+	end
+	local sx, sz, fx, fz = help_spot(e, pos.x, pos.z)
+	local walk
+	if gun then
+		if fx then sx, sz = help_gunSpot(pos.x, pos.z, sx, sz, fx, fz, P.Help_GunReach * help_gunRange(squad)) end
+		walk = help_walkSeconds(pos.x, pos.z, sx, sz, AAI_POI.SquadSpeed(squad)) + P.Help_GunDeploySeconds
+	else
+		walk = help_walkSeconds(pos.x, pos.z, sx, sz, AAI_POI.SquadSpeed(squad))
+	end
+	help_walk(squadInfo, e, sx, sz, fx, fz, walk, now)
+	if log then log.hl_re, log.hl_state = 1, "walk" end
+	return true, cost + P.MilitaryPoint_MoveToTaskCost
+end
+
+-- A helper under any other lock was taken by something else: a retreat, a pullback, a line.
+local help_keepLock = {
+	[AAI_LockStatus.None] = true, [AAI_LockStatus.CUC] = true,
+	[AAI_LockStatus.UnitAction] = true, [AAI_LockStatus.AvoidDanger] = true,
+	-- A gun's own set-up and firing.
+	[AAI_LockStatus.UnitControl] = true,
+}
+
+---Once a tasking pass, after the list is read: drops the helpers something else took or that
+---died, and counts each fight's helpers and holders again from the helpers themselves.
+---@param teamIndex integer
+---@param now number
+---@return number cost
+function AAI_Help.Tick(teamIndex, now)
+	if not help_var then AAI_Help_InitLocals() end
+	local list = help_var.fights[teamIndex]
+	local ids = help_var.helpers[teamIndex]
+	local calls = help_calls(teamIndex) or help_none
+	local nCalls = #calls
+	for i = 1, #list do
+		local e = list[i]
+		e.helpers, e.holding = 0, 0
+		help_byId[e.id] = e
+	end
+	for i = 1, nCalls do calls[i].helpers, calls[i].holding = 0, 0 end
+	local k = 0
+	for i = 1, #ids do
+		local id = ids[i]
+		local si = AAI_C.GetSquadInfo(id)
+		if si and si.helpState then
+			if not Squad_IsValid(id) or Squad_IsRetreating(si.squad) or not help_keepLock[si.lockStatus] then
+				help_end(si, nil, "taken", false, nil)
+			else
+				k = k + 1
+				ids[k] = id
+				local e = help_byId[si.helpID]
+				if e and e.since == si.helpSince then
+					e.helpers = e.helpers + 1
+					if si.helpState == "hold" then e.holding = e.holding + 1 end
+				elseif nCalls > 0 and (si.helpID or 0) < 0 then
+					local c = help_callOf(teamIndex, si.helpID)
+					if c and c.since == si.helpSince then
+						c.helpers = c.helpers + 1
+						if si.helpState == "hold" then c.holding = c.holding + 1 end
+					end
+				end
+			end
+		end
+	end
+	for i = #ids, k + 1, -1 do ids[i] = nil end
+	for i = 1, #list do
+		local e = list[i]
+		help_byId[e.id] = nil
+		e.need = AAI_Help.Need(e)
+		if e.need > e.needMax then e.needMax = e.need end
+	end
+	for i = 1, nCalls do calls[i].need = help_callNeed(calls[i]) end
+	if AAI_CombatLog and #list > 0 then AAI_CombatLog_HelpList(teamIndex, list, now) end
+	return AAI_Personality.Help_RefreshCost * k
+end
+
+--#endregion
+
+--#region Giving ground onto company
+
+---A squad giving ground bends toward company: the nearest of the team's infantry squads (a person's
+---too) within PullBack_CompanyRadius on the side it is going, not going home or giving ground itself,
+---by PullBack_CompanyWeight of its kind against the way out -- 1 halves the angle. The bend only turns
+---the way out, never back toward the enemy.
+---@param squadInfo AAI_SquadInfo
+---@param pos Position
+---@param dir Position the unit direction it gives ground in
+---@return Position dir
+---@return number? metres to the company it bent toward
+function AAI_Help.CompanyBend(squadInfo, pos, dir)
+	local P = AAI_Personality
+	local w = P.PullBack_CompanyWeight[squadInfo.ucSetting and "teamWeapon" or "infantry"] or 0.0
+	if w <= 0.0 then return dir, nil end
+	local squad = squadInfo.squad
+	local sg = SGroup_CreateIfNotFound("aai_help_company")
+	World_GetSquadsNearPoint(Squad_GetPlayerOwner(squad), sg, pos, P.PullBack_CompanyRadius, OT_Ally)
+	local best, bestD = nil, nil
+	for i = 1, SGroup_CountSpawned(sg) do
+		local o = SGroup_GetSpawnedSquadAt(sg, i)
+		local id = Squad_GetID(o)
+		if id ~= squadInfo.squadID and not TEUtils.IsSquadVehicle(o) and not Squad_HasTeamWeapon(o)
+				and not Squad_IsRetreating(o) then
+			local oi = AAI_C.GetSquadInfo(id)
+			if not (oi and oi.lockStatus == AAI_LockStatus.Pullback) then
+				local op = Squad_GetPosition(o)
+				local dx, dz = op.x - pos.x, op.z - pos.z
+				local d2 = dx * dx + dz * dz
+				if d2 > 1.0 and dx * dir.x + dz * dir.z > 0.0 and (not bestD or d2 < bestD) then
+					best, bestD = op, d2
+				end
+			end
+		end
+	end
+	if not best then return dir, nil end
+	local d = sqrt(bestD)
+	local bx, bz = dir.x + (best.x - pos.x) / d * w, dir.z + (best.z - pos.z) / d * w
+	local bl = sqrt(bx * bx + bz * bz)
+	if bl < eps or (bx * dir.x + bz * dir.z) / bl <= 0.0 then return dir, nil end
+	return V(bx / bl, bz / bl), d
+end
+
+--#endregion
+
+--#region Save restore
+
+---Binds the saved list, building whatever part of it a save does not carry.
+function AAI_Help_InitLocals()
+	if type(AAI_Help_Var) ~= "table" then AAI_Help_Var = {} end
+	local v = AAI_Help_Var
+	if type(v.fights) ~= "table" then v.fights = {} end
+	if type(v.helpers) ~= "table" then v.helpers = {} end
+	if type(v.front) ~= "table" then v.front = {} end
+	if type(v.calls) ~= "table" then v.calls = {} end
+	if type(v.stalls) ~= "table" then v.stalls = {} end
+	for team = 1, 2 do
+		if type(v.fights[team]) ~= "table" then v.fights[team] = {} end
+		if type(v.helpers[team]) ~= "table" then v.helpers[team] = {} end
+		if type(v.front[team]) ~= "table" then v.front[team] = {} end
+		if type(v.calls[team]) ~= "table" then v.calls[team] = {} end
+		if type(v.stalls[team]) ~= "table" then v.stalls[team] = {} end
+	end
+	help_var = v
+end
+
+function AAI_Help_OnInit()
+	AAI_Help_Var = { fights = { {}, {} }, helpers = { {}, {} }, front = { {}, {} }, calls = { {}, {} }, stalls = { {}, {} } }
+	AAI_Help_InitLocals()
+end
+
+-- A save hands this table's functions back without the file-scope locals they closed over, as
+-- with AAI_Flank: the load's own closures are put back.
+local aai_help_freshMethods = {}
+for name, value in pairs(AAI_Help) do
+	if type(value) == "function" then
+		aai_help_freshMethods[name] = value
+	end
+end
+
+function AAI_Help_OnGameRestore()
+	for name, value in pairs(aai_help_freshMethods) do
+		AAI_Help[name] = value
+	end
+	AAI_Help_InitLocals()
+end
+
+Core_RegisterModule("AAI_Help")
+
+--#endregion

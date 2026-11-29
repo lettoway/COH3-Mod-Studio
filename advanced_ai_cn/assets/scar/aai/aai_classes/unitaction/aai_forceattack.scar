@@ -1,0 +1,267 @@
+
+local aai_lockStatus = AAI_LockStatus
+
+local eps = 0.001
+
+---@alias AAI_ForceAttackFilterFunc fun(self: AAI_ForceAttack, unitInfo: AAI_UnitInfo, params?: table): Position | Squad | Entity | nil, number?
+---@alias ForceAttack_ValidateFunc fun(self: AAI_ForceAttack, unitInfo: AAI_UnitInfo): boolean
+
+---@class AAI_ForceAttack : AAI_UnitAction
+---@field lock boolean
+---@field targetFilter AAI_ForceAttackFilterFunc
+---@field targetParams? table
+---@field requirement? AAI_UnitAction_Requirement
+---@field requirementParams? table
+---@field endTime? number
+---@field origDestination? Position
+---@field target? EntityID | SquadID | Position
+---@field targetType? ScarType
+---@field validate? ForceAttack_ValidateFunc
+---@field logName? string the picker, as the recording names it (`fatk act=`)
+---@field stationary? boolean fire from where it stands, never walking to the target (SCMD_StationaryAttack)
+---@field stopAfter? boolean stopped once its order runs out, so the gun goes back to its own fire
+---@field issueOnce? boolean given once, not again every update: a gun given its order again starts its aim over
+---@field fireKey? string the danger-list entry a fire-mission order shells in fog (aai_fire.scar)
+---@field fireVehID? SquadID the vehicle a fire-mission ground order shoots past, held while it stays (aai_fire.scar)
+---@field fireVehX? number where that vehicle stood
+---@field fireVehZ? number
+---@field volleyTid? SquadID the squad a last-ditch volley fires after (aai_volley.scar): it ends once that one is seen
+---@field volleyHold? table what the volley's hold may cost its unit before it ends: { w, hp0, perHp }
+AAI_ForceAttack = {
+	__skipsave = true,
+	__index = AAI_UnitAction,
+
+	type = AAI_UnitActionType_ForceAttack,
+
+	lock = true,
+	reissueOrders = false,
+}
+setmetatable(AAI_ForceAttack, AAI_ForceAttack)
+
+---@param targetFilter AAI_ForceAttackFilterFunc
+---@param targetParams? table
+---@param requirement? AAI_UnitAction_Requirement
+---@param requirementParams? table
+---@param validate? ForceAttack_ValidateFunc
+---@param o? AAI_ForceAttack
+---@return AAI_ForceAttack
+function AAI_ForceAttack:newDefault(targetFilter, targetParams, requirement, requirementParams, validate, o)
+	o = o or {}
+	o.targetFilter = targetFilter
+	o.targetParams = targetParams
+	o.requirement = requirement
+	o.requirementParams = requirementParams
+	o.validate = validate
+
+	o.__index = self
+	setmetatable(o, o)
+	return o
+end
+
+---@param weight integer
+---@param o? AAI_ForceAttack
+---@return AAI_ForceAttack
+function AAI_ForceAttack:newWeighted(weight, o)
+	o = AAI_UnitAction:new(o) --[[@as AAI_ForceAttack]]
+	o.weight = weight
+	o.__index = self
+	setmetatable(o, o)
+	return o
+end
+
+---@param target Entity | Squad | Position
+---@param duration? number
+---@param o? AAI_ForceAttack
+---@return AAI_ForceAttack
+function AAI_ForceAttack:newActive(target, duration, o)
+	o = o or {}
+
+	if duration and duration > eps then
+		o.endTime = World_GetGameTime() + duration
+	end
+	local targetType = scartype(target)
+	o.targetType = targetType
+	if targetType == ST_SQUAD then
+		---@cast target Squad
+		o.target = Squad_GetID(target)
+	elseif targetType == ST_ENTITY then
+		---@cast target Entity
+		o.target = Entity_GetID(target)
+	elseif targetType == ST_SCARPOS then
+		---@cast target Position
+		o.target = target
+	end
+
+	o.__index = self
+	setmetatable(o, o)
+	return o
+end
+
+---@param unitInfo AAI_UnitInfo
+---@param taskAway? boolean
+---@return boolean
+function AAI_ForceAttack:Do(unitInfo, taskAway)
+	local target, duration = self:targetFilter(unitInfo, self.targetParams)
+	if target then
+		if AAI_CombatLog then AAI_CombatLog_ForceAttack(unitInfo.unit, self.logName or "?", target, true) end
+		local instance = self:newActive(target, duration)
+
+		-- Where the squad was going, read before the lock below can stop it. On the instance: the
+		-- template is shared, and two squads attacking in one tick were both sent back to the
+		-- second one's destination.
+		instance.origDestination = nil
+		if unitInfo.type == ST_SQUAD then
+			local squad = unitInfo.unit--[[@as Squad]]
+			if Squad_HasDestination(squad) then
+				instance.origDestination = Squad_GetDestination(squad)
+			end
+		end
+
+		if not duration or duration > eps then
+			if instance.lock then
+				unitInfo:Lock(aai_lockStatus.UnitAction, taskAway)
+			end
+			unitInfo.activeAction = instance
+		end
+
+		instance:IssueAttackOrder(unitInfo)
+
+		if unitInfo.type == ST_SQUAD and duration and duration < eps then
+			instance.reissueOrders = true
+			TERule_Tick(function()
+				instance:Deactivate(unitInfo, true)
+			end)
+		end
+
+		return AAI_UnitAction.Do(instance, unitInfo, taskAway)
+	end
+	return false
+end
+
+function AAI_ForceAttack:Deactivate(unitInfo, finished)
+	-- Only an order that ran out: one cut short by another lock leaves its squad to whatever took it.
+	if self.stopAfter and finished and unitInfo.type == ST_SQUAD and Squad_IsValid(unitInfo.id--[[@as SquadID]]) then
+		local squad = Squad_FromID(unitInfo.id--[[@as SquadID]])
+		if not Squad_IsRetreating(squad) then
+			local sg = SGroup_CreateIfNotFound("aai_forceattack_stop")
+			SGroup_Single(sg, squad)
+			LocalCommand_Squad(Squad_GetPlayerOwner(squad), sg, SCMD_Stop, false)
+		end
+	end
+	if self.reissueOrders then
+		local squadID = unitInfo.id--[[@as SquadID]]
+		if Squad_IsValid(squadID) then
+			local squad = Squad_FromID(squadID)
+			if QueuedMovement_SquadIDHasWaypoints(squadID) then
+				QueuedMovement_ReissueMoveToWaypoint(squad)
+			else
+				local sg = SGroup_CreateIfNotFound("aai_forceattack_moveonce")
+				SGroup_Single(sg, squad)
+				local player = Squad_GetPlayerOwner(squad)
+				if self.origDestination then
+					LocalCommand_SquadMovePos(player, sg, World_GetNearestInteractablePoint(self.origDestination), false, false, false, 3.0)
+				else
+					local pos = Squad_GetPosition(squad)
+					LocalCommand_SquadMovePosFacing(player, sg, pos, VTowards(pos, Squad_GetHeading(squad), 4.0), false, false, false, 10.0)
+				end
+			end
+		end
+	end
+	AAI_UnitAction.Deactivate(self, unitInfo, finished)
+end
+
+---@param unitInfo AAI_UnitInfo
+function AAI_ForceAttack:IssueAttackOrder(unitInfo)
+	if unitInfo.type == ST_SQUAD then
+		local squad = unitInfo.unit--[[@as Squad]]
+		local player = Squad_GetPlayerOwner(squad)
+		local sg = SGroup_CreateIfNotFound("aai_forceattack")
+		SGroup_Single(sg, squad)
+		if self.targetType == ST_SQUAD then
+			if Squad_IsValid(self.target--[[@as SquadID]]) then
+				local targetSquad = Squad_FromID(self.target--[[@as SquadID]])
+				--DSText(squad, "forceattack", "FORCEATTACK ("..BP_GetName(Squad_GetBlueprint(targetSquad))..")", nil, 3.0)
+				if not Squad_CanTargetSquad(unitInfo.unit--[[@as Squad]], targetSquad, true) then
+					if self.stationary then return end
+					LocalCommand_SquadMovePos(player, sg, World_GetNearestInteractablePoint(VTowards(Squad_GetPosition(targetSquad), Squad_GetPosition(squad), 3.0)), false, false, false, 1.0)
+				else
+					local sg_target = SGroup_CreateIfNotFound("aai_forceattack_target")
+					SGroup_Single(sg_target, Squad_FromID(self.target--[[@as SquadID]]))
+					LocalCommand_SquadSquadAttack(player, sg, sg_target, true, self.stationary == true, "", false)
+				end
+			end
+		elseif self.targetType == ST_ENTITY then
+			if Entity_IsValid(self.target--[[@as EntityID]]) then
+				local targetEntity = Entity_FromID(self.target--[[@as EntityID]])
+				--DSText(squad, "forceattack", "FORCEATTACK ("..BP_GetName(Entity_GetBlueprint(targetEntity))..")", nil, 3.0)
+				if not Squad_CanTargetEntity(unitInfo.unit--[[@as Squad]], targetEntity, true)
+						or not Squad_CanAttackEntity(unitInfo.unit--[[@as Squad]], targetEntity, true, true) then
+					if self.stationary then return end
+					LocalCommand_SquadMovePos(player, sg, World_GetNearestInteractablePoint(VTowards(Entity_GetPosition(targetEntity), Squad_GetPosition(squad), 3.0)), false, false, false, 1.0)
+				else
+					local eg_target = EGroup_CreateIfNotFound("aai_forceattack_target")
+					EGroup_Single(eg_target, targetEntity)
+					LocalCommand_SquadEntityAttack(player, sg, eg_target, true, false, "", false)
+				end
+			end
+		else
+			LocalCommand_SquadPositionAttack(player, sg, self.target--[[@as Position]], false, self.stationary == true, "", false)
+		end
+	else
+		local entity = unitInfo.unit--[[@as Entity]]
+		local player = Entity_GetPlayerOwner(entity)
+		local eg = EGroup_CreateIfNotFound("aai_forceattack")
+		EGroup_Single(eg, entity)
+		if self.targetType == ST_SQUAD then
+			if Squad_IsValid(self.target--[[@as SquadID]]) then
+				local sg_target = SGroup_CreateIfNotFound("aai_forceattack_target")
+				SGroup_Single(sg_target, Squad_FromID(self.target--[[@as SquadID]]))
+				LocalCommand_EntitySquad(player, eg, CMD_Attack, sg_target)
+			end
+		elseif self.targetType == ST_ENTITY then
+			if Entity_IsValid(self.target--[[@as EntityID]]) then
+				local eg_target = EGroup_CreateIfNotFound("aai_forceattack_target")
+				EGroup_Single(eg_target, Entity_FromID(self.target--[[@as EntityID]]))
+				LocalCommand_EntityEntity(player, eg, CMD_Attack, eg_target)
+			end
+		else
+			LocalCommand_EntityPos(player, eg, CMD_AttackForced, self.target--[[@as Position]])
+		end
+	end
+end
+
+---@param unitInfo AAI_UnitInfo
+function AAI_ForceAttack:Update(unitInfo)
+	-- Also cancel an order restored from a save made before towable salvage was protected.
+	if self.targetType == ST_ENTITY and Entity_IsValid(self.target--[[@as EntityID]])
+			and AAI_Towing.Protected(Entity_FromID(self.target--[[@as EntityID]])) then
+		if unitInfo.type == ST_SQUAD then
+			local sg = SGroup_CreateIfNotFound("aai_forceattack_salvage_stop")
+			SGroup_Single(sg, unitInfo.unit)
+			LocalCommand_Squad(Squad_GetPlayerOwner(unitInfo.unit), sg, SCMD_Stop, false)
+		else
+			local eg = EGroup_CreateIfNotFound("aai_forceattack_salvage_stop")
+			EGroup_Single(eg, unitInfo.unit)
+			LocalCommand_Entity(Entity_GetPlayerOwner(unitInfo.unit), eg, CMD_Stop)
+		end
+		self:Deactivate(unitInfo, true)
+		return
+	end
+	if unitInfo.lockStatus == aai_lockStatus.UnitAction and (
+				(self.endTime and World_GetGameTime() >= self.endTime)
+				or (self.targetType == ST_ENTITY and (
+					not Entity_IsValid(self.target--[[@as EntityID]])
+					or not Entity_IsAlive(Entity_FromID(self.target--[[@as EntityID]]))
+					or Entity_IsPartOfSquad(Entity_FromID(self.target--[[@as EntityID]]))
+				))
+				or (self.targetType == ST_SQUAD and (
+					not Squad_IsValid(self.target--[[@as SquadID ]])
+					or not Squad_IsAlive(Squad_FromID(self.target--[[@as SquadID]]))
+				))
+				or self.validate and not self:validate(unitInfo)
+			) then
+		self:Deactivate(unitInfo, true)
+	elseif not self.issueOnce then
+		self:IssueAttackOrder(unitInfo)
+	end
+end

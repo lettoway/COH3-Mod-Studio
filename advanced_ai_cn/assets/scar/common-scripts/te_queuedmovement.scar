@@ -1,0 +1,836 @@
+local max = math.max
+local sqrt = math.sqrt
+local insert = table.insert
+
+-- A waypoint with more after it is passed, not stopped at: the order goes PassOvershoot beyond it along
+-- the way the squad is walking, so the engine never brakes for it, and the next one is sent once the
+-- squad is within PassRadius of it. The engine's own queue made every waypoint of a walk a stop.
+local queuedMovement_passOvershoot = 4.0
+local queuedMovement_passRadius = 4.0
+-- How long after an order with no destination and no movement the engine is taken to be done with it.
+local queuedMovement_engineGrace = 1.5
+
+-- Live state is file-local, and a save carries it through QueuedMovement_Saved instead: the entries
+-- hold squads, positions and an otable, none of which is plain data a save is known to bring back.
+---@type otable<SquadID, QueuedMovement_DataEntry>
+local QueuedMovement_Data = otable_new()
+
+---@alias QueuedMovement_Callback fun(squad: Squad, attrib: table?)
+
+-- A save cannot carry a function, so an entry names its handler, and every file that has one
+-- registers it at file scope, which a load runs again before anything is called.
+---@type table<string, QueuedMovement_Callback>
+local QueuedMovement_Handlers = {}
+
+---@alias QueuedMovement_StutterTiming fun(s: QueuedMovement_Stutter, distance: number): number, number, number
+
+-- A stand's timing, named for the same reason.
+---@type table<string, QueuedMovement_StutterTiming>
+local QueuedMovement_StutterTimings = {}
+
+---@alias QueuedMovement_Arrival fun(squad: Squad, x: number?, z: number?): number, Position?
+
+-- What to do on reaching a waypoint that names one (QueuedMovement_SetArrival), named for the same reason:
+-- given the squad and the point the waypoint was given, it returns how many seconds to stand there before
+-- walking on (0 walks straight on) and what to face while standing.
+---@type table<string, QueuedMovement_Arrival>
+local QueuedMovement_Arrivals = {}
+
+---@class QueuedMovement_DataEntry
+---@field squad Squad
+---@field waypoints QueuedMovement_Waypoint[]
+---@field complete? string a registered handler's name
+---@field complete_attrib? table
+---@field onTimedout? string a registered handler's name
+---@field onTimedout_attrib? table
+---@field stutter? QueuedMovement_Stutter
+---@field holdUntil? number game time a stand on reaching a waypoint ends and the walk goes on (QueuedMovement_SetArrival)
+
+---A weapon the squad has to stand still to fire, walking a route it cannot fire on: the walk is
+---interrupted for one volley whenever the weapon is off cooldown and the target is in its range,
+---and resumed for the `free` seconds it could not have fired in anyway. Every timing is the
+---caller's, out of the baked weapon table; nothing here is tuned.
+---@class QueuedMovement_Stutter
+---@field carrier EntityID the member holding the weapon
+---@field targetID SquadID | EntityID
+---@field targetType ScarType
+---@field range number stop this near the target, the weapon's own reach less a margin
+---@field engineTarget boolean? stop for what the squad is firing at: any of its engine attack targets
+---inside `range`, the given target only when the engine names none
+---@field pre number from a halt to the first round
+---@field brst number the volley itself
+---@field free number after it, seconds the weapon could not fire in
+---@field slack number how long to keep standing when no shot is seen
+---@field timing string? a name given to QueuedMovement_RegisterStutterTiming, which sets pre, brst and free
+---at every stop from how far away it stopped; without one they hold for every stop
+---@field weapon string? the caller's name for the weapon, for its timing
+---@field phase integer 0 walking, 1 standing to fire
+---@field readyAt number game time the weapon can fire again
+---@field standAt number when the current stand began
+---@field standUntil number when it gives up on a shot
+---@field shotAt number? when the volley was seen leaving
+---@field stands integer
+---@field shots integer
+
+---@class QueuedMovement_Waypoint
+---@field proximity number
+---@field proximitySq number
+---@field issuedAt number? game time the engine was last given this waypoint directly
+---@field timeout number
+---@field timeoutTimer number
+---@field type ScarType
+---@field target Position | EntityID | SquadID
+---@field facing Position?
+---@field reverse boolean
+---@field attackMove boolean
+---@field allowQueueNext boolean
+---@field passing boolean? sent to be walked through rather than stopped at; reached within the pass radius
+---@field taken boolean? the engine has shown a destination since the waypoint became current
+---@field resent boolean? sent a second time because a vehicle never took the first up
+---@field arrive string? a registered arrival's name, asked on reaching it whether to stand there first
+---@field arriveX number? the point handed to it
+---@field arriveZ number?
+
+---@param squad Squad
+---@param waypoint QueuedMovement_Waypoint
+---@param queued boolean?
+---@param passing boolean? more waypoints follow: aim past it and do not stop
+local function QueuedMovement_MoveToWaypoint(squad, waypoint, queued, passing)
+	if queued == nil then queued = false end
+	waypoint.passing = passing or nil
+	waypoint.timeoutTimer = World_GetGameTime() + waypoint.timeout
+	if not queued then waypoint.issuedAt = World_GetGameTime() end
+
+	--print("QueuedMovement_MoveToWaypoint: "..Squad_GetID(squad).." ("..BP_GetName(Squad_GetBlueprint(squad))..")")
+
+	local sg = SGroup_CreateIfNotFound("queuedmovement_sg")
+	SGroup_Single(sg, squad)
+
+	local player = Squad_GetPlayerOwner(squad)
+
+	--local isInHoldSquad = Squad_IsInHoldSquad(squad)
+	--local isInHoldEntity = Squad_IsInHoldEntity(squad)
+	if waypoint.type == ST_SQUAD then
+		if not Squad_IsValid(waypoint.target--[[@as SquadID]]) or Squad_IsInHoldSquad(squad) and Squad_GetID(Squad_GetHoldSquad(squad)) == (waypoint.target--[[@as SquadID]]) then
+			return
+		end
+	elseif waypoint.type == ST_ENTITY then
+		if not Entity_IsValid(waypoint.target--[[@as EntityID]]) or Squad_IsInHoldEntity(squad) and Entity_GetID(Squad_GetHoldEntity(squad)) == (waypoint.target--[[@as EntityID]]) then
+			return
+		end
+	end
+
+	--[[if isInHoldEntity or isInHoldSquad then
+		LocalCommand_SquadPos(player, sg, SCMD_Unload, AAI_D_Var.HQPositions[World_GetPlayerIndex(player)], false)
+		queued = true
+	end]]
+
+	if waypoint.type == ST_SQUAD then
+		local sg2 = SGroup_CreateIfNotFound("queuedmovement_sg2")
+		SGroup_Single(sg2, Squad_FromID(waypoint.target--[[@as SquadID]]))
+		LocalCommand_SquadSquadLoad(player, sg, SCMD_Load, sg2, false, queued)
+	elseif waypoint.type == ST_ENTITY then
+		local eg = EGroup_CreateIfNotFound("queuedmovement_eg")
+		EGroup_Single(eg, Entity_FromID(waypoint.target--[[@as EntityID]]))
+		LocalCommand_SquadEntityLoad(player, sg, SCMD_Load, eg, false, queued)
+	else
+		local targetPos = waypoint.target--[[@as Position]]
+		-- The engine stops inside the same radius the tracker waits for, or the two disagree
+		-- about arrival and the waypoint only ever ends by timing out.
+		-- An attack-move cannot reverse: a vehicle asked to back to a point behind it turned round to
+		-- drive there in front of the enemy. A reverse wins and is sent as a move.
+		if passing then
+			local sp = Squad_GetPosition(squad)
+			local dx, dz = targetPos.x - sp.x, targetPos.z - sp.z
+			local d = sqrt(dx * dx + dz * dz)
+			local over = d > 0.5 and queuedMovement_passOvershoot / d or 0.0
+			local aim = World_GetNearestInteractablePoint(World_Pos(targetPos.x + dx * over, targetPos.y, targetPos.z + dz * over))
+			LocalCommand_SquadMovePos(Squad_GetPlayerOwner(squad), sg, aim, false, waypoint.reverse, false, waypoint.proximity)
+		elseif waypoint.attackMove and not waypoint.reverse then
+			LocalCommand_SquadPos(Squad_GetPlayerOwner(squad), sg, SCMD_AttackMove, targetPos, queued)
+		elseif waypoint.facing then
+			LocalCommand_SquadMovePosFacing(Squad_GetPlayerOwner(squad), sg, targetPos, waypoint.facing, queued, waypoint.reverse, false, waypoint.proximity)
+		else
+			LocalCommand_SquadMovePos(Squad_GetPlayerOwner(squad), sg, targetPos, queued, waypoint.reverse, false, waypoint.proximity)
+		end
+	end
+end
+
+---Send the squad to its current waypoint. A position with more after it is walked through
+---(not an attack-move, which has to be free to stop and fight); anything else is the engine's
+---order, with the next one queued behind it when the waypoint allows.
+---@param squad Squad
+---@param data QueuedMovement_DataEntry
+local function QueuedMovement_Issue(squad, data)
+	local n = #data.waypoints
+	local waypoint = data.waypoints[n]
+	if not waypoint then return end
+	local passing = n > 1 and waypoint.type == ST_SCARPOS and not waypoint.attackMove
+	QueuedMovement_MoveToWaypoint(squad, waypoint, false, passing)
+	if not passing and waypoint.allowQueueNext and n > 1 then
+		QueuedMovement_MoveToWaypoint(squad, data.waypoints[n-1], true)
+	end
+end
+
+---@param squad Squad
+function QueuedMovement_ReissueMoveToWaypoint(squad)
+	local squadID = Squad_GetID(squad)
+	--print("QueuedMovement_ReissueMoveToWaypoint: "..squadID.." ("..BP_GetName(Squad_GetBlueprint(squad))..")")
+	local data = QueuedMovement_Data[squadID]
+	if data then QueuedMovement_Issue(squad, data) end
+end
+
+---@param name string?
+---@param squad Squad
+---@param attrib table?
+local function QueuedMovement_CallHandler(name, squad, attrib)
+	if not name then return end
+	local fn = QueuedMovement_Handlers[name]
+	if fn then
+		fn(squad, attrib)
+	else
+		print("[te] WARNING: no QueuedMovement handler registered as " .. tostring(name))
+	end
+end
+
+---@param squad Squad
+---@param timedOut boolean
+local function QueuedMovement_MoveToNextWaypoints(squad, timedOut)
+	local squadID = Squad_GetID(squad)
+	--print("QueuedMovement_MoveToNextWaypoints: "..squadID.." ("..BP_GetName(Squad_GetBlueprint(squad))..")")
+	local data = QueuedMovement_Data[squadID]
+	local waypoint = data.waypoints[#data.waypoints]
+	if waypoint then
+		QueuedMovement_Issue(squad, data)
+	else
+		if timedOut and data.onTimedout then
+			QueuedMovement_CallHandler(data.onTimedout, squad, data.onTimedout_attrib)
+		elseif data.complete then
+			QueuedMovement_CallHandler(data.complete, squad, data.complete_attrib)
+		end
+		QueuedMovement_Data[squadID] = nil
+	end
+end
+
+---@param squad Squad
+---@param target Position | Entity | Squad
+---@param facing? Position
+---@param reverse? boolean
+---@param proximityRadius? number
+---@param timeout? number
+---@param attackMove? boolean
+---@param allowQueueNext? boolean
+function QueuedMovement_Move(squad, target, facing, reverse, proximityRadius, timeout, attackMove, allowQueueNext)
+	if not proximityRadius then proximityRadius = 8.0 end
+
+	local stype = scartype(target)
+	-- Every position move is put inside the playable area here, so no caller can send a squad off it.
+	if stype == ST_SCARPOS then target = World_GetNearestInteractablePoint(target--[[@as Position]]) end
+	if not timeout then
+		local targetPos
+		if stype == ST_SQUAD then
+			targetPos = Squad_GetPosition(target--[[@as Squad]])
+		elseif stype == ST_ENTITY then
+			targetPos = Entity_GetPosition(target--[[@as Entity]])
+		else
+			targetPos = target--[[@as Position]]
+		end
+		timeout = max(20.0, (World_DistancePointToPoint(Squad_GetPosition(squad), targetPos) - proximityRadius) / 1.15) -- crawl speed: 1.5, walk speed: 3.6
+	end
+
+	if attackMove == nil then attackMove = false end
+	if allowQueueNext == nil then allowQueueNext = true end
+	local squadID = Squad_GetID(squad)
+	--print("QueuedMovement_Move: "..squadID.." ("..BP_GetName(Squad_GetBlueprint(squad))..")")
+	if stype == ST_SQUAD then
+		---@diagnostic disable-next-line: cast-local-type
+		target = Squad_GetID(target--[[@as Squad]])
+	elseif stype == ST_ENTITY then
+		---@diagnostic disable-next-line: cast-local-type
+		target = Entity_GetID(target--[[@as Entity]])
+	end
+	local waypoint = {
+		proximity = proximityRadius,
+		proximitySq = proximityRadius^2,
+		timeout = timeout,
+		timeoutTimer = 0,
+		type = stype,
+		target = target,
+		facing = facing,
+		reverse = reverse or false,
+		attackMove = attackMove,
+		allowQueueNext = allowQueueNext,
+	}
+	local squadData = QueuedMovement_Data[squadID]
+	if not squadData then
+		squadData = {
+			squad = squad,
+			waypoints = {},
+		}
+		QueuedMovement_Data[squadID] = squadData
+		QueuedMovement_MoveToWaypoint(squad, waypoint)
+	end
+	insert(squadData.waypoints, 1, waypoint)
+	-- The first waypoint just gained a successor: sent again, it is walked through instead of stopped at.
+	if #squadData.waypoints == 2 then
+		QueuedMovement_Issue(squad, squadData)
+	end
+end
+
+---Stand still to fire on the way, or stop doing so with nil. The squad must already have waypoints;
+---anything that clears them (a retreat, a new order) ends it with them.
+---@param squad Squad
+---@param stutter QueuedMovement_Stutter?
+function QueuedMovement_SetStutter(squad, stutter)
+	local data = QueuedMovement_Data[Squad_GetID(squad)]
+	if data then
+		if stutter then
+			stutter.phase = 0
+			stutter.readyAt = stutter.readyAt or 0.0
+			stutter.standAt = 0.0
+			stutter.standUntil = 0.0
+			stutter.shotAt = nil
+			stutter.stands = 0
+			stutter.shots = 0
+		end
+		data.stutter = stutter
+	end
+end
+
+---Give a stand's timing a name QueuedMovement_Stutter.timing can refer to: it is called at each stop
+---with the stutter and the carrier's distance to what it stopped for, and returns that stand's pre,
+---brst and free. Call it at file scope.
+---@param name string
+---@param fn QueuedMovement_StutterTiming
+function QueuedMovement_RegisterStutterTiming(name, fn)
+	QueuedMovement_StutterTimings[name] = fn
+end
+
+---Give an arrival a name QueuedMovement_SetArrival can refer to. Call it at file scope.
+---@param name string
+---@param fn QueuedMovement_Arrival
+function QueuedMovement_RegisterArrival(name, fn)
+	QueuedMovement_Arrivals[name] = fn
+end
+
+---On reaching the waypoint queued last, with more after it, ask the arrival `name` whether to stand there before
+---walking on: the squad is stopped on the waypoint, facing what the arrival returns, for the seconds it returns.
+---`x`, `z` go to it as they are. Nothing when the squad has no waypoints.
+---@param squad Squad
+---@param name string
+---@param x number?
+---@param z number?
+function QueuedMovement_SetArrival(squad, name, x, z)
+	local data = QueuedMovement_Data[Squad_GetID(squad)]
+	local wp = data and data.waypoints[1]
+	if wp then wp.arrive, wp.arriveX, wp.arriveZ = name, x, z end
+end
+
+---@param squadID SquadID
+---@return QueuedMovement_Stutter?
+function QueuedMovement_GetStutter(squadID)
+	local data = QueuedMovement_Data[squadID]
+	return data and data.stutter or nil
+end
+
+---One step of the stand-and-fire walk.
+---@param squad Squad
+---@param data QueuedMovement_DataEntry
+---@param waypoint QueuedMovement_Waypoint
+---@return boolean standing true while the squad is stopped to fire, which is neither arrival nor a stall
+local function QueuedMovement_StutterStep(squad, data, waypoint)
+	local s = data.stutter--[[@as QueuedMovement_Stutter]]
+	local now = World_GetGameTime()
+	-- Only a walk stutters -- not a waypoint that loads into a transport -- and only while the weapon
+	-- and its target are both still there.
+	local tgtPos
+	if waypoint.type ~= ST_SQUAD and waypoint.type ~= ST_ENTITY and Entity_IsValid(s.carrier) then
+		if s.targetType == ST_SQUAD then
+			if Squad_IsValid(s.targetID--[[@as SquadID]]) then
+				local t = Squad_FromID(s.targetID--[[@as SquadID]])
+				if Squad_IsAlive(t) then tgtPos = Squad_GetPosition(t) end
+			end
+		elseif Entity_IsValid(s.targetID--[[@as EntityID]]) then
+			tgtPos = Entity_GetPosition(Entity_FromID(s.targetID--[[@as EntityID]]))
+		end
+	end
+	if not tgtPos then
+		data.stutter = nil
+		return false
+	end
+	local carrier = Entity_FromID(s.carrier)
+	if s.phase == 1 then
+		if not s.shotAt and Entity_IsAttacking(carrier, 0.5) then
+			s.shotAt = now
+			s.shots = s.shots + 1
+		end
+		-- The volley is done, or nothing came of the stop: either way the walk goes on, and the
+		-- weapon is not asked again until it could have reloaded.
+		if (s.shotAt and now >= s.shotAt + s.brst) or now >= s.standUntil then
+			s.phase = 0
+			s.readyAt = (s.shotAt or (s.standAt + s.pre)) + s.brst + s.free
+			QueuedMovement_ReissueMoveToWaypoint(squad)
+			return false
+		end
+		waypoint.timeoutTimer = now + waypoint.timeout
+		return true
+	end
+	if now < s.readyAt then return false end
+	local cpos = Entity_GetPosition(carrier)
+	local r2 = s.range * s.range
+	local d2 = nil
+	if s.engineTarget then
+		-- The given target is who the caller was reasoning about; the squad may be engaging someone
+		-- else out of the weapon's reach, and a stop then brings no volley. A garrison is an entity
+		-- target the engine does not list, so an empty list falls back to the given one.
+		local sg = SGroup_CreateIfNotFound("queuedmovement_stutter_tgt")
+		Squad_GetAttackTargets(squad, sg)
+		local n = SGroup_CountSpawned(sg)
+		for i = 1, n do
+			local e2 = World_DistanceSquaredPointToPoint(cpos, Squad_GetPosition(SGroup_GetSpawnedSquadAt(sg, i)))
+			if e2 <= r2 then
+				d2 = e2
+				break
+			end
+		end
+		if n == 0 then d2 = World_DistanceSquaredPointToPoint(cpos, tgtPos) end
+	else
+		d2 = World_DistanceSquaredPointToPoint(cpos, tgtPos)
+	end
+	if d2 and d2 <= r2 then
+		local timing = s.timing and QueuedMovement_StutterTimings[s.timing]
+		if timing then s.pre, s.brst, s.free = timing(s, sqrt(d2)) end
+		local sg = SGroup_CreateIfNotFound("queuedmovement_stutter")
+		SGroup_Single(sg, squad)
+		LocalCommand_Squad(Squad_GetPlayerOwner(squad), sg, SCMD_Stop, false)
+		s.phase = 1
+		s.standAt = now
+		s.standUntil = now + s.pre + s.brst + s.slack
+		s.shotAt = nil
+		s.stands = s.stands + 1
+		waypoint.timeoutTimer = now + waypoint.timeout
+		return true
+	end
+	return false
+end
+
+---Give a handler a name the completion and timeout setters can refer to. Call it at file scope.
+---@param name string
+---@param fn QueuedMovement_Callback
+function QueuedMovement_RegisterHandler(name, fn)
+	QueuedMovement_Handlers[name] = fn
+end
+
+---@param squad Squad
+---@param handler string a name given to QueuedMovement_RegisterHandler
+---@param attrib table? numbers, strings and booleans only, since a save carries it: look anything
+---else up again from ids in the handler
+function QueuedMovement_SetTimedOut(squad, handler, attrib)
+	local squadID = Squad_GetID(squad)
+	local data = QueuedMovement_Data[squadID]
+	if data then
+		data.onTimedout = handler
+		data.onTimedout_attrib = attrib
+	end
+end
+
+---@param squad Squad
+---@param handler string a name given to QueuedMovement_RegisterHandler
+---@param attrib table? numbers, strings and booleans only, since a save carries it: look anything
+---else up again from ids in the handler
+function QueuedMovement_SetComplete(squad, handler, attrib)
+	local squadID = Squad_GetID(squad)
+	local data = QueuedMovement_Data[squadID]
+	if data then
+		data.complete = handler
+		data.complete_attrib = attrib
+	end
+end
+
+---@param squad Squad
+function QueuedMovement_ClearForSquad(squad)
+	--print("QueuedMovement_ClearForSquad: "..Squad_GetID(squad).." ("..BP_GetName(Squad_GetBlueprint(squad))..")")
+	QueuedMovement_Data[Squad_GetID(squad)] = nil
+end
+
+---@param squadID SquadID
+function QueuedMovement_ClearForSquadID(squadID)
+	--print("QueuedMovement_ClearForSquadID: "..squadID.." ("..BP_GetName(Squad_GetBlueprint(Squad_FromID(squadID)))..")")
+	QueuedMovement_Data[squadID] = nil
+end
+
+---@param squadID SquadID
+---@return boolean
+function QueuedMovement_SquadIDHasWaypoints(squadID)
+	local data = QueuedMovement_Data[squadID]
+	if not data then return false end
+	return #data.waypoints > 0
+end
+
+---@param squadID SquadID
+---@return integer
+function QueuedMovement_SquadIDWaypointCount(squadID)
+	local data = QueuedMovement_Data[squadID]
+	if not data then return 0 end
+	return #data.waypoints
+end
+
+---Where a squad's queued walk ends: its last waypoint, nil with none queued or one that follows a squad or entity.
+---@param squadID SquadID
+---@return Position?
+function QueuedMovement_FinalTarget(squadID)
+	local data = QueuedMovement_Data[squadID]
+	local w = data and data.waypoints[1]
+	if not w or w.type ~= ST_SCARPOS then return nil end
+	return w.target--[[@as Position]]
+end
+
+---The positions a squad's queued walk still goes through, in walking order from its current waypoint, written into
+---`xs` and `zs` from 1. The read stops at a waypoint that follows a squad or an entity.
+---@param squadID SquadID
+---@param xs number[]
+---@param zs number[]
+---@return integer count
+function QueuedMovement_Positions(squadID, xs, zs)
+	local data = QueuedMovement_Data[squadID]
+	if not data then return 0 end
+	local w = data.waypoints
+	local n = 0
+	for i = #w, 1, -1 do
+		local wp = w[i]
+		if wp.type ~= ST_SCARPOS then break end
+		n = n + 1
+		xs[n], zs[n] = wp.target.x, wp.target.z
+	end
+	return n
+end
+
+---Puts a position into a squad's queued walk with `ahead` of its waypoints still walked before it: 0 makes it the
+---next, sent at once. It is walked through like the waypoint it goes before. False for a squad with no queued walk.
+---@param squad Squad
+---@param ahead integer
+---@param pos Position
+---@param proximityRadius number
+---@return boolean inserted
+function QueuedMovement_Insert(squad, ahead, pos, proximityRadius)
+	local data = QueuedMovement_Data[Squad_GetID(squad)]
+	if not data then return false end
+	local w = data.waypoints
+	local n = #w
+	if ahead < 0 or ahead > n then return false end
+	local after = w[n - ahead]
+	local target = World_GetNearestInteractablePoint(pos)
+	insert(w, n - ahead + 1, {
+		proximity = proximityRadius,
+		proximitySq = proximityRadius ^ 2,
+		timeout = max(20.0, (World_DistancePointToPoint(Squad_GetPosition(squad), target) - proximityRadius) / 1.15),
+		timeoutTimer = 0,
+		type = ST_SCARPOS,
+		target = target,
+		reverse = after and after.reverse or false,
+		attackMove = after and after.attackMove or false,
+		allowQueueNext = true,
+	})
+	if ahead == 0 then QueuedMovement_Issue(squad, data) end
+	return true
+end
+
+---@param squad Squad
+---@return boolean
+function QueuedMovement_SquadHasWaypoints(squad)
+	return QueuedMovement_SquadIDHasWaypoints(Squad_GetID(squad))
+end
+
+local queuedMovement_maxCommandsPerUpdate = 2
+
+local function checkWaypointReached(squad, waypoint)
+	return waypoint.type == ST_SQUAD and (not Squad_IsValid(waypoint.target--[[@as SquadID]])
+			or not Squad_CanLoadSquad(Squad_FromID(waypoint.target--[[@as SquadID]]), squad, false, false)
+			or Squad_IsInHoldSquad(squad) and Squad_GetID(Squad_GetHoldSquad(squad)) == (waypoint.target--[[@as SquadID]]))
+		or waypoint.type == ST_ENTITY and (not Entity_IsValid(waypoint.target--[[@as EntityID]])
+			or not Entity_CanLoadSquad(Entity_FromID(waypoint.target--[[@as EntityID]]), squad, false, false)
+			or Squad_IsInHoldEntity(squad) and Entity_GetID(Squad_GetHoldEntity(squad)) == (waypoint.target--[[@as EntityID]]))
+		or waypoint.type == ST_SCARPOS and (World_DistanceSquaredPointToPoint(Squad_GetPosition(squad), waypoint.target--[[@as Position]])
+				< (waypoint.passing and max(waypoint.proximitySq, queuedMovement_passRadius ^ 2) or waypoint.proximitySq)
+			-- The engine has finished the order: it stopped short by its own radius, or gave up.
+			-- Waiting on the average position to cross the line as well only ends by timeout.
+			-- A vehicle has to have taken it up first (QueuedMovement_Untaken).
+			or waypoint.issuedAt ~= nil and World_GetGameTime() - waypoint.issuedAt > queuedMovement_engineGrace
+				and not Squad_HasDestination(squad) and not Squad_IsMoving(squad)
+				and (waypoint.taken or waypoint.resent or not TEUtils.IsSquadVehicle(squad)))
+end
+
+---A vehicle's position waypoint the engine never took up: no destination shown since it was sent, and
+---still none and no movement after the grace. A vehicle firing, or turning on the spot, does not start
+---at once, and counting the order done sent the queue on to the next leg: a retreat's reverse hop was
+---skipped for a forward drive home, the hull turned rear-on to the enemy it had been backing away from.
+---@param squad Squad
+---@param waypoint QueuedMovement_Waypoint
+---@return boolean
+local function QueuedMovement_Untaken(squad, waypoint)
+	return waypoint.type == ST_SCARPOS and not waypoint.taken and not waypoint.resent
+		and waypoint.issuedAt ~= nil and World_GetGameTime() - waypoint.issuedAt > queuedMovement_engineGrace
+		and not Squad_HasDestination(squad) and not Squad_IsMoving(squad)
+end
+
+function QueuedMovement_Update()
+	--print("QueuedMovement_Update")
+	local commandsIssued = 0
+	for squadID, data in otable_pairs(QueuedMovement_Data) do
+		if not Squad_IsValid(squadID) then
+			QueuedMovement_Data[squadID] = nil
+		else
+			local squad = data.squad
+			local waypoint = data.waypoints[#data.waypoints]
+			if data.holdUntil then
+				-- Standing on a waypoint it reached: neither arrival nor a stall for the next one.
+				if World_GetGameTime() < data.holdUntil and waypoint then
+					waypoint.timeoutTimer = World_GetGameTime() + waypoint.timeout
+				else
+					data.holdUntil = nil
+					QueuedMovement_MoveToNextWaypoints(squad, false)
+					commandsIssued = commandsIssued + 1
+					if commandsIssued == queuedMovement_maxCommandsPerUpdate then
+						break
+					end
+				end
+			elseif waypoint and data.stutter and QueuedMovement_StutterStep(squad, data, waypoint) then
+				-- Standing still to fire: the engine has no destination, which is neither arrival nor a stall.
+			elseif waypoint then
+				if Squad_HasDestination(squad) then
+					waypoint.taken = true
+					if Squad_IsMoving(squad) then
+						waypoint.timeoutTimer = World_GetGameTime() + waypoint.timeout
+					end
+				end
+				local timedOut = World_GetGameTime() > waypoint.timeoutTimer
+				if timedOut or checkWaypointReached(squad, waypoint) then
+					--print("QueuedMovement_Update: Waypoint reached "..squadID.." timedOut: "..tostring(timedOut).." ("..BP_GetName(Squad_GetBlueprint(squad))..")")
+					data.waypoints[#data.waypoints] = nil
+					local arrival = not timedOut and waypoint.arrive and #data.waypoints > 0 and waypoint.type == ST_SCARPOS
+						and QueuedMovement_Arrivals[waypoint.arrive] or nil
+					local hold, facing = 0.0, nil
+					if arrival then hold, facing = arrival(squad, waypoint.arriveX, waypoint.arriveZ) end
+					if hold and hold > 0.0 then
+						data.holdUntil = World_GetGameTime() + hold
+						local sg = SGroup_CreateIfNotFound("queuedmovement_hold")
+						SGroup_Single(sg, squad)
+						local at = World_GetNearestInteractablePoint(waypoint.target--[[@as Position]])
+						if facing then
+							LocalCommand_SquadMovePosFacing(Squad_GetPlayerOwner(squad), sg, at, facing, false, false, false, waypoint.proximity)
+						else
+							LocalCommand_SquadMovePos(Squad_GetPlayerOwner(squad), sg, at, false, false, false, waypoint.proximity)
+						end
+					else
+						QueuedMovement_MoveToNextWaypoints(squad, timedOut)
+					end
+					commandsIssued = commandsIssued + 1
+					if commandsIssued == queuedMovement_maxCommandsPerUpdate then
+						break
+					end
+				elseif QueuedMovement_Untaken(squad, waypoint) then
+					waypoint.resent = true
+					QueuedMovement_Issue(squad, data)
+					commandsIssued = commandsIssued + 1
+					if commandsIssued == queuedMovement_maxCommandsPerUpdate then
+						break
+					end
+				elseif waypoint.allowQueueNext and #data.waypoints > 1 then
+					local nextWaypoint = data.waypoints[#data.waypoints-1]
+					if nextWaypoint and checkWaypointReached(squad, nextWaypoint) then
+						--print("QueuedMovement_Update: NEXT Waypoint reached "..squadID.." ("..BP_GetName(Squad_GetBlueprint(squad))..")")
+						data.waypoints[#data.waypoints] = nil
+						data.waypoints[#data.waypoints] = nil
+						QueuedMovement_MoveToNextWaypoints(squad, false)
+						commandsIssued = commandsIssued + 1
+						if commandsIssued == queuedMovement_maxCommandsPerUpdate then
+							break
+						end
+					end
+				--else
+				--	QueuedMovement_MoveToWaypoint(squad, waypoint, false)
+				end
+			end
+		end
+	end
+end
+
+-- ScarType values are engine enums, so a save gets a letter for each.
+---@param t ScarType
+---@return string
+local function QueuedMovement_TypeCode(t)
+	if t == ST_SQUAD then return "s" elseif t == ST_ENTITY then return "e" elseif t == ST_SCARPOS then return "p" end
+	return "?"
+end
+
+---@param c string
+---@return ScarType
+local function QueuedMovement_CodeType(c)
+	if c == "s" then return ST_SQUAD elseif c == "e" then return ST_ENTITY end
+	return ST_SCARPOS
+end
+
+---@param wp QueuedMovement_Waypoint
+---@return table?
+local function QueuedMovement_PackWaypoint(wp)
+	local k = QueuedMovement_TypeCode(wp.type)
+	if k == "?" then return nil end
+	local p = {
+		k = k,
+		proximity = wp.proximity,
+		issuedAt = wp.issuedAt,
+		timeout = wp.timeout,
+		timeoutTimer = wp.timeoutTimer,
+		reverse = wp.reverse,
+		attackMove = wp.attackMove,
+		allowQueueNext = wp.allowQueueNext,
+		passing = wp.passing,
+		taken = wp.taken,
+		resent = wp.resent,
+		arrive = wp.arrive,
+		arriveX = wp.arriveX,
+		arriveZ = wp.arriveZ,
+	}
+	if k == "p" then
+		local t = wp.target--[[@as Position]]
+		p.tx, p.ty, p.tz = t.x, t.y, t.z
+	else
+		p.id = wp.target
+	end
+	if wp.facing then
+		p.fx, p.fy, p.fz = wp.facing.x, wp.facing.y, wp.facing.z
+	end
+	return p
+end
+
+---@param p table
+---@return QueuedMovement_Waypoint
+local function QueuedMovement_UnpackWaypoint(p)
+	local wtype = QueuedMovement_CodeType(p.k)
+	return {
+		proximity = p.proximity,
+		proximitySq = p.proximity^2,
+		issuedAt = p.issuedAt,
+		timeout = p.timeout,
+		timeoutTimer = p.timeoutTimer,
+		type = wtype,
+		target = wtype == ST_SCARPOS and World_Pos(p.tx, p.ty, p.tz) or p.id,
+		facing = p.fx and World_Pos(p.fx, p.fy, p.fz) or nil,
+		reverse = p.reverse,
+		attackMove = p.attackMove,
+		allowQueueNext = p.allowQueueNext,
+		passing = p.passing,
+		taken = p.taken,
+		resent = p.resent,
+		arrive = p.arrive,
+		arriveX = p.arriveX,
+		arriveZ = p.arriveZ,
+	}
+end
+
+local queuedMovement_stutterFields = {
+	"carrier", "targetID", "range", "engineTarget", "pre", "brst", "free", "slack", "timing", "weapon",
+	"phase", "readyAt", "standAt", "standUntil", "shotAt", "stands", "shots",
+}
+
+---@param s QueuedMovement_Stutter
+---@return table
+local function QueuedMovement_PackStutter(s)
+	local p = { k = QueuedMovement_TypeCode(s.targetType) }
+	for i = 1, #queuedMovement_stutterFields do
+		local f = queuedMovement_stutterFields[i]
+		p[f] = s[f]
+	end
+	return p
+end
+
+---@param p table
+---@return QueuedMovement_Stutter
+local function QueuedMovement_UnpackStutter(p)
+	local s = { targetType = QueuedMovement_CodeType(p.k) }
+	for i = 1, #queuedMovement_stutterFields do
+		local f = queuedMovement_stutterFields[i]
+		s[f] = p[f]
+	end
+	return s
+end
+
+---Plain data only, in the live table's order, so a load walks the squads in the order this game did.
+function QueuedMovement_OnGameSave()
+	local saved = {}
+	for i = 1, #QueuedMovement_Data do
+		local data = otable_at(QueuedMovement_Data, i)--[[@as QueuedMovement_DataEntry]]
+		local waypoints = {}
+		local ok = true
+		for j = 1, #data.waypoints do
+			local p = QueuedMovement_PackWaypoint(data.waypoints[j])
+			if not p then ok = false break end
+			waypoints[j] = p
+		end
+		if ok then
+			saved[#saved + 1] = {
+				id = otable_keyAt(QueuedMovement_Data, i),
+				waypoints = waypoints,
+				complete = data.complete,
+				complete_attrib = data.complete_attrib,
+				hasCompleteAttrib = data.complete_attrib ~= nil,
+				onTimedout = data.onTimedout,
+				onTimedout_attrib = data.onTimedout_attrib,
+				hasTimedoutAttrib = data.onTimedout_attrib ~= nil,
+				stutter = data.stutter and QueuedMovement_PackStutter(data.stutter) or nil,
+				holdUntil = data.holdUntil,
+			}
+		end
+	end
+	QueuedMovement_Saved = saved
+end
+
+-- A save from before QueuedMovement_Saved existed has none, and starts empty as it always did.
+local function QueuedMovement_InitLocals()
+	QueuedMovement_Data = otable_new()
+	local saved = QueuedMovement_Saved
+	QueuedMovement_Saved = nil
+	if type(saved) ~= "table" then return end
+	for i = 1, #saved do
+		local s = saved[i]
+		local waypoints = {}
+		local ok = type(s) == "table" and type(s.waypoints) == "table" and Squad_IsValid(s.id)
+		if ok then
+			for j = 1, #s.waypoints do
+				local p = s.waypoints[j]
+				if type(p) ~= "table" then ok = false break end
+				waypoints[j] = QueuedMovement_UnpackWaypoint(p)
+			end
+		end
+		if ok then
+			local data = {
+				squad = Squad_FromID(s.id),
+				waypoints = waypoints,
+				stutter = type(s.stutter) == "table" and QueuedMovement_UnpackStutter(s.stutter) or nil,
+				holdUntil = type(s.holdUntil) == "number" and s.holdUntil or nil,
+			}
+			-- A save has been seen to come back without a sub-table it held (TECombat): a handler
+			-- whose arguments are gone is dropped rather than called on nil.
+			if s.complete and (type(s.complete_attrib) == "table" or not s.hasCompleteAttrib) then
+				data.complete, data.complete_attrib = s.complete, s.complete_attrib
+			elseif s.complete then
+				print("[te] WARNING: QueuedMovement completion for squad " .. tostring(s.id) .. " lost its arguments in the save")
+			end
+			if s.onTimedout and (type(s.onTimedout_attrib) == "table" or not s.hasTimedoutAttrib) then
+				data.onTimedout, data.onTimedout_attrib = s.onTimedout, s.onTimedout_attrib
+			end
+			QueuedMovement_Data[s.id] = data
+		end
+	end
+end
+
+function QueuedMovement_OnInit()
+	QueuedMovement_InitLocals()
+	Rule_Add(QueuedMovement_Update)
+end
+
+function QueuedMovement_OnGameRestore()
+	QueuedMovement_InitLocals()
+end
+
+Core_RegisterModule("QueuedMovement")

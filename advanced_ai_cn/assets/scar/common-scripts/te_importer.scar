@@ -1,0 +1,16 @@
+
+Import_AbsoluteDir = "./scar/"
+Import_UseAbsoluteDir = false
+
+function TEImport(file)
+	if Import_UseAbsoluteDir then
+		local success, resultOrError = pcall(function()
+			return assert(loadfile(Import_AbsoluteDir..file))()
+		end)
+		if not success then
+			fatal("Error importing file '"..file.."':\n" .. tostring(resultOrError))
+		end
+	else
+		import(file)
+	end
+end

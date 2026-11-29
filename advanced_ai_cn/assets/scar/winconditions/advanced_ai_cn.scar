@@ -1,0 +1,19 @@
+import("winconditions/mode_victorypoint.scar")
+import("winconditions/advancedaipresets.scar")
+import("aai/aai_cn_overrides.scar")
+
+if AAI_Options then
+        AAI_Options.vps = AAI_Options.vps or { value = 500 }
+        AAI_Options.setup_screen = {
+                value = {
+                        enum_items = { show = 1, skip = 2 },
+                        enum_value = 1,
+                },
+        }
+        AAI_Options.setup_overrides = {
+                value = {
+                        enum_items = { off = 1, on = 2 },
+                        enum_value = 2,
+                },
+        }
+end

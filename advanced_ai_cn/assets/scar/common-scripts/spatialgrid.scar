@@ -1,0 +1,356 @@
+local floor = math.floor
+local sqrt = math.sqrt
+local huge = math.huge
+
+---@diagnostic disable: deprecated
+
+---A uniform grid over the map plane.
+---
+---Points live in flat parallel arrays and each cell threads its members through a
+---doubly-linked list of slot indices, so the table count is fixed (seven) no matter
+---how many points are stored -- there is nothing per-point for the GC to trace.
+---
+---Callbacks receive (entry, x, y[, distSq]) rather than a Position; nothing here
+---allocates, so a caller that needs a Position builds it itself.
+---
+---`cellSize` should sit near the density's sweet spot: roughly 8 for a tree holding
+---thousands of points, 16-24 for one holding a few hundred. It is not a correctness
+---knob -- every radius answers correctly at any cell size.
+---@class SpatialGrid
+---@field totalCount integer
+---@field minX number
+---@field minY number
+---@field maxX number
+---@field maxY number
+---@field cellSize number
+---@field invCell number
+---@field cols integer
+---@field rows integer
+---@field head integer[]           head[cell] -> slot, 0 when the cell is empty
+---@field entry any[]              entry[slot], nil when the slot is free
+---@field x number[]
+---@field y number[]
+---@field nextOf integer[]         next slot in the same cell, 0 at the end
+---@field prevOf integer[]         previous slot, or -cell when this slot is the head
+---@field slotOf table<any, integer> entry -> slot
+---@field freeNext integer[]
+---@field freeHead integer
+---@field maxSlot integer
+SpatialGrid = {
+	__skipsave = true,
+}
+
+SpatialGrid.defaultCellSize = 16.0
+
+---@param x number centre x
+---@param y number centre z
+---@param width number
+---@param height number
+---@param cellSize number?
+---@return SpatialGrid
+function SpatialGrid:new(x, y, width, height, cellSize)
+	local cs = cellSize or self.defaultCellSize
+	local minX, minY = x - width * 0.5, y - height * 0.5
+	local cols = floor(width  / cs) + 1
+	local rows = floor(height / cs) + 1
+
+	local head = {}
+	for i = 1, cols * rows do head[i] = 0 end
+
+	local instance = {
+		totalCount = 0,
+		minX     = minX,
+		minY     = minY,
+		maxX     = minX + width,
+		maxY     = minY + height,
+		cellSize = cs,
+		invCell  = 1.0 / cs,
+		cols     = cols,
+		rows     = rows,
+		head     = head,
+		entry    = {},
+		x        = {},
+		y        = {},
+		nextOf   = {},
+		prevOf   = {},
+		slotOf   = {},
+		freeNext = {},
+		freeHead = 0,
+		maxSlot  = 0,
+	}
+	setmetatable(instance, {__index = self})
+	return instance
+end
+
+---@param x number
+---@param y number
+---@param entry any
+function SpatialGrid:Insert(x, y, entry)
+	if self.slotOf[entry] then self:Remove(entry) end
+
+	if x < self.minX then x = self.minX elseif x > self.maxX then x = self.maxX end
+	if y < self.minY then y = self.minY elseif y > self.maxY then y = self.maxY end
+
+	local slot = self.freeHead
+	if slot ~= 0 then
+		self.freeHead = self.freeNext[slot]
+	else
+		slot = self.maxSlot + 1
+		self.maxSlot = slot
+	end
+
+	self.entry[slot] = entry
+	self.x[slot] = x
+	self.y[slot] = y
+	self.slotOf[entry] = slot
+	self.totalCount = self.totalCount + 1
+
+	local ic, nc, nr = self.invCell, self.cols, self.rows
+	local c = floor((x - self.minX) * ic) if c < 0 then c = 0 elseif c >= nc then c = nc - 1 end
+	local r = floor((y - self.minY) * ic) if r < 0 then r = 0 elseif r >= nr then r = nr - 1 end
+	local cell = r * nc + c + 1
+
+	local head = self.head
+	local first = head[cell]
+	self.nextOf[slot] = first
+	self.prevOf[slot] = -cell
+	if first ~= 0 then self.prevOf[first] = slot end
+	head[cell] = slot
+end
+
+---@param entry any
+function SpatialGrid:Remove(entry)
+	local slot = self.slotOf[entry]
+	if not slot then return end
+
+	local nxt, prv = self.nextOf[slot], self.prevOf[slot]
+	if prv < 0 then
+		self.head[-prv] = nxt
+	else
+		self.nextOf[prv] = nxt
+	end
+	if nxt ~= 0 then self.prevOf[nxt] = prv end
+
+	self.entry[slot] = nil
+	self.slotOf[entry] = nil
+	self.freeNext[slot] = self.freeHead
+	self.freeHead = slot
+	self.totalCount = self.totalCount - 1
+end
+
+---@param entry any
+---@return boolean
+function SpatialGrid:Contains(entry)
+	return self.slotOf[entry] ~= nil
+end
+
+---@param entry any
+---@return number? x, number? y
+function SpatialGrid:PositionOf(entry)
+	local slot = self.slotOf[entry]
+	if not slot then return end
+	return self.x[slot], self.y[slot]
+end
+
+---@return integer c0, integer c1, integer r0, integer r1
+function SpatialGrid:CellRange(px, pz, radius)
+	local ic, nc, nr = self.invCell, self.cols, self.rows
+	local c0 = floor((px - radius - self.minX) * ic) if c0 < 0 then c0 = 0 end
+	local c1 = floor((px + radius - self.minX) * ic) if c1 >= nc then c1 = nc - 1 end
+	local r0 = floor((pz - radius - self.minY) * ic) if r0 < 0 then r0 = 0 end
+	local r1 = floor((pz + radius - self.minY) * ic) if r1 >= nr then r1 = nr - 1 end
+	return c0, c1, r0, r1
+end
+
+---@param pos Position
+---@param radius number
+---@param filter? fun(entry:any, distSq:number, x:number, y:number):boolean
+---@return integer
+function SpatialGrid:Count(pos, radius, filter)
+	local px, pz = pos.x, pos.z
+	local c0, c1, r0, r1 = self:CellRange(px, pz, radius)
+	local head, nextOf, X, Y, E = self.head, self.nextOf, self.x, self.y, self.entry
+	local nc = self.cols
+	local radiusSq = radius * radius
+	local count = 0
+	for r = r0, r1 do
+		local base = r * nc + 1
+		for c = c0, c1 do
+			local i = head[base + c]
+			while i ~= 0 do
+				local dx, dy = X[i] - px, Y[i] - pz
+				local distSq = dx*dx + dy*dy
+				if distSq < radiusSq and (not filter or filter(E[i], distSq, X[i], Y[i])) then
+					count = count + 1
+				end
+				i = nextOf[i]
+			end
+		end
+	end
+	return count
+end
+
+---@param fn fun(entry:any, x:number, y:number, distSq:number):boolean|nil return true to stop
+---@param pos Position
+---@param radius number
+---@return boolean didEarlyExit
+function SpatialGrid:Query_ForEach(fn, pos, radius)
+	local px, pz = pos.x, pos.z
+	local c0, c1, r0, r1 = self:CellRange(px, pz, radius)
+	local head, nextOf, X, Y, E = self.head, self.nextOf, self.x, self.y, self.entry
+	local nc = self.cols
+	local radiusSq = radius * radius
+	for r = r0, r1 do
+		local base = r * nc + 1
+		for c = c0, c1 do
+			local i = head[base + c]
+			while i ~= 0 do
+				local nxt = nextOf[i]
+				local dx, dy = X[i] - px, Y[i] - pz
+				local distSq = dx*dx + dy*dy
+				if distSq < radiusSq then
+					if fn(E[i], X[i], Y[i], distSq) then return true end
+				end
+				i = nxt
+			end
+		end
+	end
+	return false
+end
+
+---@param result any[]
+---@param pos Position
+---@param radius number
+---@param filter? fun(entry:any, distSq:number, x:number, y:number):boolean
+function SpatialGrid:Query(result, pos, radius, filter)
+	local px, pz = pos.x, pos.z
+	local c0, c1, r0, r1 = self:CellRange(px, pz, radius)
+	local head, nextOf, X, Y, E = self.head, self.nextOf, self.x, self.y, self.entry
+	local nc = self.cols
+	local radiusSq = radius * radius
+	local n = #result
+	for r = r0, r1 do
+		local base = r * nc + 1
+		for c = c0, c1 do
+			local i = head[base + c]
+			while i ~= 0 do
+				local dx, dy = X[i] - px, Y[i] - pz
+				local distSq = dx*dx + dy*dy
+				if distSq < radiusSq then
+					local e = E[i]
+					if not filter or filter(e, distSq, X[i], Y[i]) then
+						n = n + 1
+						result[n] = e
+					end
+				end
+				i = nextOf[i]
+			end
+		end
+	end
+end
+
+---@param pos Position
+---@param radius number
+---@param filter? fun(entry:any, distSq:number, x:number, y:number):boolean
+---@return any? entry, number? x, number? y
+function SpatialGrid:Any(pos, radius, filter)
+	local px, pz = pos.x, pos.z
+	local c0, c1, r0, r1 = self:CellRange(px, pz, radius)
+	local head, nextOf, X, Y, E = self.head, self.nextOf, self.x, self.y, self.entry
+	local nc = self.cols
+	local radiusSq = radius * radius
+	for r = r0, r1 do
+		local base = r * nc + 1
+		for c = c0, c1 do
+			local i = head[base + c]
+			while i ~= 0 do
+				local dx, dy = X[i] - px, Y[i] - pz
+				local distSq = dx*dx + dy*dy
+				if distSq < radiusSq then
+					local e = E[i]
+					if not filter or filter(e, distSq, X[i], Y[i]) then
+						return e, X[i], Y[i]
+					end
+				end
+				i = nextOf[i]
+			end
+		end
+	end
+end
+
+---@param pos Position
+---@param radius number? nil scans every point
+---@param filter? fun(entry:any, distSq:number, x:number, y:number):boolean
+---@return any? entry, number? dist, number? x, number? y
+function SpatialGrid:Closest(pos, radius, filter)
+	local px, pz = pos.x, pos.z
+	local X, Y, E = self.x, self.y, self.entry
+	local best, bestSq = nil, huge
+
+	if not radius then
+		for i = 1, self.maxSlot do
+			local e = E[i]
+			if e ~= nil then
+				local dx, dy = X[i] - px, Y[i] - pz
+				local distSq = dx*dx + dy*dy
+				if distSq < bestSq and (not filter or filter(e, distSq, X[i], Y[i])) then
+					best, bestSq = i, distSq
+				end
+			end
+		end
+		if not best then return nil, nil, nil, nil end
+		return E[best], sqrt(bestSq), X[best], Y[best]
+	end
+
+	local c0, c1, r0, r1 = self:CellRange(px, pz, radius)
+	local head, nextOf = self.head, self.nextOf
+	local nc = self.cols
+	bestSq = radius * radius
+	for r = r0, r1 do
+		local base = r * nc + 1
+		for c = c0, c1 do
+			local i = head[base + c]
+			while i ~= 0 do
+				local dx, dy = X[i] - px, Y[i] - pz
+				local distSq = dx*dx + dy*dy
+				if distSq < bestSq then
+					local e = E[i]
+					if not filter or filter(e, distSq, X[i], Y[i]) then
+						best, bestSq = i, distSq
+					end
+				end
+				i = nextOf[i]
+			end
+		end
+	end
+	if not best then return nil, radius, nil, nil end
+	return E[best], sqrt(bestSq), X[best], Y[best]
+end
+
+---@param result any[]
+---@param filter? fun(entry:any, x:number, y:number):boolean
+function SpatialGrid:GetAll(result, filter)
+	local X, Y, E = self.x, self.y, self.entry
+	local n = #result
+	for i = 1, self.maxSlot do
+		local e = E[i]
+		if e ~= nil and (not filter or filter(e, X[i], Y[i])) then
+			n = n + 1
+			result[n] = e
+		end
+	end
+end
+
+---Iterates every entry. Removing the *current* entry from inside fn is safe.
+---@param fn fun(entry:any, x:number, y:number):boolean|nil return true to stop
+---@return boolean didEarlyExit
+function SpatialGrid:ForEach(fn)
+	local X, Y, E = self.x, self.y, self.entry
+	for i = self.maxSlot, 1, -1 do
+		local e = E[i]
+		if e ~= nil then
+			if fn(e, X[i], Y[i]) then return true end
+		end
+	end
+	return false
+end

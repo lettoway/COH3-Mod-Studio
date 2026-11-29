@@ -1,0 +1,1570 @@
+-- Combat odds from the baked DPS tables. AAI_DPS_Data is written by dpsgen --emit-scar from the
+-- game's own instances and shipped with the AI mod; a host mod that tunes weapons imports its
+-- own table after this file and marks the side, which is what trusts it without a fingerprint.
+-- Everything here is a pure function of table rows and a few live readings (health, cover,
+-- rank, moving), so the same arithmetic runs under the harness with no engine at all.
+
+AAI_DPS = {}
+
+local max = math.max
+local min = math.min
+local floor = math.floor
+local sqrt = math.sqrt
+local abs = math.abs
+local acos = math.acos
+local deg = math.deg
+local sbyte = string.byte
+
+-- Fingerprint counters, created on first use so a load keeps the restored verdict.
+---@type { checked: integer, mismatched: integer, verdict: boolean? }?
+AAI_DPS_Var = nil
+
+local function var()
+	if not AAI_DPS_Var then AAI_DPS_Var = { checked = 0, mismatched = 0, verdict = nil } end
+	return AAI_DPS_Var
+end
+
+---@class AAI_DPS_Side
+---@field row table the squad's table row
+---@field hp number hitpoints now
+---@field cover integer 0 none, 1 light, 2 heavy, 3 garrison
+---@field moving boolean
+---@field vet integer 0..3
+---@field strength number weapons left as a fraction of the loadout, 0..1
+---@field ts number? target size override
+---@field arm number? armor override
+---@field state integer? 0 fighting, 1 suppressed, 2 pinned or retreating
+---@field retreating boolean? state 2 because it is leaving: it never fades back into the fight
+---@field stateP number? the chance the state still holds (a walk's later moments); 1 when nil
+---@field plate integer? a vehicle's plate a shot strikes, 1 front, 2 side, 3 rear (AAI_DPS.PlateSide)
+---@field plateArm number? that plate's armour
+---@field plateMult number? the multiple of the chance to penetrate it a taken-over weapon gets at the shot's angle
+---@field plateDmg number? that zone's damage multiplier
+---@field plateReach number? metres from the vehicle's centre to the face struck, along the shot (TE's model only)
+---@field coverShare number? the share its light or heavy cover shelters it from the shooter read (AAI_Trade); whole when nil
+
+---A blueprint name as the tables key it. One the mod adds reads `<mod id>:<name>` from BP_GetName
+---(its scoped G43s, for one), and the tables have the bare name: unstripped, a member holding one
+---read as unarmed.
+---@param name string
+---@return string
+function AAI_DPS.Key(name)
+	return name:match("^%x+:(.+)$") or name
+end
+
+---@param bpName string
+---@return table?
+function AAI_DPS.Row(bpName)
+	local D = AAI_DPS_Data
+	return D and D.squads[AAI_DPS.Key(bpName)] or nil
+end
+
+---@param bpName string
+---@return table?
+function AAI_DPS.Entity(bpName)
+	local D = AAI_DPS_Data
+	return D and D.entities[AAI_DPS.Key(bpName)] or nil
+end
+
+---One weapon by the name `BP_GetName` gives a weapon blueprint: the squad rows' damage fields for one
+---of it, plus the stop it takes (pre / brst / free). A table that carries `weaponsAll` has a row for
+---every weapon the AI can meet, with `mov` and `still`; an older one only for the weapons that cannot
+---be fired on the move, and nil for the rest. Nil for a table baked before the section existed.
+---@param wpnName string
+---@return table?
+function AAI_DPS.Weapon(wpnName)
+	local D = AAI_DPS_Data
+	return D and D.weapons and D.weapons[AAI_DPS.Key(wpnName)] or nil
+end
+
+---Whether a weapon row is one that has to be stood still to fire: `still` on a table that marks it,
+---and every row of an older table, which carried no other kind.
+---@param row table
+---@return boolean
+function AAI_DPS.StandStill(row)
+	return row.still ~= false
+end
+
+---The share of a weapon's firing cycle it spends unable to fire, which is what a squad carrying it
+---can spend walking for nothing: high for a launcher with a long reload, low for one that is mostly
+---firing. 0 when the row says nothing.
+---@param row table
+---@return number
+function AAI_DPS.FreeShare(row)
+	local cycle = (row.pre or 0.0) + (row.brst or 0.0) + (row.free or 0.0)
+	if cycle <= 0.0 then return 0.0 end
+	return (row.free or 0.0) / cycle
+end
+
+---The stop a weapon row takes at `d`, in seconds: from a halt to the first round, the volley, and the
+---time after it the weapon could not fire anyway. Read on the grid where the table carries it there,
+---since a launcher's aim takes the range's aim bracket; an older table has the mid-range values alone.
+---@param row table
+---@param d number
+---@return number pre
+---@return number brst
+---@return number free
+function AAI_DPS.StopAt(row, d)
+	if row.spre then
+		return AAI_DPS.At(row.spre, d, math.huge), AAI_DPS.At(row.sbrst, d, math.huge), AAI_DPS.At(row.sfree, d, math.huge)
+	end
+	return row.pre or 0.0, row.brst or 0.0, row.free or 0.0
+end
+
+---True while the table can be believed: a host-supplied side always, the game's own side until
+---the squads seen say the tuning under it is not the one it was baked from.
+---@return boolean
+function AAI_DPS.Trusted()
+	local D = AAI_DPS_Data
+	if not D then return false end
+	if D.side ~= "vanilla" then return true end
+	return var().verdict ~= false
+end
+
+---Compare a freshly seen squad's member hitpoints with the table's, once per squad, and settle
+---the verdict after enough samples. Mixed loadouts (a gun and its crew) are skipped: one member
+---says nothing about the average.
+---@param squad Squad
+---@param bpName string
+function AAI_DPS.Check(squad, bpName)
+	local D = AAI_DPS_Data
+	if not D or D.side ~= "vanilla" then return end
+	local v = var()
+	if v.verdict ~= nil then return end
+	local row = D.squads[AAI_DPS.Key(bpName)]
+	if not row or row.n < 1 then return end
+	local first = row.ents[1]
+	for i = 2, #row.ents do
+		if row.ents[i] ~= first then return end
+	end
+	if Squad_AliveCount(squad) < 1 then return end
+	local live = Entity_GetHealthMax(Squad_EntityAt(squad, 0))
+	local baked = row.hp / row.n
+	if baked <= 0 then return end
+	v.checked = v.checked + 1
+	if math.abs(live - baked) > baked * AAI_Personality.DPS_FingerprintTolerance then
+		v.mismatched = v.mismatched + 1
+	end
+	if v.checked >= AAI_Personality.DPS_FingerprintSamples then
+		v.verdict = v.mismatched <= v.checked * AAI_Personality.DPS_FingerprintMaxMismatch
+		if not v.verdict then
+			print(string.format("[AAI] DPS table (%s) does not match this tuning: %d of %d squads off; combat odds off",
+				D.side, v.mismatched, v.checked))
+		end
+	end
+end
+
+---Linear interpolation on the table's distance grid; nothing past the squad's range. With `edge`, the
+---weapon's own range, the segment that holds it is read by DPS_RangeEdge: the grid point past the range
+---holds the bake's 0 (a ratio's filler), not a reading, and interpolating to it fades the fire out a
+---step early. A ratio read (cover, move) passes the range here and no cut-off as `rmax`. A read that
+---fell in that segment also returns the mode it read, which a caller reading more arrays at the same
+---distance passes back as `mode` rather than reading the setting again. As the last argument of a call it
+---passes that on too: wrap it in parentheses there.
+---@param arr number[]
+---@param d number
+---@param rmax number 0 at and past this
+---@param edge number? where the weapon's range ends, for DPS_RangeEdge; nil reads every segment straight
+---@param mode integer? DPS_RangeEdge as already read
+---@return number
+---@return integer? mode the mode, when the read fell in the segment holding `edge`
+function AAI_DPS.At(arr, d, rmax, edge, mode)
+	if d >= rmax then return 0.0 end
+	local grid = AAI_DPS_Data.grid
+	local n = #grid
+	if d <= grid[1] then return arr[1] end
+	if d >= grid[n] then return arr[n] end
+	local step = grid[2] - grid[1]
+	local k = floor((d - grid[1]) / step) + 1
+	if k >= n then return arr[n] end
+	local f = (d - grid[k]) / step
+	if edge and edge < grid[k + 1] and edge > grid[k] then
+		mode = mode or AAI_Personality.DPS_RangeEdge or 0
+		if mode == 2 or (mode == 1 and k == 1) then return arr[k], mode end
+		if mode == 1 then
+			local v = arr[k] + (arr[k] - arr[k - 1]) * f
+			return v > 0.0 and v or 0.0, mode
+		end
+		return arr[k] + (arr[k + 1] - arr[k]) * f, mode
+	end
+	return arr[k] + (arr[k + 1] - arr[k]) * f
+end
+
+---The share of its fire an attacker still puts out: DPS_SuppressedFire suppressed, nothing pinned or retreating.
+---@param att AAI_DPS_Side
+---@return number
+local function attackerFire(att)
+	local held = att.state or 0
+	if held <= 0 then return 1.0 end
+	local p = att.stateP or 1.0
+	return (held == 2) and (1.0 - p) or (1.0 - p + p * AAI_Personality.DPS_SuppressedFire)
+end
+
+---A row's accuracy on a target at `d`: against a suppressed or pinned one the row's `sac` / `pac`, against a
+---retreating one DPS_RetreatTakenAcc.
+---@param A table the attacker's row
+---@param tgt AAI_DPS_Side
+---@param d number
+---@param rmax number
+---@param edge number?
+---@param mode integer?
+---@return number
+local function accuracyOn(A, tgt, d, rmax, edge, mode)
+	local acc = AAI_DPS.At(A.acc, d, rmax, edge, mode)
+	local taken = tgt.state or 0
+	if taken > 0 and not tgt.retreating then
+		local p = tgt.stateP or 1.0
+		local m
+		if taken == 1 then m = A.sac else m = A.pac end
+		-- dpsgen bakes 0 for a weapon whose multiplier leaf is missing; that is no multiplier at all
+		if not m or m <= 0.0 then
+			m = (taken == 1) and AAI_Personality.DPS_VsSuppressedAcc or AAI_Personality.DPS_VsPinnedAcc
+		end
+		acc = acc * (1.0 - p + p * m)
+	end
+	if tgt.retreating then acc = acc * AAI_Personality.DPS_RetreatTakenAcc end
+	return acc
+end
+
+---What a shell keeps of its damage through a plate, the tables' rule for hits, blast and strikes: penetration
+---over armour, at most 1 and nothing under 0.03, and `defl` of what is deflected.
+---@param pen number
+---@param arm number
+---@param defl number
+---@return number
+local function throughPlate(pen, arm, defl)
+	local p = pen / arm
+	if p < 0.03 then p = 0.0 elseif p > 1.0 then p = 1.0 end
+	return p + (1.0 - p) * defl
+end
+
+---One row's direct hits at `d` -- a squad's, a live one or one weapon's -- before the attacker's rank, weapons
+---left and fire. `defl` is what a deflected hit deals and `m` the row's multipliers against the target's unit
+---types (a weapon row's `tm[tk]`: a accuracy, d damage, p penetration); a squad row passes 0 and nil.
+---@param A table
+---@param tgt AAI_DPS_Side
+---@param T table the target's row
+---@param d number
+---@param moving boolean?
+---@param defl number
+---@param m table?
+---@param arm number? the armour struck, when a plate is read (else the side's or the row's)
+---@return number
+local function directHits(A, tgt, T, d, moving, defl, m, arm)
+	local rmax = A.rmax
+	local dmg, mode = AAI_DPS.At(A.dmg, d, rmax, rmax)
+	if dmg <= 0.0 then return 0.0 end
+	-- Every array is read at the same distance: the edge segment for one is the edge segment for all.
+	local edge = mode and rmax
+	local acc = accuracyOn(A, tgt, d, rmax, edge, mode)
+	local pen = AAI_DPS.At(A.pen, d, rmax, edge, mode)
+	if m then acc, dmg, pen = acc * (m.a or 1.0), dmg * (m.d or 1.0), pen * (m.p or 1.0) end
+	local hit = min(1.0, acc * (tgt.ts or T.ts))
+	local e = dmg * hit * throughPlate(pen, max(0.01, arm or tgt.arm or T.arm), defl)
+	if tgt.retreating then e = e * AAI_Personality.DPS_RetreatTakenDamage end
+	local cover = tgt.cover or 0
+	if cover > 0 and not (A.pb and d < AAI_DPS_Data.pb_range) then
+		local cv = (cover == 1 and A.cvl) or (cover == 2 and A.cvh) or A.cvg
+		-- a ratio, so it is read on the grid without the range cut-off dmg already applied
+		local taken = AAI_DPS.At(cv, d, 1e9, edge, mode)
+		-- The table is the game's own multiplier and is believed: green cover is worth about
+		-- four times the survival in a small-arms fight, and a model that does not think so
+		-- cannot judge either a push or a stand. The credits exist to damp it if a measurement
+		-- ever justifies that; they are 1.0 and the reading that suggested otherwise was
+		-- confounded -- the squads measured in cover were the ones being fought, and much of
+		-- what hit them was inside point blank, where cover is off anyway.
+		local credit = (cover == 1 and AAI_Personality.DPS_CoverCreditLight)
+			or (cover == 2 and AAI_Personality.DPS_CoverCreditHeavy) or 1.0
+		if credit < 1.0 then taken = 1.0 - (1.0 - taken) * credit end
+		-- Cover switches off inside pb_range -- 5 m in TE, 10 in vanilla -- and the game tests
+		-- it per entity, while this reads one distance between two squad centres. Two squads are
+		-- several metres wide each, so a little above the line some models are already inside it.
+		-- The benefit fades in over DPS_PointBlankSpread instead of appearing whole at the line.
+		if A.pb then
+			local over = d - AAI_DPS_Data.pb_range
+			local spread = AAI_Personality.DPS_PointBlankSpread
+			if spread > 0.0 and over < spread then
+				taken = taken + (1.0 - taken) * (1.0 - over / spread)
+			end
+		end
+		-- Cover shelters from one side: what it saves, by the share it shelters from the shooter (AAI_Trade's reads).
+		local share = tgt.coverShare
+		if share then taken = 1.0 - (1.0 - taken) * share end
+		e = e * taken
+	end
+	if moving then e = e * AAI_DPS.At(A.mov, d, 1e9, edge, mode) end
+	return e
+end
+
+---Direct hits on a vehicle, weapon by weapon of what the row fires (`wl`; a weapon row is its own), each at its
+---own hit chance, penetration, deflection and multipliers against the target's unit types. The damage-weighted
+---row would price a tank's machine guns at its gun's penetration and lend its gun their hit chance. Nil for a
+---row that lists nothing, which is priced whole.
+---@param A table
+---@param tgt AAI_DPS_Side
+---@param T table the target's row
+---@param d number
+---@param moving boolean?
+---@return number?
+local function armourHits(A, tgt, T, d, moving)
+	local tk = T.tk
+	local wl = A.wl
+	if not wl then
+		if not A.cls then return nil end
+		return directHits(A, tgt, T, d, moving, A.df or 0.0, tk and A.tm and A.tm[tk], tgt.plateArm)
+	end
+	local rows = AAI_DPS_Data.weapons
+	if not rows then return nil end
+	local e = 0.0
+	for i = 1, #wl, 2 do
+		local w = rows[wl[i]]
+		if w then
+			e = e + wl[i + 1] * directHits(w, tgt, T, d, moving, w.df or 0.0, tk and w.tm and w.tm[tk],
+				tgt.plateArm and AAI_DPS.PlateArm(tgt, wl[i]))
+		end
+	end
+	return e
+end
+
+---Expected damage per second one side does to the other at a distance: the baked rate against
+---a size-1, armor-1 target, rescaled for the target's size and armor, its cover (unless inside
+---point-blank range for a point-blank weapon), the attacker's rank, its weapons left, and the
+---move penalty when it is walking. A suppressed attacker fires DPS_SuppressedFire of it and a
+---pinned or retreating one nothing; a suppressed or pinned target is hit at the attacker row's
+---accuracy against those states (`sac`, `pac`), DPS_VsSuppressedAcc / DPS_VsPinnedAcc for a row
+---baked without them or with 0, and a retreating one at DPS_RetreatTakenAcc and DPS_RetreatTakenDamage.
+---A vehicle is priced weapon by weapon (armourHits). Direct hits only: what shells do to a vehicle hull
+---beyond them is AAI_DPS.HullBlast. `byWeapon` prices any target weapon by weapon, with each weapon's multipliers
+---against its unit types: a structure, whose armour the damage-weighted row reads at its rifles' penetration.
+---@param att AAI_DPS_Side
+---@param tgt AAI_DPS_Side
+---@param d number
+---@param byWeapon boolean?
+---@return number
+function AAI_DPS.Damage(att, tgt, d, byWeapon)
+	local A, T = att.row, tgt.row
+	if not A or not T then return 0.0 end
+	local fire = attackerFire(att)
+	if fire <= 0.0 then return 0.0 end
+	local e = (T.veh or byWeapon) and armourHits(A, tgt, T, d, att.moving)
+		or directHits(A, tgt, T, d, att.moving, 0.0, nil, tgt.plateArm)
+	if e <= 0.0 then return 0.0 end
+	local vet = att.vet or 0
+	if vet > 0 then e = e * A.vet[min(3, vet)] end
+	if tgt.plateDmg then e = e * tgt.plateDmg end
+	return e * (att.strength or 1.0) * fire
+end
+
+---The armour a weapon reads on a side's plate (AAI_DPS.PlateSide): the plate's, over the angle's chance multiple for a
+---weapon TE's armour model takes over (TE_ArmorModel.weapons), which is what it applies to the penetration roll. Nil
+---without a plate.
+---@param tgt AAI_DPS_Side
+---@param wname string the weapon row's name
+---@return number?
+function AAI_DPS.PlateArm(tgt, wname)
+	local arm = tgt.plateArm
+	local mult = tgt.plateMult
+	if arm and mult and mult ~= 1.0 then
+		local model = rawget(_G, "TE_ArmorModel")
+		if model and model.weapons and model.weapons[wname] then arm = arm / mult end
+	end
+	return arm
+end
+
+---The plate a level shot from (sx, sz) strikes on a vehicle at (px, pz) facing (hx, hz), its armour, the multiple of
+---the chance to penetrate it a taken-over weapon gets, and the zone's damage multiplier. With TE's armour model on
+---(TE_ArmorModel, TEArmor_Math, TE_ArmorEnabled, read through rawget: absent in the AAI mod) and the vehicle in it, the
+---face of its hull box the line to the box's centre enters and the angle off that face (TEArmor_Math.chanceMultiple),
+---and the zone's multiplier from the model; otherwise the front or rear within DPS_PlateCos of the heading, square,
+---the rear DPS_RearDamage times. The armour is the entity row's arm, side or rear. With the model, also how far the
+---face struck stands from the centre along the shot: the game reaches a hull, not its centre.
+---@param ent table the vehicle's entity row (AAI_DPS.Entity)
+---@param name string its entity blueprint name
+---@param px number
+---@param pz number
+---@param hx number its heading
+---@param hz number
+---@param sx number the shooter
+---@param sz number
+---@return integer zone 1 front, 2 side, 3 rear
+---@return number arm
+---@return number mult
+---@return number dmg
+---@return number? reach metres from the centre to the face struck
+function AAI_DPS.Plate(ent, name, px, pz, hx, hz, sx, sz)
+	local hl = sqrt(hx * hx + hz * hz)
+	if hl < 1e-6 then return 1, ent.arm, 1.0, 1.0 end
+	hx, hz = hx / hl, hz / hl
+	local rx, rz = hz, -hx
+	local zone, mult, dmg, reach = 1, 1.0, 1.0, nil
+	local tm = rawget(_G, "TEArmor_Math")
+	local model = tm and rawget(_G, "TE_ArmorEnabled") and rawget(_G, "TE_ArmorModel")
+	local veh = model and model.vehicles and model.vehicles[AAI_DPS.Key(name)]
+	local box = veh and model.parts[veh.hull]
+	if box then
+		local cx, cz = px + rx * box[1] + hx * box[3], pz + rz * box[1] + hz * box[3]
+		local ux, uz = sx - cx, sz - cz
+		local lx, lz = ux * rx + uz * rz, ux * hx + uz * hz
+		local len = sqrt(lx * lx + lz * lz)
+		if len < 1e-6 then return 1, ent.arm, 1.0, 1.0 end
+		local along
+		if abs(lz) * box[4] >= abs(lx) * box[6] then
+			zone, along = lz >= 0.0 and 1 or 3, abs(lz)
+		else
+			zone, along = 2, abs(lx)
+		end
+		mult = tm.chanceMultiple(deg(acos(min(1.0, along / len))))
+		dmg = veh.dmg and veh.dmg[zone] or 1.0
+		local rx2 = abs(lx) > 1e-6 and box[4] * len / abs(lx) or math.huge
+		local rz2 = abs(lz) > 1e-6 and box[6] * len / abs(lz) or math.huge
+		reach = min(rx2, rz2)
+	else
+		local P = AAI_Personality
+		local ux, uz = sx - px, sz - pz
+		local len = sqrt(ux * ux + uz * uz)
+		local cos = len > 1e-6 and (ux * hx + uz * hz) / len or 1.0
+		if cos >= P.DPS_PlateCos then zone = 1 elseif cos <= -P.DPS_PlateCos then zone = 3 else zone = 2 end
+		if zone == 3 then dmg = P.DPS_RearDamage end
+	end
+	local arm = ent.arm
+	if zone == 2 then arm = ent.side or arm elseif zone == 3 then arm = ent.rear or arm end
+	return zone, arm, mult, dmg, reach
+end
+
+---A vehicle's side as a shot from (sx, sz) meets it: `side`'s fields copied into `out` (a new table when nil) with the
+---plate it strikes (AAI_DPS.Plate), which AAI_DPS.Damage and AAI_DPS.Rounds read.
+---@param side AAI_DPS_Side
+---@param ent table the vehicle's entity row
+---@param name string its entity blueprint name
+---@param px number
+---@param pz number
+---@param hx number
+---@param hz number
+---@param sx number
+---@param sz number
+---@param out AAI_DPS_Side?
+---@return AAI_DPS_Side
+function AAI_DPS.PlateSide(side, ent, name, px, pz, hx, hz, sx, sz, out)
+	local o = out or {}
+	o.row, o.hp, o.cover, o.moving, o.vet, o.strength = side.row, side.hp, side.cover, side.moving, side.vet, side.strength
+	o.ts, o.arm, o.state, o.retreating, o.stateP = side.ts, side.arm, side.state, side.retreating, side.stateP
+	o.plate, o.plateArm, o.plateMult, o.plateDmg, o.plateReach = AAI_DPS.Plate(ent, name, px, pz, hx, hz, sx, sz)
+	---@cast o AAI_DPS_Side
+	return o
+end
+
+---A side's fire on a vehicle as rounds, into `out` one entry per weapon of the row (`wl`, in its order, so two calls
+---for the same side line up): `n` of it, each firing a round every `cycle` seconds (pre + brst + free, AAI_DPS.StopAt
+---at `d`) from `pre` on, a round dealing `dmg` at `chance` -- its whole damage (the row's dmg x the cycle, times the
+---weapon's damage against the target and the zone's) when the mean allows -- so that the mean per second is
+---AAI_DPS.Damage's. A weapon that cannot hurt it deals 0. A row priced whole and a target that is not a vehicle are one
+---stream, the mean each second, certain; so is a weapon with no cycle. Shells bursting beyond the hits count too: on
+---a squad on foot its blast (AAI_DPS.SquadBlast) in that stream, on a vehicle what strikes or bursts by its hull
+---(AAI_DPS.HullBlast) as a certain stream of its own after the weapons'.
+---@param att AAI_DPS_Side
+---@param tgt AAI_DPS_Side
+---@param d number
+---@param out table[]
+---@return integer entries
+---@return number mean per second
+function AAI_DPS.Rounds(att, tgt, d, out)
+	local A, T = att.row, tgt.row
+	local rows = AAI_DPS_Data and AAI_DPS_Data.weapons
+	local n = 0
+	local function put(k, dmg, chance, pre, cycle)
+		n = n + 1
+		local r = out[n]
+		if not r then r = {}; out[n] = r end
+		r.n, r.dmg, r.chance, r.pre, r.cycle = k, dmg, chance, pre, cycle
+	end
+	local mean = 0.0
+	if not A or not T or not T.veh or not A.wl or not rows then
+		mean = AAI_DPS.Damage(att, tgt, d)
+		if T and T.veh then mean = mean + AAI_DPS.HullBlast(att, tgt, d)
+		elseif T then mean = mean + AAI_DPS.SquadBlast(att, tgt, d) end
+		put(1, mean, 1.0, 1.0, 1.0)
+	else
+		local fire = attackerFire(att)
+		local scale = fire * (att.strength or 1.0) * (tgt.plateDmg or 1.0)
+		local vet = att.vet or 0
+		if vet > 0 then scale = scale * A.vet[min(3, vet)] end
+		local tk, wl = T.tk, A.wl
+		for i = 1, #wl, 2 do
+			local w = rows[wl[i]]
+			local k = wl[i + 1]
+			local e = 0.0
+			local m = w and tk and w.tm and w.tm[tk]
+			if w and fire > 0.0 then
+				e = k * directHits(w, tgt, T, d, att.moving, w.df or 0.0, m, AAI_DPS.PlateArm(tgt, wl[i])) * scale
+			end
+			local pre, brst, free = 1.0, 0.0, 0.0
+			if w then pre, brst, free = AAI_DPS.StopAt(w, d) end
+			local cycle = pre + brst + free
+			if e > 0.0 then mean = mean + e end
+			if e <= 0.0 then
+				put(k, 0.0, 0.0, pre, max(1.0, cycle))
+			elseif cycle <= 0.0 then
+				put(1, e, 1.0, 1.0, 1.0)
+			else
+				local per = e * cycle / k
+				local whole = AAI_DPS.At(w.dmg, d, w.rmax, w.rmax) * cycle * (m and m.d or 1.0) * (tgt.plateDmg or 1.0)
+				if whole > per then put(k, whole, per / whole, pre, cycle) else put(k, per, 1.0, pre, cycle) end
+			end
+		end
+		local hb = AAI_DPS.HullBlast(att, tgt, d)
+		if hb > 0.0 then
+			mean = mean + hb
+			put(1, hb, 1.0, 1.0, 1.0)
+		end
+	end
+	for i = #out, n + 1, -1 do out[i] = nil end
+	return n, mean
+end
+
+---A weapon row's array on the blast grid: 0 below `lo` and past `hi`, the weapon's own range, since the bake
+---holds the edge value on the grid point either side of it.
+---@param arr number[]
+---@param d number
+---@param lo number
+---@param hi number
+---@return number
+local function onBlastGrid(arr, d, lo, hi)
+	if d < lo or d > hi then return 0.0 end
+	local bg = AAI_DPS_Data.bgrid
+	local n = #bg
+	if d <= bg[1] then return arr[1] end
+	if d >= bg[n] then return arr[n] end
+	local step = bg[2] - bg[1]
+	local k = floor((d - bg[1]) / step) + 1
+	return arr[k] + (arr[k + 1] - arr[k]) * (d - bg[k]) / step
+end
+
+---A direct-fire row's misses that still strike the hull or burst beside it, per second at `d`: the share of a
+---miss that strikes (`dsh`, scaled to the target's hull by `bhx`) at the row's damage and penetration, and the
+---bursts beside it (`dbv` at `dbp`, by `bvx`), against the hit chance the row's hits are read at.
+---@param A table a squad, live or weapon row
+---@param tgt AAI_DPS_Side
+---@param T table the target's row
+---@param d number
+---@param arm number the target's front armour
+---@param moving boolean?
+---@param defl number
+---@param m table? the row's multipliers against the target's unit types (`tm[tk]`)
+---@return number
+local function missStrikes(A, tgt, T, d, arm, moving, defl, m)
+	local rmax = A.rmax
+	local dmg, mode = AAI_DPS.At(A.dmg, d, rmax, rmax)
+	if dmg <= 0.0 then return 0.0 end
+	local edge = mode and rmax
+	local ma, mp = m and m.a or 1.0, m and m.p or 1.0
+	local miss = 1.0 - min(1.0, accuracyOn(A, tgt, d, rmax, edge, mode) * ma * (tgt.ts or T.ts))
+	if miss <= 0.0 then return 0.0 end
+	local e = miss * (dmg * AAI_DPS.At(A.dsh, d, rmax, edge, mode) * (T.bhx or 1.0)
+			* throughPlate(AAI_DPS.At(A.pen, d, rmax, edge, mode) * mp, arm, defl)
+		+ AAI_DPS.At(A.dbv, d, rmax, edge, mode) * (T.bvx or 1.0) * throughPlate((A.dbp or 0.0) * mp, arm, defl))
+	if moving then e = e * AAI_DPS.At(A.mov, d, 1e9, edge, mode) end
+	return e
+end
+
+---What shells do to a vehicle hull beyond the hits AAI_DPS.Damage prices, per second at `d`. A lobbed shell
+---(an HE assault gun, a Stummel, a mortar) has no hit roll and is out of the direct arrays altogether: its
+---strikes on the hull and bursts beside it are priced per weapon of what the row fires (`wl`), each with its
+---own multipliers against the target's unit types. A direct-fire shell that misses may still strike the hull
+---or burst beside it (missStrikes): per weapon too, against the hit chance Damage reads each weapon at, so the
+---misses and the hits add up to every shell fired. Each through the target's front armour with the weapon's
+---deflection damage; the attacker's state, weapons left, movement and blast veterancy apply as in Damage. 0
+---against a target that is not a vehicle, or from a table baked without the blast keys.
+---@param att AAI_DPS_Side
+---@param tgt AAI_DPS_Side
+---@param d number
+---@return number
+function AAI_DPS.HullBlast(att, tgt, d)
+	local A, T = att.row, tgt.row
+	if not A or not T or not T.veh then return 0.0 end
+	local fire = attackerFire(att)
+	if fire <= 0.0 then return 0.0 end
+	local D = AAI_DPS_Data
+	local arm = max(0.01, tgt.arm or T.arm)
+	local x = 0.0
+	local wl, rows = A.wl, D.weapons
+	local tk = T.tk
+	if wl and rows then
+		local blast = D.bgrid ~= nil
+		for i = 1, #wl, 2 do
+			local w = rows[wl[i]]
+			if w and (w.dsh or (blast and w.bh)) then
+				local m = tk and w.tm and w.tm[tk]
+				local md, mp = m and m.d or 1.0, m and m.p or 1.0
+				local e = 0.0
+				if blast and w.bh then
+					local lo, hi, defl = w.bmin or 0.0, w.bmax or 0.0, w.bdf or 0.0
+					e = onBlastGrid(w.bh, d, lo, hi) * (T.bha or 1.0) * throughPlate(w.bhp * mp, arm, defl)
+						+ onBlastGrid(w.bv, d, lo, hi) * throughPlate(w.bpen * mp, arm, defl)
+					if att.moving then e = e * (w.bmv or 0.0) end
+				end
+				if w.dsh then e = e + missStrikes(w, tgt, T, d, arm, att.moving, w.df or 0.0, m) end
+				x = x + wl[i + 1] * md * e
+			end
+		end
+	elseif A.dsh then
+		local m = A.cls and tk and A.tm and A.tm[tk]
+		x = missStrikes(A, tgt, T, d, arm, att.moving, A.df or 0.0, m) * (m and m.d or 1.0)
+	end
+	if x <= 0.0 then return 0.0 end
+	if tgt.retreating then x = x * AAI_Personality.DPS_RetreatTakenDamage end
+	local vet = att.vet or 0
+	if vet > 0 and A.bvet then x = x * A.bvet[min(3, vet)] end
+	return x * (att.strength or 1.0) * fire
+end
+
+---Everything a side does to a vehicle hull: AAI_DPS.Damage's hits plus AAI_DPS.HullBlast. What the vehicle
+---readers price armour with (the AntiTank blend, the duel); against anything else it is Damage.
+---@param att AAI_DPS_Side
+---@param tgt AAI_DPS_Side
+---@param d number
+---@return number
+function AAI_DPS.HullDamage(att, tgt, d)
+	return AAI_DPS.Damage(att, tgt, d) + AAI_DPS.HullBlast(att, tgt, d)
+end
+
+---A squad's blast taken on foot (AAI_DPS.SquadBlast's grids) for `men` men at `d`, in `cover` (0 the open).
+---@param A table the attacker's row
+---@param T table the target's row
+---@param men integer
+---@param d number
+---@param cover integer
+---@return number
+local function blastIn(A, T, men, d, cover)
+	local arr = cover > 0 and A.bc or A.bo
+	local x = arr and arr[men] and onBlastGrid(arr[men], d, A.bmin or 0.0, A.bmax or 0.0) or 0.0
+	if x <= 0.0 then return 0.0 end
+	if cover > 0 then return x * ((cover == 1 and A.bkl) or (cover == 2 and A.bkh) or A.bkg or 1.0) * (T.bxc or 1.0) end
+	return x * (T.bxo or 1.0)
+end
+
+---What shells burst among a squad on foot at `d`, per second, beyond AAI_DPS.Damage's hits: the row's bake on as many
+---men as the target has left, in the open (`bo`) or, in cover, in the light-cover layout (`bc`) at that cover's
+---multiplier (`bkl`, `bkh`, `bkg`), scaled to the target's own layout (`bxo`, `bxc`). The bake is against armour 1, so
+---no plate is read. The attacker's state, weapons left, movement (`bmv`) and blast veterancy (`bvet`) apply as in
+---HullBlast. 0 against a vehicle, or from a row baked without blast.
+---@param att AAI_DPS_Side
+---@param tgt AAI_DPS_Side
+---@param d number
+---@return number
+function AAI_DPS.SquadBlast(att, tgt, d)
+	local A, T = att.row, tgt.row
+	if not A or not T or T.veh or not A.bo or not AAI_DPS_Data.bgrid then return 0.0 end
+	local fire = attackerFire(att)
+	if fire <= 0.0 then return 0.0 end
+	local men = max(1, min(6, floor((T.n or 1) * (tgt.strength or 1.0) + 0.5)))
+	local cover = tgt.cover or 0
+	local x = blastIn(A, T, men, d, cover)
+	-- Cover shelters from one side: in it by its share from the shooter, in the open by the rest.
+	local share = cover > 0 and tgt.coverShare or nil
+	if share and share < 1.0 then x = share * x + (1.0 - share) * blastIn(A, T, men, d, 0) end
+	if x <= 0.0 then return 0.0 end
+	if tgt.retreating then x = x * AAI_Personality.DPS_RetreatTakenDamage end
+	if att.moving then x = x * (A.bmv or 0.0) end
+	local vet = att.vet or 0
+	if vet > 0 and A.bvet then x = x * A.bvet[min(3, vet)] end
+	return x * (att.strength or 1.0) * fire
+end
+
+---One weapon row's fire on the ground under a target at `d`, per second, as the table prices a shell with no hit roll:
+---on a vehicle, every shell where a direct-fire miss lands (`dsh` and `dbv` with nothing hit) and a lobbed one's strikes
+---and bursts (`bh`, `bv`), through its front armour with the row's multipliers against its unit types; on a squad on
+---foot, the row's blast on its men left (`bo`, `bc` in cover, as AAI_DPS.SquadBlast reads it). A retreating target and
+---the shooter's blast veterancy (`vet`) as in HullBlast. 0 from a row baked without these keys.
+---@param w table a weapon row
+---@param tgt AAI_DPS_Side
+---@param d number
+---@param vet integer? the shooter's rank
+---@return number
+function AAI_DPS.GroundShot(w, tgt, d, vet)
+	local T = tgt.row
+	local D = AAI_DPS_Data
+	if not w or not T or not D.bgrid then return 0.0 end
+	local x = 0.0
+	if T.veh then
+		local arm = max(0.01, tgt.arm or T.arm)
+		local m = T.tk and w.tm and w.tm[T.tk]
+		local md, mp = m and m.d or 1.0, m and m.p or 1.0
+		if w.bh then
+			local lo, hi, defl = w.bmin or 0.0, w.bmax or 0.0, w.bdf or 0.0
+			x = onBlastGrid(w.bh, d, lo, hi) * (T.bha or 1.0) * throughPlate(w.bhp * mp, arm, defl)
+				+ onBlastGrid(w.bv, d, lo, hi) * throughPlate(w.bpen * mp, arm, defl)
+		end
+		if w.dsh then
+			local rmax = w.rmax
+			local dmg, mode = AAI_DPS.At(w.dmg, d, rmax, rmax)
+			if dmg > 0.0 then
+				local edge = mode and rmax
+				local defl = w.df or 0.0
+				x = x + dmg * AAI_DPS.At(w.dsh, d, rmax, edge, mode) * (T.bhx or 1.0)
+						* throughPlate(AAI_DPS.At(w.pen, d, rmax, edge, mode) * mp, arm, defl)
+					+ AAI_DPS.At(w.dbv, d, rmax, edge, mode) * (T.bvx or 1.0) * throughPlate((w.dbp or 0.0) * mp, arm, defl)
+			end
+		end
+		x = x * md
+	elseif w.bo then
+		local men = max(1, min(6, floor((T.n or 1) * (tgt.strength or 1.0) + 0.5)))
+		x = blastIn(w, T, men, d, tgt.cover or 0)
+	end
+	if x <= 0.0 then return 0.0 end
+	if tgt.retreating then x = x * AAI_Personality.DPS_RetreatTakenDamage end
+	if vet and vet > 0 and w.bvet then x = x * w.bvet[min(3, vet)] end
+	return x
+end
+
+---Whether a row's direct fire gets anything through a target's front armour at some range: penetration at 0.03
+---of it or more. A vehicle weapon by weapon of what the row fires, with each one's multipliers against its unit
+---types and a deflection that still deals damage counting too: a mean penetration can sit under the plate a
+---launcher beats.
+---@param A table the attacker's row
+---@param T table the target's row
+---@return boolean
+function AAI_DPS.Hurts(A, T)
+	local arm = max(0.01, T.arm or 1.0)
+	local wl, rows = A.wl, AAI_DPS_Data.weapons
+	if T.veh and wl and rows then
+		local tk = T.tk
+		for i = 1, #wl, 2 do
+			local w = rows[wl[i]]
+			local m = w and tk and w.tm and w.tm[tk]
+			if w and not (m and m.d == 0) then
+				local mp, pen, deflects = m and m.p or 1.0, w.pen, (w.df or 0.0) > 0.0
+				for k = 1, #pen do
+					if pen[k] > 0.0 and (deflects or pen[k] * mp / arm >= 0.03) then return true end
+				end
+			end
+		end
+		return false
+	end
+	local pen = A.pen
+	if pen then
+		for k = 1, #pen do
+			if pen[k] / arm >= 0.03 then return true end
+		end
+	end
+	return false
+end
+
+---The fight's cost efficiency at one distance: (hp_a * dps_a->b) / (hp_b * dps_b->a). Above 1
+---means a kills b first. 99 when b cannot hurt a, 0 when a cannot hurt b.
+---@param a AAI_DPS_Side
+---@param b AAI_DPS_Side
+---@param d number
+---@return number w
+---@return number dpsAB
+---@return number dpsBA
+function AAI_DPS.Exchange(a, b, d)
+	local ab = AAI_DPS.Damage(a, b, d)
+	local ba = AAI_DPS.Damage(b, a, d)
+	if ab <= 0.0 then return 0.0, ab, ba end
+	if ba <= 0.0 or b.hp <= 0.0 then return 99.0, ab, ba end
+	return (a.hp * ab) / (b.hp * ba), ab, ba
+end
+
+---A closes on b from d0 to dc, walking in the open and firing on the move, while b fires back
+---from where it stands; then the exchange at dc, with a in the cover it finds there and b's cover
+---negated inside point-blank range. The odds before and after are what a close-in decides on.
+---@param a AAI_DPS_Side
+---@param b AAI_DPS_Side
+---@param d0 number
+---@param dc number
+---@param coverAtDest integer
+---@param speed number m/s
+---@return { w0: number, wc: number, hpA: number, hpB: number, secs: number }
+function AAI_DPS.Approach(a, b, d0, dc, coverAtDest, speed)
+	local w0 = AAI_DPS.Exchange(a, b, d0)
+	local step = AAI_Personality.DPS_ApproachStep
+	local hpA, hpB, secs = a.hp, b.hp, 0.0
+	local aWalk = { row = a.row, hp = hpA, cover = 0, moving = true, vet = a.vet, strength = a.strength, ts = a.ts, arm = a.arm }
+	local aTarget = { row = a.row, hp = hpA, cover = 0, moving = true, vet = a.vet, strength = a.strength, ts = a.ts, arm = a.arm }
+	local d = d0
+	while d > dc and hpA > 0.0 do
+		local dn = max(dc, d - step)
+		local dt = (d - dn) / max(0.1, speed)
+		local dm = (d + dn) * 0.5
+		hpB = hpB - AAI_DPS.Damage(aWalk, b, dm) * dt
+		hpA = hpA - AAI_DPS.Damage(b, aTarget, dm) * dt
+		secs = secs + dt
+		d = dn
+	end
+	local aAt = { row = a.row, hp = max(0.0, hpA), cover = coverAtDest, moving = false, vet = a.vet, strength = a.strength, ts = a.ts, arm = a.arm }
+	local bAt = { row = b.row, hp = max(0.0, hpB), cover = b.cover, moving = b.moving, vet = b.vet, strength = b.strength, ts = b.ts, arm = b.arm }
+	local wc = hpA > 0.0 and AAI_DPS.Exchange(aAt, bAt, dc) or 0.0
+	return { w0 = w0, wc = wc, hpA = hpA, hpB = hpB, secs = secs }
+end
+
+---The share of its fire an attacker keeps on the target it has now, averaged over DPS_FightHorizon
+---seconds when a target is held for DPS_TargetKeepTau seconds on average (an exponential hold, as
+---the recorded targets show).
+---@return number
+function AAI_DPS.KeepShare()
+	local P = AAI_Personality
+	local tau, h = P.DPS_TargetKeepTau, P.DPS_FightHorizon
+	if tau <= 0.0 or h <= 0.0 then return 1.0 end
+	return tau / h * (1.0 - math.exp(-h / tau))
+end
+
+local spreadDmg = {}
+
+---One attacker's fire spread over the squads it can reach: `keep` of it on its current target
+---(`a.target`, an index into `list`) when that is among them, the rest shared evenly over the
+---others; evenly over all of them when it has none. Adds to each entry's `incoming`.
+---@return number total damage per second dealt
+local function spread(a, list, keep)
+	local n, reach, onTarget = #list, 0, nil
+	for j = 1, n do
+		local d = AAI_DPS.Damage(a.side, list[j].side, World_DistancePointToPoint(a.pos, list[j].pos))
+		spreadDmg[j] = d
+		if d > 0.0 then
+			reach = reach + 1
+			if a.target == j then onTarget = j end
+		end
+	end
+	if reach == 0 then return 0.0 end
+	local total = 0.0
+	for j = 1, n do
+		local d = spreadDmg[j]
+		if d > 0.0 then
+			local share
+			if not onTarget then share = 1.0 / reach
+			elseif reach == 1 then share = 1.0
+			elseif j == onTarget then share = keep
+			else share = (1.0 - keep) / (reach - 1) end
+			list[j].incoming = list[j].incoming + d * share
+			total = total + d * share
+		end
+	end
+	return total
+end
+
+---The fight between two groups at their actual distances, each squad's fire spread over the enemy
+---squads it can reach the way it is actually being spent (`spread`): W = (HP_a · rate_a) /
+---(HP_b · rate_b), the rates being each side's total damage per second. Entries are
+---{ side = AAI_DPS_Side, pos = Position, target = integer? }; each comes back with `incoming`, the
+---damage per second it is expected to take.
+---@param ours { side: AAI_DPS_Side, pos: Position, target: integer? }[]
+---@param theirs { side: AAI_DPS_Side, pos: Position, target: integer? }[]
+---@return number w
+---@return number rateA
+---@return number rateB
+function AAI_DPS.Fight(ours, theirs)
+	local nA, nB = #ours, #theirs
+	if nA == 0 or nB == 0 then return 1.0, 0.0, 0.0 end
+	local keep = AAI_DPS.KeepShare()
+	local hpA, hpB, rateA, rateB = 0.0, 0.0, 0.0, 0.0
+	for i = 1, nA do hpA = hpA + max(0.0, ours[i].side.hp); ours[i].incoming = 0.0 end
+	for j = 1, nB do hpB = hpB + max(0.0, theirs[j].side.hp); theirs[j].incoming = 0.0 end
+	for i = 1, nA do rateA = rateA + spread(ours[i], theirs, keep) end
+	for j = 1, nB do rateB = rateB + spread(theirs[j], ours, keep) end
+	if rateA <= 0.0 or hpA <= 0.0 then return 0.0, rateA, rateB end
+	if rateB <= 0.0 or hpB <= 0.0 then return 99.0, rateA, rateB end
+	return (hpA * rateA) / (hpB * rateB), rateA, rateB
+end
+
+---Every entry's chance of still being suppressed or pinned `t` seconds on: a state is held
+---DPS_StateHoldTau seconds on average. A retreating squad is leaving, not recovering, so it keeps
+---the state it came in with.
+local function fadeStates(list, t)
+	local p = math.exp(-t / max(0.1, AAI_Personality.DPS_StateHoldTau))
+	for i = 1, #list do
+		local s = list[i].side
+		if (s.state or 0) > 0 and not s.retreating then s.stateP = p end
+	end
+end
+
+---Health lost over `dt` at each entry's incoming rate; fire falls with it, health standing in for
+---the men lost.
+local function wear(list, dt)
+	for i = 1, #list do
+		local s = list[i].side
+		local before = s.hp
+		s.hp = max(0.0, before - list[i].incoming * dt)
+		if before > 0.0 then s.strength = (s.strength or 1.0) * s.hp / before end
+	end
+end
+
+local function copySide(s)
+	return { row = s.row, hp = s.hp, cover = s.cover, moving = s.moving, vet = s.vet, strength = s.strength, ts = s.ts, arm = s.arm,
+		state = s.state, retreating = s.retreating, stateP = s.stateP }
+end
+
+---The walk in on a group: `ours[1]` walks from `from` to `to`, and every other entry carrying a `to`
+---of its own -- the company going in with it -- walks from where it stands to there at the same
+---time, each moving and in the open until it arrives, while every squad on both sides keeps firing
+---by AAI_DPS.Fight's allocation -- so the whole group the walkers come into range of shoots them,
+---each at what it is aiming at. Time runs in DPS_GroupApproachStep segments of the longest walk.
+---Each side's health falls by what it takes; a squad worn down fires with what it has left. Then the
+---fight with everyone arrived, the walkers in `coverAtDest`. `theirs` entries' targets index the
+---caller's own list of ours; `remap` turns those into indices of `ours`. Nothing passed in is changed.
+---@param ours { side: AAI_DPS_Side, pos: Position, target: integer?, to: Position? }[]
+---@param theirs { side: AAI_DPS_Side, pos: Position, target: integer? }[]
+---@param remap table<integer, integer>
+---@param from Position
+---@param to Position
+---@param coverAtDest integer
+---@param speed number m/s
+---@return { wc: number, hpA: number, hpA0: number, secs: number, walkers: integer }
+function AAI_DPS.GroupApproach(ours, theirs, remap, from, to, coverAtDest, speed)
+	local A, B = {}, {}
+	for i = 1, #ours do
+		A[i] = { side = copySide(ours[i].side), pos = ours[i].pos, target = ours[i].target }
+	end
+	for j = 1, #theirs do
+		local t = theirs[j].target
+		B[j] = { side = copySide(theirs[j].side), pos = theirs[j].pos, target = t and remap[t] or nil }
+	end
+	A[1].target = 1
+	-- The walkers: index into A, start, offset to the destination, and seconds to get there.
+	local wi, wx, wy, wz, wdx, wdz, wt = { 1 }, { from.x }, { from.y }, { from.z }, { to.x - from.x }, { to.z - from.z }, {}
+	for i = 2, #ours do
+		local t = ours[i].to
+		if t then
+			local p = ours[i].pos
+			local k = #wi + 1
+			wi[k], wx[k], wy[k], wz[k], wdx[k], wdz[k] = i, p.x, p.y, p.z, t.x - p.x, t.z - p.z
+		end
+	end
+	local v = max(0.1, speed)
+	local dist = 0.0
+	for k = 1, #wi do
+		local d = math.sqrt(wdx[k] * wdx[k] + wdz[k] * wdz[k])
+		wt[k] = d / v
+		if d > dist then dist = d end
+	end
+	local segs = max(1, math.ceil(dist / max(0.5, AAI_Personality.DPS_GroupApproachStep)))
+	local dt = dist / segs / v
+	local secs = 0.0
+	for k = 1, #wi do
+		local s = A[wi[k]].side
+		s.moving, s.cover = true, 0
+	end
+	local walker = A[1]
+	for seg = 1, segs do
+		if dist <= 0.0 or walker.side.hp <= 0.0 then break end
+		local tm = (seg - 0.5) * dt
+		for k = 1, #wi do
+			local e = A[wi[k]]
+			local f = wt[k] > 0.0 and min(1.0, tm / wt[k]) or 1.0
+			e.pos = World_Pos(wx[k] + wdx[k] * f, wy[k], wz[k] + wdz[k] * f)
+			if tm >= wt[k] then e.side.moving, e.side.cover = false, coverAtDest end
+		end
+		fadeStates(A, secs + dt * 0.5)
+		fadeStates(B, secs + dt * 0.5)
+		AAI_DPS.Fight(A, B)
+		wear(A, dt)
+		wear(B, dt)
+		secs = secs + dt
+	end
+	walker.pos = to
+	for k = 2, #wi do
+		A[wi[k]].pos = World_Pos(wx[k] + wdx[k], wy[k], wz[k] + wdz[k])
+	end
+	for k = 1, #wi do
+		local s = A[wi[k]].side
+		s.moving, s.cover = false, coverAtDest
+	end
+	fadeStates(A, secs)
+	fadeStates(B, secs)
+	local wc = walker.side.hp > 0.0 and AAI_DPS.Fight(A, B) or 0.0
+	return { wc = wc, hpA = walker.side.hp, hpA0 = ours[1].side.hp, secs = secs, walkers = #wi - 1 }
+end
+
+-- Rows built from the weapons a squad's members hold, by squad id. File-local, so a load rebuilds them
+-- from the live squads rather than carrying copies of table rows in the save; emptied whole when it
+-- reaches LIVE_MAX entries, since squads that died are never looked up again.
+local liveRows, liveCount = {}, 0
+local LIVE_MAX = 1024
+-- Scratch for LiveRow's read of what a squad holds, reused from call to call.
+local liveHeld, liveOwn = {}, {}
+
+---The weapons a squad's members hold now, summed into a row of the squad row's shape the way dpsgen
+---sums a default loadout: damage added up, accuracy and penetration weighted by damage, the cover and
+---move ratios by expected damage, sac / pac by damage times accuracy, and the weapons it fires (`wl`);
+---hitpoints, size, armour, count, veterancy and the keys its own hull is priced by (`tk`, `bha`, `bhx`,
+---`bvx`) stay the squad row's. Only once the table carries a row for every weapon
+---(`weaponsAll`), only for a squad that is not a team weapon -- a crew's side arms are not the gun --
+---and only when at least one weapon held has a row; nil otherwise, and the squad row stands. Kept until
+---a member dies or StopFire_LoadoutRecheck passes, since an upgrade or a pickup lands mid-life; a recheck
+---that finds the same weapons held keeps the row it has.
+---@param squad Squad
+---@param row table the squad's own table row
+---@return table?
+function AAI_DPS.LiveRow(squad, row)
+	local D = AAI_DPS_Data
+	if not D or not D.weaponsAll or not D.weapons or Squad_HasTeamWeapon(squad) then return nil end
+	-- Off: the table row prices every squad, and the recorder alone reads what is held (`lrow`).
+	local use = AAI_Personality.DPS_LiveRows
+	if not use and not (AAI_CombatLog and AAI_CombatLog_LiveRow) then return nil end
+	local id = Squad_GetID(squad)
+	local alive = Squad_AliveCount(squad)
+	local now = World_GetGameTime()
+	local c = liveRows[id]
+	-- Read again when the blueprint changes under the same squad: a half-track converted to a Stummel kept
+	-- its machine gun's row until the recheck, and read as harmless at a lobbing range.
+	if c and c.alive == alive and c.base == row and now < c.at + AAI_Personality.StopFire_LoadoutRecheck then
+		return use and c.row or nil
+	end
+	-- What each member fires, in member and hardpoint order: a priced weapon's name, or "?" (or "?<weapon>")
+	-- for a member firing its squad's default share.
+	local skip = D.wskip
+	local held, own, nHeld = liveHeld, liveOwn, 0
+	-- Members and hardpoints in index order: a sum in any other order differs between machines.
+	for m = 0, alive - 1 do
+		local e = Squad_EntityAt(squad, m)
+		local nOwn, unpriced = 0, nil
+		for h = 0, Entity_GetWeaponHardpointCount(e) - 1 do
+			-- An inactive hardpoint still names its weapon: a pintle before its upgrade, the rifle a
+			-- picked-up LMG replaced.
+			local wbp = Entity_IsHardpointActive(e, h) and Entity_GetWeaponBlueprint(e, h)
+			local wname = wbp and AAI_DPS.Key(BP_GetName(wbp))
+			if wname and D.weapons[wname] then
+				nOwn = nOwn + 1
+				own[nOwn] = wname
+			elseif wname and skip and not skip[wname] and not unpriced then
+				unpriced = wname
+			end
+		end
+		-- A weapon the table has no row for (one the mod adds that the export missed, a gun a tree swapped in)
+		-- is not no weapon: the member fires its squad's default share in place of what it holds, or a tank
+		-- whose gun was swapped would read as its machine guns. One the table skips (smoke, a dummy) is none.
+		if (unpriced or nOwn == 0) and row.n > 0 and row.dmg then
+			nHeld = nHeld + 1
+			held[nHeld] = unpriced and ("?" .. unpriced) or "?"
+		else
+			for k = 1, nOwn do
+				nHeld = nHeld + 1
+				held[nHeld] = own[k]
+			end
+		end
+	end
+	-- The same members holding the same weapons as at the last read sum to the same row.
+	local was = c and c.alive == alive and c.base == row and c.held
+	if was and #was == nHeld then
+		local same = true
+		for k = 1, nHeld do
+			if was[k] ~= held[k] then
+				same = false
+				break
+			end
+		end
+		if same then
+			c.at = now
+			return use and c.row or nil
+		end
+	end
+	local heldNames = {}
+	for k = 1, nHeld do heldNames[k] = held[k] end
+	local G = #D.grid
+	local dmg, accw, penw, exp0, expm = {}, {}, {}, {}, {}
+	local cvl, cvh, cvg = {}, {}, {}
+	for k = 1, G do
+		dmg[k], accw[k], penw[k], exp0[k], expm[k] = 0.0, 0.0, 0.0, 0.0, 0.0
+		cvl[k], cvh[k], cvg[k] = 0.0, 0.0, 0.0
+	end
+	local hitw, sacw, pacw = 0.0, 0.0, 0.0
+	local rmax, pb, priced = 0.0, false, 0
+	-- The blast each weapon lands on six men in the open, summed, for the weights (AAI_DPS.Weights).
+	local bo6, BG = nil, D.bgrid and #D.bgrid or 0
+	-- What a direct-fire shell's misses do to a hull (AAI_DPS.HullBlast), folded as the bake folds a squad row:
+	-- dsh by damage, dbv summed, dbp by dbv, df by damage. And what it fires, for HullBlast's lobbed shells.
+	local dsh, dbv, misses = {}, {}, false
+	for k = 1, G do dsh[k], dbv[k] = 0.0, 0.0 end
+	local dbpw, dbvw, dfw = 0.0, 0.0, 0.0
+	local wl, nwl = {}, 0
+	---One weapon's row, or a share of the squad row, into the sums.
+	---@param w table
+	---@param share number
+	local function add(w, share)
+		if w.rmax > rmax then rmax = w.rmax end
+		if w.pb then pb = true end
+		if w.dsh then misses = true end
+		for k = 1, G do
+			local dk, ak = w.dmg[k] * share, w.acc[k]
+			local x = dk * min(1.0, ak)
+			dmg[k] = dmg[k] + dk
+			accw[k] = accw[k] + dk * ak
+			penw[k] = penw[k] + dk * w.pen[k]
+			exp0[k] = exp0[k] + x
+			cvl[k] = cvl[k] + x * w.cvl[k]
+			cvh[k] = cvh[k] + x * w.cvh[k]
+			cvg[k] = cvg[k] + x * w.cvg[k]
+			if w.mov then expm[k] = expm[k] + x * w.mov[k] end
+			hitw = hitw + dk * ak
+			sacw = sacw + dk * ak * (w.sac or 1.0)
+			pacw = pacw + dk * ak * (w.pac or 1.0)
+			if w.dsh then
+				local v = w.dbv[k] * share
+				dsh[k] = dsh[k] + dk * w.dsh[k]
+				dbv[k] = dbv[k] + v
+				dbvw = dbvw + v
+				dbpw = dbpw + v * (w.dbp or 0.0)
+			end
+			if w.df then dfw = dfw + dk * w.df end
+		end
+		local wb = w.bo and w.bo[6]
+		if wb and BG > 0 then
+			if not bo6 then
+				bo6 = {}
+				for k = 1, BG do bo6[k] = 0.0 end
+			end
+			for k = 1, BG do bo6[k] = bo6[k] + (wb[k] or 0.0) * share end
+		end
+	end
+	local fallback = 0
+	for k = 1, nHeld do
+		local name = heldNames[k]
+		priced = priced + 1
+		if sbyte(name, 1) == 63 then
+			fallback = fallback + 1
+			add(row, 1.0 / row.n)
+			local rwl = row.wl
+			if rwl then
+				for j = 1, #rwl, 2 do
+					wl[nwl + 1], wl[nwl + 2] = rwl[j], rwl[j + 1] / row.n
+					nwl = nwl + 2
+				end
+			end
+		else
+			add(D.weapons[name], 1.0)
+			wl[nwl + 1], wl[nwl + 2] = name, 1.0
+			nwl = nwl + 2
+		end
+	end
+	local out = false
+	-- Nothing held priced at all: the squad row stands, as it would scaled by the members left.
+	if priced > fallback then
+		local dsum = 0.0
+		for k = 1, G do dsum = dsum + dmg[k] end
+		out = { race = row.race, hp = row.hp, n = row.n, ts = row.ts, arm = row.arm, veh = row.veh, ents = row.ents,
+			vet = row.vet, rmax = rmax, pb = pb, live = priced, fb = fallback,
+			sac = hitw > 0.0 and sacw / hitw or row.sac, pac = hitw > 0.0 and pacw / hitw or row.pac,
+			dmg = dmg, acc = accw, pen = penw, mov = expm, cvl = cvl, cvh = cvh, cvg = cvg, bo6 = bo6,
+			wl = wl, dsh = misses and dsh or nil, dbv = misses and dbv or nil,
+			dbp = dbvw > 0.0 and dbpw / dbvw or nil, df = dsum > 0.0 and dfw > 0.0 and dfw / dsum or nil,
+			bvet = row.bvet, tk = row.tk, bha = row.bha, bhx = row.bhx, bvx = row.bvx }
+		for k = 1, G do
+			local d, x = dmg[k], exp0[k]
+			accw[k] = d > 0.0 and accw[k] / d or 0.0
+			penw[k] = d > 0.0 and penw[k] / d or 0.0
+			expm[k] = x > 0.0 and expm[k] / x or 0.0
+			cvl[k] = x > 0.0 and cvl[k] / x or 1.0
+			cvh[k] = x > 0.0 and cvh[k] / x or 1.0
+			cvg[k] = x > 0.0 and cvg[k] / x or 1.0
+			dsh[k] = d > 0.0 and dsh[k] / d or 0.0
+		end
+	end
+	if not c then
+		if liveCount >= LIVE_MAX then liveRows, liveCount = {}, 0 end
+		liveCount = liveCount + 1
+		c = {}
+		liveRows[id] = c
+	end
+	c.alive, c.at, c.row, c.base, c.held = alive, now, out, row, heldNames
+	if AAI_CombatLog and AAI_CombatLog_LiveRow then
+		AAI_CombatLog_LiveRow(squad, row, out or nil, heldNames, use)
+	end
+	return use and out or nil
+end
+
+-- The flame reach each squad's members hold, by squad id, kept and emptied as liveRows are.
+local flameReaches, flameCount = {}, 0
+
+---How far the longest-reaching flamer a squad's members hold now fires, 0 when they hold none: any weapon
+---the game files under flame_throwers, an infantry flamer or a flame vehicle's. Read off the active
+---hardpoints, so an upgrade, a pickup and a dead carrier all show, and kept until a member dies or
+---StopFire_LoadoutRecheck passes. 0 for a table baked without weapon rows.
+---@param squad Squad
+---@return number
+function AAI_DPS.FlameReach(squad)
+	local D = AAI_DPS_Data
+	if not D or not D.weapons then return 0.0 end
+	local id = Squad_GetID(squad)
+	local alive = Squad_AliveCount(squad)
+	local now = World_GetGameTime()
+	local c = flameReaches[id]
+	if c and c.alive == alive and now < c.at + AAI_Personality.StopFire_LoadoutRecheck then return c.reach end
+	local reach = 0.0
+	for m = 0, alive - 1 do
+		local e = Squad_EntityAt(squad, m)
+		for h = 0, Entity_GetWeaponHardpointCount(e) - 1 do
+			local wbp = Entity_IsHardpointActive(e, h) and Entity_GetWeaponBlueprint(e, h)
+			local w = wbp and D.weapons[AAI_DPS.Key(BP_GetName(wbp))]
+			if w and w.cls == "flame_throwers" and (w.rmax or 0.0) > reach then reach = w.rmax end
+		end
+	end
+	if not c then
+		if flameCount >= LIVE_MAX then flameReaches, flameCount = {}, 0 end
+		flameCount = flameCount + 1
+		c = {}
+		flameReaches[id] = c
+	end
+	c.alive, c.at, c.reach = alive, now, reach
+	return reach
+end
+
+---A side read off a live squad: its health, cover, rank and movement, and its weapons -- the ones its
+---members hold (AAI_DPS.LiveRow) when the table can price them, else its table row scaled by the
+---members left. `squadRowOnly` keeps the table row whatever is held.
+---@param squad Squad
+---@param bpName string
+---@param squadRowOnly boolean?
+---@return AAI_DPS_Side?
+function AAI_DPS.Side(squad, bpName, squadRowOnly)
+	local row = AAI_DPS.Row(bpName)
+	if not row then return nil end
+	local live = not squadRowOnly and AAI_DPS.LiveRow(squad, row) or nil
+	local cover = 0
+	if Squad_IsInHoldEntity(squad) then
+		cover = 3
+	else
+		local level = Squad_GetCoverLevel(squad)
+		if level >= 1.5 then cover = 2 elseif level >= 0.5 then cover = 1 end
+	end
+	local alive = Squad_AliveCount(squad)
+	local retreating = Squad_IsRetreating(squad)
+	local state = 0
+	if retreating or Squad_IsPinned(squad) then state = 2 elseif Squad_IsSuppressed(squad) then state = 1 end
+	return {
+		row = live or row,
+		hp = Squad_GetHealth(squad),
+		cover = cover,
+		moving = Squad_IsMoving(squad),
+		vet = Squad_GetVeterancyRank(squad),
+		-- A live row already lost the weapons of the members who died.
+		strength = live and 1.0 or (row.n > 0 and min(1.0, alive / row.n) or 1.0),
+		state = state,
+		retreating = retreating,
+	}
+end
+
+--#region Weights
+
+-- CloseQuarters, Standoff and the weak-up-close part of Rushable, derived from a squad's weapons rather
+-- than declared: its expected fire against infantry close in and at range, its survivability, and what
+-- it costs (AAI_SquadValue_Data), each against the median infantry squad of the same table. File-local
+-- caches, rebuilt after a load: the references once per table, the weights once per row -- a squad row,
+-- or the live row AAI_DPS.LiveRow keeps until the loadout changes.
+local weightRefs = nil
+local expectedWeights = {}
+local weightEps = 0.001
+
+---A row's blast on six men in the open at `d`, per second (the bake's `bo`, on its own grid): the whole
+---damage of a weapon that only lobs its rounds, which the direct `dmg` table leaves at zero.
+---@param r table a squad, live or weapon row
+---@param d number
+---@return number
+function AAI_DPS.BlastAt(r, d)
+	local bo = r.bo6 or (r.bo and r.bo[6])
+	local bg = AAI_DPS_Data.bgrid
+	if not bo or not bg then return 0.0 end
+	local n = #bg
+	if d <= bg[1] then return bo[1] or 0.0 end
+	if d >= bg[n] then return 0.0 end
+	local step = bg[2] - bg[1]
+	local k = floor((d - bg[1]) / step) + 1
+	local f = (d - bg[k]) / step
+	return (bo[k] or 0.0) + ((bo[k + 1] or 0.0) - (bo[k] or 0.0)) * f
+end
+
+---Expected damage per second against infantry at `d`: the direct fire against one man (size and armour
+---1) plus the blast on six men in the open when the table carries it.
+---@param r table a squad, live or weapon row
+---@param d number
+---@return number
+local function infantryDps(r, d)
+	local x = 0.0
+	-- No `edge`: these weights are cached for every player, and DPS_RangeEdge is per player.
+	local dm = r.dmg and AAI_DPS.At(r.dmg, d, r.rmax or 0.0) or 0.0
+	if dm > 0.0 then
+		x = dm * min(1.0, AAI_DPS.At(r.acc, d, math.huge)) * min(1.0, AAI_DPS.At(r.pen, d, math.huge))
+	end
+	return x + AAI_DPS.BlastAt(r, d)
+end
+
+---A row's close and far fire: close leans on the near end with a share of mid range, since a squad
+---rarely fights at one distance; far is the mean over the long-range band.
+---@param fire fun(d: number): number
+---@return number close
+---@return number far
+local function closeAndFar(fire)
+	local S = AAI_D_Settings
+	local share = S.Weight_CloseMidShare
+	local close = (1.0 - share) * max(fire(0.0), fire(5.0)) + share * fire(S.Weight_CloseMid)
+	local a, b = S.Weight_FarFrom, S.Weight_FarTo
+	return close, (fire(a) + fire(0.5 * (a + b)) + fire(b)) / 3.0
+end
+
+---What a point of fire is worth for the squad's price: the stats site's cost and reinforcement weighting.
+---@param v table? the squad's AAI_SquadValue_Data row
+---@return number
+local function valueMult(v)
+	if not v then return 1.0 end
+	local S = AAI_D_Settings
+	local m = 1.0 / max(0.0005, 1.0 + (v.c / S.Weight_CostBase - 1.0) * S.Weight_CostWeight)
+	-- A squad that does not reinforce has no reinforcement to price.
+	if v.rc > 0.0 then
+		m = m / max(0.0005, 1.0 + (v.rc / S.Weight_ReinforceBase - 1.0) * S.Weight_ReinforceWeight)
+	end
+	return m
+end
+
+---@param row table
+---@return number
+local function survivability(row)
+	return (row.hp or 0.0) / max(0.01, row.ts or 1.0) * (row.arm or 1.0)
+end
+
+---The median infantry squad's close strength and far fire, per point of value, over the table in key
+---order.
+---@return { table: table, close: number, far: number }
+local function references()
+	local D = AAI_DPS_Data
+	if weightRefs and weightRefs.table == D then return weightRefs end
+	local V = AAI_SquadValue_Data and AAI_SquadValue_Data.squads or {}
+	-- The players' roster when the table marks it (ro): the AI's own extra variants are not the yardstick.
+	local marked = false
+	for _, v in pairs(V) do
+		if v.ro then marked = true break end
+	end
+	local keys = {}
+	for k in pairs(D.squads) do
+		local v = V[k]
+		if v and v.k == "i" and (v.ro or not marked) then keys[#keys + 1] = k end
+	end
+	table.sort(keys)
+	local cs, fs = {}, {}
+	for i = 1, #keys do
+		local row, v = D.squads[keys[i]], V[keys[i]]
+		local close, far = closeAndFar(function(d) return infantryDps(row, d) end)
+		local val = valueMult(v)
+		cs[i], fs[i] = close * survivability(row) * val, far * val
+	end
+	table.sort(cs)
+	table.sort(fs)
+	local function median(t)
+		local n = #t
+		if n == 0 then return 1.0 end
+		return n % 2 == 1 and t[(n + 1) // 2] or 0.5 * (t[n // 2] + t[n // 2 + 1])
+	end
+	weightRefs = { table = D, close = max(weightEps, median(cs)), far = max(weightEps, median(fs)) }
+	return weightRefs
+end
+
+-- The median infantry squad's fire on infantry as a share of its best, every 5 m from 0 to 60 (AAI_DPS.RowFireShare),
+-- over the same roster as the weights' references, for AAI_DPS.InfantryFireShare's yardstick.
+local fireProfile = nil
+
+---@return { table: table, [integer]: number }
+local function fireProfileRef()
+	local D = AAI_DPS_Data
+	if fireProfile and fireProfile.table == D then return fireProfile end
+	local V = AAI_SquadValue_Data and AAI_SquadValue_Data.squads or {}
+	local marked = false
+	for _, v in pairs(V) do
+		if v.ro then marked = true break end
+	end
+	local keys = {}
+	for k in pairs(D.squads) do
+		local v = V[k]
+		if v and v.k == "i" and (v.ro or not marked) then keys[#keys + 1] = k end
+	end
+	table.sort(keys)
+	local out = { table = D }
+	for g = 0, 12 do
+		local col = {}
+		for i = 1, #keys do col[i] = AAI_DPS.RowFireShare(D.squads[keys[i]], 5.0 * g) end
+		table.sort(col)
+		local n = #col
+		out[g] = n == 0 and 1.0 or (n % 2 == 1 and col[(n + 1) // 2] or 0.5 * (col[n // 2] + col[n // 2 + 1]))
+	end
+	fireProfile = out
+	return out
+end
+
+---The three weights from close and far fire: CloseQuarters and Rushable either side of the median close
+---strength (infantry only -- a gun's arc and set-up are declared, a vehicle has the armour reads), and
+---Standoff above the median far fire.
+---@param row table the squad's table row
+---@param kind string "i" infantry, "t" team weapon or emplacement, "v" vehicle
+---@param close number
+---@param far number
+---@param val number
+---@return number[] { closeQuarters, standoff, rushable }
+local function weightsOf(row, kind, close, far, val)
+	local S = AAI_D_Settings
+	local ref = references()
+	local rc = max(weightEps, close * survivability(row) * val / ref.close)
+	local rf = far * val / ref.far
+	local cq, ru = 0.0, 0.0
+	if kind == "i" then
+		local l = math.log(rc)
+		if l > 0.0 then cq = S.Weight_CloseQuartersScale * l else ru = -S.Weight_RushableScale * l end
+	end
+	local so = rf > 1.0 and S.Weight_StandoffScale * math.log(rf) or 0.0
+	return { cq, so, ru }
+end
+
+---@param bpName string
+---@param row table
+---@return string
+local function kindOf(bpName, row)
+	local v = AAI_SquadValue_Data and AAI_SquadValue_Data.squads[bpName]
+	if v and v.k then return v.k end
+	return row.veh and "v" or "i"
+end
+
+---Forget the references and every kept weight, so a changed Weight_* constant reads at once. The squad
+---rows keep theirs until the table is replaced; a live row is rebuilt with its loadout.
+function AAI_DPS.ClearWeights()
+	weightRefs = nil
+	expectedWeights = {}
+	local D = AAI_DPS_Data
+	if D and D.squads then
+		for _, row in pairs(D.squads) do row.wts = nil end
+	end
+end
+
+---How well a squad's weapons serve at `d` against the median infantry squad's: its fire on infantry there as a share of
+---its own best (AAI_DPS.RowFireShare), over the median squad's same share (fireProfileRef), at most 1 -- every squad
+---fires hardest up close, so its own share alone would mark riflemen at 35 m as useless. From the weapons it holds now
+---(AAI_DPS.LiveRow) or its default loadout; 1 without a table row, and 1 where the median squad does next to nothing.
+---@param squad Squad
+---@param d number
+---@return number
+function AAI_DPS.InfantryFireShare(squad, d)
+	local D = AAI_DPS_Data
+	if not D then return 1.0 end
+	local row = D.squads[AAI_DPS.Key(BP_GetName(Squad_GetBlueprint(squad)))]
+	if not row then return 1.0 end
+	return AAI_DPS.RelativeFireShare(AAI_DPS.LiveRow(squad, row) or row, d)
+end
+
+---AAI_DPS.InfantryFireShare on a table row: its own share over the median squad's, at most 1.
+---@param r table
+---@param d number
+---@return number
+function AAI_DPS.RelativeFireShare(r, d)
+	local ref = fireProfileRef()
+	local g = max(0.0, min(12.0, d / 5.0))
+	local k = floor(g)
+	local f = g - k
+	local m = ref[k] + ((ref[min(12, k + 1)] or ref[k]) - ref[k]) * f
+	if m < 0.05 then return 1.0 end
+	return min(1.0, AAI_DPS.RowFireShare(r, d) / m)
+end
+
+---AAI_DPS.InfantryFireShare on a table row, squad or live: its fire on infantry at `d` over its best, the best kept
+---on the row. 1 for a row that does no damage to infantry.
+---@param r table
+---@param d number
+---@return number
+function AAI_DPS.RowFireShare(r, d)
+	local peak = r.ifPeak
+	if not peak then
+		peak = 0.0
+		for k = 0, 12 do peak = max(peak, infantryDps(r, 5.0 * k)) end
+		r.ifPeak = peak
+	end
+	if peak <= 0.0 then return 1.0 end
+	return min(1.0, infantryDps(r, d) / peak)
+end
+
+---A squad's derived CloseQuarters, Standoff and Rushable, from the weapons it holds now when the table
+---can price them (AAI_DPS.LiveRow) and its default loadout otherwise. Zero without a table row.
+---@param squad Squad
+---@return number closeQuarters
+---@return number standoff
+---@return number rushable
+function AAI_DPS.Weights(squad)
+	local D = AAI_DPS_Data
+	if not D then return 0.0, 0.0, 0.0 end
+	local bpName = AAI_DPS.Key(BP_GetName(Squad_GetBlueprint(squad)))
+	local row = D.squads[bpName]
+	if not row then return 0.0, 0.0, 0.0 end
+	local r = AAI_DPS.LiveRow(squad, row) or row
+	local w = r.wts
+	if not w then
+		local close, far = closeAndFar(function(d) return infantryDps(r, d) end)
+		w = weightsOf(row, kindOf(bpName, row), close, far,
+			valueMult(AAI_SquadValue_Data and AAI_SquadValue_Data.squads[bpName]))
+		r.wts = w
+	end
+	return w[1], w[2], w[3]
+end
+
+---What a squad is expected to be once bought: its default loadout leaning toward the weapon upgrades it
+---can take (`Weight_UpgradeShare`, a battlegroup's at `Weight_BattlegroupShare` of an ordinary one's), its
+---close fire lifted by a share of its first strike from camouflage. For the economy, which rates a squad
+---before it exists. Nil without a table row.
+---@param bpName string
+---@return number? closeQuarters
+---@return number? standoff
+---@return number? rushable
+function AAI_DPS.ExpectedWeights(bpName)
+	local D = AAI_DPS_Data
+	local row = D and D.squads[bpName]
+	if not row then return nil end
+	local c = expectedWeights[bpName]
+	if c and c.table == D then return c[1], c[2], c[3] end
+	local S = AAI_D_Settings
+	local v = AAI_SquadValue_Data and AAI_SquadValue_Data.squads[bpName]
+	local ups, avail, sumA = {}, 0.0, 0.0
+	if v and v.up and D.weaponsAll then
+		for i = 1, #v.up do
+			local u = v.up[i]
+			local parts = {}
+			for j = 1, #u.wl, 2 do
+				local w = D.weapons[u.wl[j]]
+				if w then parts[#parts + 1] = { w, u.wl[j + 1] } end
+			end
+			if #parts > 0 then
+				local a = u.bg and S.Weight_BattlegroupShare or 1.0
+				ups[#ups + 1] = { parts = parts, a = a }
+				sumA = sumA + a
+				if a > avail then avail = a end
+			end
+		end
+	end
+	local lean = #ups > 0 and S.Weight_UpgradeShare * avail or 0.0
+	local function fire(d)
+		local x = infantryDps(row, d)
+		if lean <= 0.0 then return x end
+		local up = 0.0
+		for i = 1, #ups do
+			local u, y = ups[i], 0.0
+			for k = 1, #u.parts do y = y + infantryDps(u.parts[k][1], d) * u.parts[k][2] end
+			up = up + y * u.a / sumA
+		end
+		return (1.0 - lean) * x + lean * up
+	end
+	local close, far = closeAndFar(fire)
+	if v and v.amb and v.amb > 1.0 then close = close * (1.0 + S.Weight_AmbushShare * (v.amb - 1.0)) end
+	local w = weightsOf(row, kindOf(bpName, row), close, far, valueMult(v))
+	expectedWeights[bpName] = { w[1], w[2], w[3], table = D }
+	return w[1], w[2], w[3]
+end
+
+--#endregion
+
+--#region Save restore
+
+-- Same as AAI_Flank: a save hands this table's functions back without the file-scope locals they
+-- closed over.
+local aai_dps_freshMethods = {}
+for name, value in pairs(AAI_DPS) do
+	if type(value) == "function" then
+		aai_dps_freshMethods[name] = value
+	end
+end
+
+function AAI_DPS_OnGameRestore()
+	for name, value in pairs(aai_dps_freshMethods) do
+		AAI_DPS[name] = value
+	end
+end
+
+--#endregion

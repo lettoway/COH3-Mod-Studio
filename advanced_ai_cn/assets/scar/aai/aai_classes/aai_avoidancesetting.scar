@@ -1,0 +1,145 @@
+
+---Per unit kind, the chance to retreat at {early edge, early centre, late edge, late centre}, then the lateness
+---`from`, `to` it turns from early to late over (AAI_AvoidanceSetting:Retreat).
+---@class AAI_AvoidanceRetreat
+---@field inf number[] infantry
+---@field tw number[] a team weapon on foot
+---@field needsEnemy boolean? counts only under enemy pressure (AAI_AvoidanceSetting:NeedsEnemy)
+
+---@class AAI_AvoidanceSetting : class
+---@field radius number
+---@field outerRadius number
+---@field duration number
+---@field threatMultiplier number
+---@field projectileConfirmation boolean
+---@field scaleDelayByDistance boolean
+---@field baseDistance number
+---@field minDistance number
+---@field maxDistance number
+---@field maxDelayReduction number taken off the delay bracket at minDistance, less nearer the base
+---@field maxDelayIncrease number added to the bracket at maxDistance, less nearer the base
+---@field teamWeaponEarly boolean team weapons inside the inner radius react at their own, earlier delay
+---@field flight number? the first shell's flight at the base range: team weapons react in a window around its landing
+---@field twDelay number[][]? the team weapons' own delay bracket per difficulty (`:TeamWeaponDelay`)
+---@field retreat AAI_AvoidanceRetreat
+---@field frontline boolean? a strike with no warning but its sound: AAI_C.FrontlineStep answers it
+---@field tracked string? a strike steered after the call, its aim marked by an entity of this blueprint: AAI_C.TrackStep
+---@field chanceToMiss number[]
+---@field delay table[]
+---@field action fun(context)?
+---@field missExpCache number[]? Miss curve exponent per difficulty, filled on first use
+---@field delayStressCache number[]? Stress delay shift per difficulty, filled on first use
+AAI_AvoidanceSetting = {
+	__skipsave = true,
+}
+
+---@param radius number
+---@param outerRadius number
+---@param duration number
+---@param threatMultiplier number
+---@param chanceToMiss number[]
+---@param delay number[]
+---@param projectileConfirmation? boolean
+---@param scaleDelayByDistance? boolean
+---@param baseDistance? number
+---@param minDistance? number
+---@param maxDistance? number
+---@param maxDelayReduction? number
+---@param maxDelayIncrease? number
+---@return AAI_AvoidanceSetting
+function AAI_AvoidanceSetting:newPreset(radius, outerRadius, duration, threatMultiplier, chanceToMiss, delay,
+		projectileConfirmation, scaleDelayByDistance, baseDistance, minDistance, maxDistance, maxDelayReduction, maxDelayIncrease)
+	if projectileConfirmation == nil then projectileConfirmation = true end
+	if scaleDelayByDistance == nil then scaleDelayByDistance = true end
+	local instance = {
+		radius = radius,
+		outerRadius = outerRadius,
+		duration = duration,
+		threatMultiplier = threatMultiplier,
+		chanceToMiss = chanceToMiss,
+		delay = delay,
+		projectileConfirmation = projectileConfirmation,
+		scaleDelayByDistance = scaleDelayByDistance,
+		baseDistance = baseDistance or 70.0,
+		minDistance = minDistance or 20.0,
+		maxDistance = maxDistance or 200.0,
+		maxDelayReduction = maxDelayReduction or 1.0,
+		maxDelayIncrease = maxDelayIncrease or 1.0,
+		-- A barrage is the thing a set-up weapon cannot step out of; the grenades and satchels
+		-- that switch the range scaling off are over before it could react anyway.
+		teamWeaponEarly = scaleDelayByDistance,
+		retreat = { inf = { 0.0, 0.0, 0.0, 0.0, 0.0, 1.0 }, tw = { 0.0, 0.0, 0.0, 0.0, 0.0, 1.0 } },
+		__index = self,
+	}
+	setmetatable(instance, instance)
+	return instance
+end
+
+---The barrage's first shell flight at its base range (TE_DebugBarrage measures it): team weapons in the inner
+---radius then react in their difficulty's window around its landing (Avoidance_TeamWeaponWindow).
+---@param flight number seconds from the shell leaving the gun to its landing
+---@return AAI_AvoidanceSetting
+function AAI_AvoidanceSetting:Shell(flight)
+	self.flight = flight
+	self.teamWeaponEarly = true
+	return self
+end
+
+---How often a squad caught inside the area retreats rather than walking out (AAI_C.AvoidRetreatChance), for
+---Expert, at the four corners: reacting early or late, at the area's edge or its centre. The reaction turns from
+---early to late between `from` and `to` of its bracket. Four zeros: never, on any difficulty.
+---@param kind 'inf'|'tw' infantry, or a team weapon on foot
+---@param earlyEdge number
+---@param earlyCentre number
+---@param lateEdge number
+---@param lateCentre number
+---@param from number
+---@param to number
+---@return AAI_AvoidanceSetting
+function AAI_AvoidanceSetting:Retreat(kind, earlyEdge, earlyCentre, lateEdge, lateCentre, from, to)
+	self.retreat[kind] = { earlyEdge, earlyCentre, lateEdge, lateCentre, from, to }
+	return self
+end
+
+---Its team weapons' own delay bracket, per difficulty, in place of the infantry's: their early pass (`twStart`) on
+---the infantry's draw, moved by the dodge slider and stress as the infantry's is (AAI_C.AvoidanceTeamWeaponDelay).
+---@param bracket number[][] per difficulty, {min, max} seconds from the area's clock
+---@return AAI_AvoidanceSetting
+function AAI_AvoidanceSetting:TeamWeaponDelay(bracket)
+	self.twDelay = bracket
+	self.teamWeaponEarly = true
+	return self
+end
+
+---A strike with no warning but its sound (the V1): the AI does not know where it lands, only which of its squads
+---the enemy could see (AAI_C.FrontlineStep).
+---@return AAI_AvoidanceSetting
+function AAI_AvoidanceSetting:Frontline()
+	self.frontline = true
+	return self
+end
+
+---A strike steered after it is called, its aim shown to everyone by an entity of this blueprint (AAI_C.TrackStep).
+---@param marker string the marker's blueprint name
+---@return AAI_AvoidanceSetting
+function AAI_AvoidanceSetting:Tracked(marker)
+	self.tracked = marker
+	return self
+end
+
+---An ability that does nothing unless an enemy is there to take advantage of it (the debuffs): its retreat chances
+---count only under enemy pressure (AAI_C.AvoidRetreatChance).
+---@return AAI_AvoidanceSetting
+function AAI_AvoidanceSetting:NeedsEnemy()
+	self.retreat.needsEnemy = true
+	return self
+end
+
+---@param o? AAI_AvoidanceSetting
+---@return AAI_AvoidanceSetting
+function AAI_AvoidanceSetting:new(o)
+	o = o or {}
+	o.__index = self
+	setmetatable(o, o)
+	return o
+end

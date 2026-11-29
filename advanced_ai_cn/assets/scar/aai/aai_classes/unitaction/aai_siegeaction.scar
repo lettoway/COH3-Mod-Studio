@@ -1,0 +1,153 @@
+
+local aai_lockStatus = AAI_LockStatus
+
+local sqrt = math.sqrt
+local max = math.max
+
+---An anti-tank gun on a siege (AAI_C.SiegePass): it walks to its spot out of the bunker's arc, within its reach,
+---and from there fires on the bunker -- at the ground just past it while the team cannot see it, straight at it
+---once it can. It ends when the bunker is gone, an enemy vehicle shows in the gun's reach, or its time runs out.
+---@class AAI_SiegeAction : AAI_UnitAction
+---@field key string the bunker's danger-list entry
+---@field spotX number
+---@field spotZ number
+---@field bx number the bunker's position
+---@field bz number
+---@field arrived boolean
+---@field walkUntil number game time the walk must be done by
+---@field endTime number
+---@field nextFire number
+---@field seenOrder boolean? the last fire order was the direct one
+---@field walkPos Position? where it stood at the last check of the walk
+---@field walkAt number?
+AAI_SiegeAction = {
+	__skipsave = true,
+	__index = AAI_UnitAction,
+
+	type = AAI_UnitActionType_Siege,
+}
+setmetatable(AAI_SiegeAction, AAI_SiegeAction)
+
+---@param key string
+---@param spot Position
+---@param bx number
+---@param bz number
+---@param walkTime number
+---@return AAI_SiegeAction
+function AAI_SiegeAction:newActive(key, spot, bx, bz, walkTime)
+	local now = World_GetGameTime()
+	local o = {
+		key = key, spotX = spot.x, spotZ = spot.z, bx = bx, bz = bz, arrived = false,
+		walkUntil = now + walkTime, endTime = now + walkTime + AAI_Personality.Siege_FireTime, nextFire = 0.0,
+	}
+	o.__index = self
+	setmetatable(o, o)
+	return o
+end
+
+---@param unitInfo AAI_UnitInfo
+---@param taskAway? boolean
+---@return boolean
+function AAI_SiegeAction:Do(unitInfo, taskAway)
+	unitInfo:Lock(aai_lockStatus.UnitAction, taskAway)
+	unitInfo.activeAction = self
+	self:Walk(unitInfo)
+	return AAI_UnitAction.Do(self, unitInfo, taskAway)
+end
+
+---@param unitInfo AAI_UnitInfo
+function AAI_SiegeAction:Walk(unitInfo)
+	local squad = unitInfo.unit--[[@as Squad]]
+	QueuedMovement_ClearForSquadID(Squad_GetID(squad))
+	QueuedMovement_Move(squad, World_Pos(self.spotX, 0.0, self.spotZ), World_Pos(self.bx, 0.0, self.bz), false, 3.0)
+	self.walkPos, self.walkAt = Squad_GetPosition(squad), World_GetGameTime()
+end
+
+---The fire for where the bunker stands now: straight at it while the team sees it, else at the ground
+---Bypass_GunGroundBehind past it along the gun's line, each given once.
+---@param unitInfo AAI_UnitInfo
+---@param seen boolean
+---@param b Squad|Entity
+---@param be Entity
+function AAI_SiegeAction:Fire(unitInfo, seen, b, be)
+	local squad = unitInfo.unit--[[@as Squad]]
+	local player = Squad_GetPlayerOwner(squad)
+	local sg = SGroup_CreateIfNotFound("aai_siegeaction")
+	SGroup_Single(sg, squad)
+	if seen and scartype(b) == ST_SQUAD then
+		local tg = SGroup_CreateIfNotFound("aai_siegeaction_target")
+		SGroup_Single(tg, b--[[@as Squad]])
+		LocalCommand_SquadSquadAttack(player, sg, tg, true, false, "", false)
+	elseif seen then
+		local eg = EGroup_CreateIfNotFound("aai_siegeaction_target")
+		EGroup_Single(eg, be)
+		LocalCommand_SquadEntityAttack(player, sg, eg, true, false, "", false)
+	else
+		local pos = Squad_GetPosition(squad)
+		local dx, dz = self.bx - pos.x, self.bz - pos.z
+		local d = max(0.001, sqrt(dx * dx + dz * dz))
+		local behind = AAI_Personality.Bypass_GunGroundBehind
+		local x, z = self.bx + dx / d * behind, self.bz + dz / d * behind
+		LocalCommand_SquadPositionAttack(player, sg, World_Pos(x, World_GetHeightAt(x, z), z), false, false, "", false)
+	end
+	self.seenOrder = seen
+	if AAI_CombatLog then
+		AAI_CombatLog_Detachment(TEUtils.TeamIndex(player), "siege", nil, nil, "ev", seen and "fire" or "ground",
+			"sq", Squad_GetID(squad), "key", self.key, "x", self.bx, "z", self.bz)
+	end
+end
+
+---@param unitInfo AAI_UnitInfo
+---@param why string
+---@param finished boolean
+function AAI_SiegeAction:End(unitInfo, why, finished)
+	if AAI_CombatLog and unitInfo.unit then
+		local squad = unitInfo.unit--[[@as Squad]]
+		AAI_CombatLog_Detachment(TEUtils.TeamIndex(Squad_GetPlayerOwner(squad)), "siege", nil, nil, "ev", "end",
+			"why", why, "sq", Squad_GetID(squad), "key", self.key, "x", self.bx, "z", self.bz)
+	end
+	self:Deactivate(unitInfo, finished)
+end
+
+---@param unitInfo AAI_UnitInfo
+function AAI_SiegeAction:Update(unitInfo)
+	if unitInfo.lockStatus ~= aai_lockStatus.UnitAction then return end
+	local squad = unitInfo.unit--[[@as Squad]]
+	local now = World_GetGameTime()
+	local b, be = AAI_C.StructureByKey(self.key)
+	if not b or not be then return self:End(unitInfo, "gone", true) end
+	if AAI_C.SeenVehicleInReach(squad) then return self:End(unitInfo, "vehicle", false) end
+	-- The gun's own control stands aside while it sieges, so its pull-back for health is read here.
+	local setting = unitInfo.ucSetting
+	if setting and Squad_GetHealthPercentage(squad, true) < setting.fullPullbackThreshold_inCombat then
+		return self:End(unitInfo, "hurt", false)
+	end
+	if now >= self.endTime then return self:End(unitInfo, "time", true) end
+	local pos = Squad_GetPosition(squad)
+	if not self.arrived then
+		local dx, dz = pos.x - self.spotX, pos.z - self.spotZ
+		if dx * dx + dz * dz <= AAI_Personality.Siege_Arrive ^ 2 then
+			self.arrived = true
+			if AAI_CombatLog then
+				AAI_CombatLog_Detachment(TEUtils.TeamIndex(Squad_GetPlayerOwner(squad)), "siege", nil, nil, "ev", "arrive",
+					"sq", Squad_GetID(squad), "key", self.key, "x", self.bx, "z", self.bz)
+			end
+		elseif now >= self.walkUntil then
+			return self:End(unitInfo, "walk", false)
+		else
+			-- Given again when it has stood still a while short of the spot.
+			local last = self.walkPos
+			if not last or (pos.x - last.x) ^ 2 + (pos.z - last.z) ^ 2 > 0.25 then
+				self.walkPos, self.walkAt = pos, now
+			elseif now - (self.walkAt or now) > 4.0 then
+				self:Walk(unitInfo)
+			end
+			return
+		end
+	end
+	local seen = AAI_C.StructureSeen(Squad_GetPlayerOwner(squad), b)
+	if now >= self.nextFire or seen ~= self.seenOrder then
+		self.nextFire = now + AAI_Personality.Bypass_GunFireHold
+		self:Fire(unitInfo, seen, b, be)
+	end
+end

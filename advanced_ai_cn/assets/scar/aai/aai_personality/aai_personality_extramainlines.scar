@@ -1,0 +1,14 @@
+---@diagnostic disable: missing-fields
+
+AAI_PersonalityBuilders[AAI_PersonalityIndex.ExtraMainlines] = function()
+	return {
+		PurchaseLean = {
+			[AAI_C_PurchaseTag.Mainline] = 1.225,
+			[AAI_C_PurchaseTag.Economy] = 0.9,
+			[AAI_C_PurchaseTag.HMG] = 0.8,
+			[AAI_C_PurchaseTag.Indirect] = 0.8,
+			[AAI_C_PurchaseTag.Tech] = 1.15,
+			[AAI_C_PurchaseTag.Tank] = 0.9,
+		}
+	}
+end

@@ -1,0 +1,2588 @@
+-- The exchange: every option a squad in a fight has -- stay, a cover spot, an assault, a pullback, a
+-- retreat, its line stepping back as one -- run forward on the baked DPS tables and scored as one number,
+-- how much better the side's exchange is than staying, as a share of the mover's own HP. Once the sides
+-- are read it is arithmetic over arrays, so the harness runs the same code with no engine. Nothing here
+-- issues an order: the cover move, the assault, the danger read and the line act on what it returns.
+
+AAI_Exchange = { __skipsave = true }
+
+local max, min, sqrt, exp, floor, ceil, acos = math.max, math.min, math.sqrt, math.exp, math.floor, math.ceil, math.acos
+local huge, pi = math.huge, math.pi
+local EPS = 1e-9
+
+-- What an option does with a squad it moves.
+AAI_Exchange.Stay, AAI_Exchange.Spot, AAI_Exchange.Assault = 0, 1, 2
+AAI_Exchange.Pull, AAI_Exchange.Retreat, AAI_Exchange.Walk = 3, 4, 5
+local KSPOT, KASSAULT, KPULL, KRETREAT, KWALK = 1, 2, 3, 4, 5
+
+-- Fight snapshots, the line-of-fire cache and line verdicts: transient, so a load starts them empty.
+AAI_Exchange_Var = {
+	__skipsave = true,
+	---@type table[] the ring of fight snapshots
+	fights = {},
+	fightNext = 0,
+	---@type table<integer, number> a line's share with a line of fire by its pair of 1 m cells, for the game second `losSecond`
+	los = {},
+	losSecond = -1,
+	---@type number[] per team, the game second its highest point worth was read
+	groundSecond = {},
+	---@type number[] per team, that worth
+	groundMax = {},
+	lineSeq = 0,
+}
+
+--#region Settings and the table's grid
+
+-- Settings read once per call into plain fields: the per-player proxy costs a lookup a read.
+local C = {}
+
+local function aai_ex_config()
+	local P = AAI_Personality
+	local D = AAI_DPS_Data
+	C.T, C.tail = P.Exchange_Horizon, P.Exchange_Tail
+	C.step = max(0.25, P.Exchange_Step)
+	C.moveStep = min(C.step, 1.0)
+	C.speed = max(0.1, P.DPS_InfantrySpeed)
+	C.rspeed, C.rdist, C.pdist = max(0.1, P.Exchange_RetreatSpeed), P.Exchange_RetreatDistance, P.PullBack_Distance
+	C.segLen = max(0.5, P.Exchange_WalkStep)
+	C.walkFire, C.settle, C.brk = P.Exchange_WalkFire, P.Exchange_Settle, P.Exchange_BreakHealth
+	C.credit, C.fbase, C.fturn, C.fground = P.Exchange_FreedCredit, P.Exchange_FreedBase, P.Exchange_FreedTurn, P.Exchange_FreedGround
+	C.turnReach = P.Exchange_FreedTurnReach
+	C.numin, C.numax, C.unseen = P.Exchange_OddsMin, P.Exchange_OddsMax, P.Exchange_UnseenShare
+	C.keep = AAI_DPS.KeepShare()
+	C.L = P.CoverMove_DrawScale
+	C.facingMin = P.CoverMove_FacingMin
+	C.flankMax, C.flankMin, C.flankDead = P.CoverMove_FlankMax, P.CoverMove_FlankMinAngle, P.CoverMove_FlankDeadAngle
+	C.blobR, C.blobIn, C.blobExp = P.CoverMove_BlobRange, P.CoverMove_BlobMinRange, P.CoverMove_BlobExponent
+	C.blobDealt, C.blobTaken = P.CoverMove_BlobDealt, P.CoverMove_BlobTaken
+	C.sup, C.pin, C.supFire = P.Exchange_SuppressSeconds, P.Exchange_PinSeconds, P.DPS_SuppressedFire
+	C.vsSup, C.vsPin = P.DPS_VsSuppressedAcc, P.DPS_VsPinnedAcc
+	C.closeIn, C.closeDist = P.Exchange_CloseInOdds, P.Assault_DefaultCloseInDistance
+	C.cosArc = math.cos(P.Danger_HMGHalfAngle)
+	C.kite = P.Exchange_KiteMargin
+	C.edgeMode = P.DPS_RangeEdge or 0
+	C.creditL, C.creditH = P.DPS_CoverCreditLight, P.DPS_CoverCreditHeavy
+	-- What a squad keeps of its fire by its cover: small-arms fire pins it the more the less cover it has.
+	local w = P.CoverMove_SuppressionWeight
+	C.fireOpen, C.fireL, C.fireH = 1.0 - w, 1.0 - w * P.CoverMove_SuppressedLight, 1.0 - w * P.CoverMove_SuppressedHeavy
+	C.backFire = P.CoverMove_BackFire
+	C.pbSpread = P.DPS_PointBlankSpread
+	C.moveMin, C.cap = P.Exchange_MoveMin, P.Exchange_Cap
+	local ceiling = P.Exchange_WorkCeiling or 0
+	C.ceiling = ceiling > 0 and ceiling or huge
+	C.grid = D.grid
+	C.gn = #D.grid
+	C.g1, C.gl = D.grid[1], D.grid[#D.grid]
+	C.gstep = D.grid[2] - D.grid[1]
+	C.pb = D.pb_range or 0.0
+	C.weapons = D.weapons
+end
+
+-- Where a distance falls on the grid, set once per pair and used for every array read at it -- AAI_DPS.At
+-- with the range edge (DPS_RangeEdge) applied to the segment holding the attacker's range. segMode: 0
+-- straight, 1 the last in-range slope extended, 2 held, -1 before the grid, -2 past it.
+local segK, segF, segMode = 1, 0.0, 0
+
+---@param d number
+---@param rmax number
+local function aai_ex_seg(d, rmax)
+	local grid = C.grid
+	if d <= C.g1 then segK, segF, segMode = 1, 0.0, -1 return end
+	if d >= C.gl then segK, segF, segMode = C.gn, 0.0, -2 return end
+	local k = floor((d - C.g1) / C.gstep) + 1
+	if k >= C.gn then segK, segF, segMode = C.gn, 0.0, -2 return end
+	segK, segF, segMode = k, (d - grid[k]) / C.gstep, 0
+	if rmax > grid[k] and rmax < grid[k + 1] then
+		local mode = C.edgeMode
+		if mode == 2 or (mode == 1 and k == 1) then segMode = 2 elseif mode == 1 then segMode = 1 end
+	end
+end
+
+---@param arr number[]
+---@return number
+local function aai_ex_read(arr)
+	local m, k = segMode, segK
+	if m < 0 then return arr[k] end
+	if m == 0 then return arr[k] + (arr[k + 1] - arr[k]) * segF end
+	if m == 2 then return arr[k] end
+	local v = arr[k] + (arr[k] - arr[k - 1]) * segF
+	return v > 0.0 and v or 0.0
+end
+
+--#endregion
+
+--#region The fight snapshot
+
+---@class AAI_Exchange_Cover
+---@field t integer terrain cover grade, 0 none, 1 light, 2 heavy: shelters from every side
+---@field o integer object cover grade: shelters only from fire it faces
+---@field g boolean? garrisoned: the attacker's garrison ratio
+---@field k integer? the baked map's cell, whose object centre says which side the cover faces
+---@field fx number? a point the object stands toward, when no cell says
+---@field fz number?
+---@field dx number? the direction the object faces, from the fine search, when no cell says
+---@field dz number?
+---@field own boolean? the game says the squad has this object cover: facing away reads half, not none
+
+---@class AAI_Exchange_Fight
+---@field n integer squads, ours first
+---@field nA integer ours
+---@field key string? the squads it was read for, sorted
+---@field second integer the game second it was read in
+---@field id integer[]
+---@field row table[]
+---@field hp0 number[] hitpoints at the start
+---@field str number[] fire at the start as a share of the row's: members left, or 1 for a held loadout
+---@field x0 number[]
+---@field z0 number[]
+---@field cov AAI_Exchange_Cover[] cover where it stands
+---@field gun boolean[] a set-up gun: fires inside its arc only, never moves
+---@field hx number[] the gun's heading
+---@field hz number[]
+---@field mg boolean[] a set-up machine gun: suppresses what it shoots
+---@field single boolean[] one model or a vehicle: damage to it counts only once it breaks
+---@field inf boolean[] infantry that may move with its line
+---@field vet integer[]
+---@field tgt integer[] the squad it is shooting, an index into this fight, 0 none
+---@field mgt0 number[] seconds of machine-gun fire it is already under
+---@field wk integer[] a friend's own order it is walking to (Walk, Assault), 0 none
+---@field wx number[]
+---@field wz number[]
+---@field wcov (AAI_Exchange_Cover|false)[]
+---@field wpool AAI_Exchange_Cover[] the covers those orders' spots reuse
+---@field pd number[] the start geometry by (a - 1) * n + b: distance
+---@field pD number[] expected damage before hit chance and the run's multipliers
+---@field pH number[] hit chance before them
+---@field pR boolean[] a can shoot b at all
+---@field pW number[] the draw softmax's weight, exp(-d / CoverMove_DrawScale)
+---@field cl number[] each squad's anti-blob sum where everyone stands
+---@field fref number[] each squad's fire at the start of the stay
+---@field nu number the square-law weight
+---@field hA number
+---@field hB number
+---@field unseenHP number believed enemy HP the sides do not hold
+---@field g number the ground's worth, 0..1
+---@field ex number the enemy's centroid
+---@field ez number
+---@field ux number our centroid
+---@field uz number
+---@field based boolean the start geometry has been read
+---@field stayU number? the stay's exchange, once run
+---@field stayHp number[] each squad's HP at the end of the stay
+---@field cost integer projections run on this snapshot
+---@field vShare number the share of the enemy's opening fire from squads none of ours can hurt
+---@field stayW integer? the stay's run's work (AAI_Exchange.Work's count), the snapshot's first read of its pairs apart
+---@field over number? the work at which a stay of it was stopped under a read's ceiling: it needs more
+---@field coarse number the close-in step's multiple (Exchange_WorkCeiling's last cut)
+---@field fixed boolean nu carried from the full snapshot this one was cut from
+
+---A fight snapshot, empty: squads go in with AAI_Exchange.AddSquad, ours first.
+---@param F AAI_Exchange_Fight? a snapshot to reuse
+---@return AAI_Exchange_Fight
+function AAI_Exchange.NewFight(F)
+	if not F then
+		F = { n = 0, nA = 0, second = -1, nu = 1.0, hA = 0.0, hB = 0.0, unseenHP = 0.0, g = 0.0, ex = 0.0, ez = 0.0, ux = 0.0,
+			uz = 0.0, based = false, cost = 0, vShare = 0.0, coarse = 1.0, fixed = false,
+			id = {}, row = {}, hp0 = {}, str = {}, x0 = {}, z0 = {}, cov = {}, gun = {}, hx = {}, hz = {}, mg = {},
+			single = {}, inf = {}, vet = {}, tgt = {}, mgt0 = {}, wk = {}, wx = {}, wz = {}, wcov = {},
+			pd = {}, pD = {}, pH = {}, pR = {}, pW = {}, cl = {}, fref = {}, stayHp = {}, wpool = {} }
+	end
+	F.n, F.nA, F.key, F.second = 0, 0, nil, -1
+	F.nu, F.hA, F.hB, F.unseenHP, F.g = 1.0, 0.0, 0.0, 0.0, 0.0
+	F.ex, F.ez, F.ux, F.uz = 0.0, 0.0, 0.0, 0.0
+	F.based, F.stayU, F.cost, F.vShare = false, nil, 0, 0.0
+	F.stayW, F.over, F.coarse, F.fixed = nil, nil, 1.0, false
+	return F
+end
+
+---@param F AAI_Exchange_Fight
+---@param s integer
+---@return AAI_Exchange_Cover
+local function aai_ex_cover(F, s)
+	local c = F.cov[s]
+	if not c then
+		c = { t = 0, o = 0 }
+		F.cov[s] = c
+	end
+	c.t, c.o, c.g, c.k, c.fx, c.fz, c.dx, c.dz, c.own = 0, 0, nil, nil, nil, nil, nil, nil, nil
+	return c
+end
+
+---One squad into a snapshot: ours all before theirs. Its cover starts as none (AAI_Exchange.Cover sets
+---it), no gun, no target, no state, no order.
+---@param F AAI_Exchange_Fight
+---@param ours boolean
+---@param row table its AAI_DPS row
+---@param x number
+---@param z number
+---@param hp number hitpoints now
+---@param strength number? its fire as a share of the row's at that health; hp over the row's when nil
+---@param id integer?
+---@return integer index
+function AAI_Exchange.AddSquad(F, ours, row, x, z, hp, strength, id)
+	local s = F.n + 1
+	F.n = s
+	if ours then F.nA = s end
+	F.id[s], F.row[s], F.hp0[s], F.x0[s], F.z0[s] = id or s, row, hp, x, z
+	F.str[s] = strength or (row.hp > 0.0 and hp / row.hp or 0.0)
+	aai_ex_cover(F, s)
+	F.gun[s], F.hx[s], F.hz[s], F.mg[s] = false, 0.0, 0.0, false
+	F.single[s] = (row.n or 2) <= 1 or row.veh == true
+	F.inf[s] = ours and not row.veh
+	F.vet[s], F.tgt[s], F.mgt0[s] = 0, 0, 0.0
+	F.wk[s], F.wx[s], F.wz[s], F.wcov[s] = 0, x, z, false
+	F.based, F.stayU, F.over = false, nil, nil
+	return s
+end
+
+---A squad's cover where it stands: grades 0..2 (AAI_Exchange.Grade turns a cover value into one), and
+---which side the object cover faces -- the map cell `k`, else a point it stands toward, else a direction.
+---@param F AAI_Exchange_Fight
+---@param s integer
+---@param t integer
+---@param o integer
+---@param garrison boolean?
+---@param k integer?
+---@param fx number?
+---@param fz number?
+---@param dx number?
+---@param dz number?
+---@param own boolean?
+function AAI_Exchange.Cover(F, s, t, o, garrison, k, fx, fz, dx, dz, own)
+	local c = aai_ex_cover(F, s)
+	c.t, c.o, c.g, c.k, c.fx, c.fz, c.dx, c.dz, c.own = t, o, garrison or nil, k, fx, fz, dx, dz, own or nil
+	F.based, F.stayU, F.over = false, nil, nil
+end
+
+---A set-up gun: it fires only within Danger_HMGHalfAngle of its heading, never moves, counts as one
+---model, and a machine gun suppresses and pins what it shoots.
+---@param F AAI_Exchange_Fight
+---@param s integer
+---@param hx number
+---@param hz number
+---@param mg boolean
+function AAI_Exchange.Gun(F, s, hx, hz, mg)
+	local l = sqrt(hx * hx + hz * hz)
+	F.gun[s], F.hx[s], F.hz[s], F.mg[s] = true, l > EPS and hx / l or 0.0, l > EPS and hz / l or 1.0, mg
+	F.single[s], F.inf[s] = true, false
+	F.based, F.stayU, F.over = false, nil, nil
+end
+
+---A friend's own order, walked in every option but the ones that move it: Walk to a spot (settling
+---there, `cover` its cover) or Assault (arriving in the open).
+---@param F AAI_Exchange_Fight
+---@param s integer
+---@param kind integer
+---@param x number
+---@param z number
+---@param cover AAI_Exchange_Cover|false
+function AAI_Exchange.Order(F, s, kind, x, z, cover)
+	F.wk[s], F.wx[s], F.wz[s], F.wcov[s] = kind, x, z, cover
+	F.stayU, F.over = nil, nil
+end
+
+---A cover value on TEUtils.GetCoverValue's scale as a grade: 2 heavy, 1 light, 0 below.
+---@param v number?
+---@return integer
+function AAI_Exchange.Grade(v)
+	if not v then return 0 end
+	if v >= 2.5 - 1e-4 then return 2 end
+	if v >= 1.5 - 1e-4 then return 1 end
+	return 0
+end
+
+--#endregion
+
+--#region The pair read
+
+-- The run's working state, by squad index; reused, never reallocated per call.
+local X, Z, HP, HM, INC, DEAD, MV, SIL, ST, MGT, TGT, MAIN, COV = {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
+local BDM, BTM, FL, TA, UNDER, NOTHING, LEAVE = {}, {}, {}, {}, {}, {}, {}
+local ROW, STR, HP0, SAC, PAC, GUN, HX, HZ, MG, VET = {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
+-- Pair arrays by (a - 1) * N + b, the run's working copy of a snapshot's start geometry.
+local PD, PDm, PH, PR, PW = {}, {}, {}, {}, {}
+-- Which snapshot the working pair arrays hold, and the squads whose rows and columns a run changed.
+local pairOf, touched, nTouched, touchedAt = nil, {}, 0, {}
+-- The squads' plans in this run: kind, start, destination, walk seconds, segments, the cover there.
+local PK, PSX, PSZ, PEX, PEZ, PTW, PNS, PCOV = {}, {}, {}, {}, {}, {}, {}, {}
+-- Enemies stepping this step: away from a squad they out-range, or in on a pinned one.
+local EDX, EDZ, EGO = {}, {}, {}
+-- The allocation: attacker, target, share, and the coefficient on the attacker's HP.
+local KA, KB, KSH, KK = {}, {}, {}, {}
+local nK = 0
+local N, NA = 0, 0
+local freedA, freedB = 0.0, 0.0
+local losFn = nil ---@type (fun(ax: number, az: number, bx: number, bz: number): (boolean|number)?)?
+-- Scratch for the flank read.
+local FAX, FAZ = {}, {}
+-- The runs' work as AAI_Exchange.Work counts it: a pair read 4, a step N + nK, a load 16 N. A count, not a
+-- clock: the charge it becomes decides which squads update, so it must read the same on every machine.
+local exWork = 0
+-- The read under way (AAI_Exchange.Score opens it, Extend and ScoreMany go on with it): the count it may not
+-- pass (Exchange_WorkCeiling), the count the run under way may not pass (lower while a stay is tried), and
+-- whether the last run stopped there.
+local readEnd, runEnd, runStop = huge, huge, false
+
+---The share of a squad's line with a line of fire between two points, 0 to 1, cached by their 1 m cells for the
+---game second: a blocker a metre from either end counts, so a lattice cell is too coarse a key. A read that answers
+---true or false is all or nothing.
+---@return number
+local function aai_ex_clear(ax, az, bx, bz)
+	local fn = losFn
+	if not fn then return 1.0 end
+	local ka = (floor(ax) + 2048) * 4096 + floor(az) + 2048
+	local kb = (floor(bx) + 2048) * 4096 + floor(bz) + 2048
+	if ka > kb then ka, kb = kb, ka end
+	local key = ka * 16777216 + kb
+	local V = AAI_Exchange_Var
+	local v = V.los[key]
+	if v == nil then
+		local r = fn(ax, az, bx, bz)
+		v = r == false and 0.0 or type(r) == "number" and r or 1.0
+		V.los[key] = v
+	end
+	return v
+end
+
+---The object cover's facing from a target at (x, z) toward an attacker at (ax, az): the map cell's
+---object centre, else the point it stands toward, else its direction; nil when nothing says.
+---@param cv AAI_Exchange_Cover
+---@return number?
+local function aai_ex_facing(cv, x, z, ax, az)
+	local c = nil
+	if cv.k and AAI_CoverMap then c = AAI_CoverMap.Facing(cv.k, x, z, ax, az) end
+	if c ~= nil then return c end
+	local bx, bz = ax - x, az - z
+	local lb = sqrt(bx * bx + bz * bz)
+	if lb < EPS then return nil end
+	if cv.dx then return (bx * cv.dx + bz * cv.dz) / lb end
+	if cv.fx then
+		local fx, fz = cv.fx - x, cv.fz - z
+		local lf = sqrt(fx * fx + fz * fz)
+		if lf < EPS then return nil end
+		return (fx * bx + fz * bz) / (lf * lb)
+	end
+	return nil
+end
+
+---@param m number
+---@param grade integer
+---@return number
+local function aai_ex_credit(m, grade)
+	local credit = grade == 1 and C.creditL or C.creditH
+	if credit < 1.0 then return 1.0 - (1.0 - m) * credit end
+	return m
+end
+
+---What a target's cover leaves of an attacker's fire, as AAI_DPS.Damage reads it, with the object's side
+---read against this attacker: terrain from any side, an object only when it faces the attacker by
+---CoverMove_FacingMin (half when nothing says which side, or when it is the game's own and faces away).
+---The grid segment must be set at the pair's distance.
+---@param cv AAI_Exchange_Cover?
+---@param A table the attacker's row
+---@param d number
+---@return number
+local function aai_ex_coverMult(cv, A, d, x, z, ax, az)
+	if not cv then return 1.0 end
+	if A.pb and d < C.pb then return 1.0 end
+	local m
+	if cv.g then
+		m = aai_ex_read(A.cvg)
+	else
+		local ct, co = cv.t, cv.o
+		if ct <= 0 and co <= 0 then return 1.0 end
+		local mt = 1.0
+		if ct > 0 then mt = aai_ex_credit(aai_ex_read(ct == 1 and A.cvl or A.cvh), ct) end
+		m = mt
+		if co > ct then
+			local mo = aai_ex_credit(aai_ex_read(co == 1 and A.cvl or A.cvh), co)
+			local c = aai_ex_facing(cv, x, z, ax, az)
+			if c == nil or (cv.own and c < C.facingMin) then
+				m = min(mt, (1.0 + mo) * 0.5)
+			elseif c >= C.facingMin then
+				m = min(mt, mo)
+			end
+		end
+	end
+	if A.pb then
+		local over, spread = d - C.pb, C.pbSpread
+		if spread > 0.0 and over < spread then m = m + (1.0 - m) * (1.0 - over / spread) end
+	end
+	return m
+end
+
+---What attacker a keeps of its fire on b: small-arms fire pins it the more the less cover it has
+---(CoverMove_SuppressionWeight, by the cover it fights b from: terrain from any side, an object only facing b
+---by CoverMove_FacingMin), and walking away from b it has its back to it (CoverMove_BackFire, by how squarely).
+---@param a integer
+---@param b integer
+---@param d number
+---@return number
+local function aai_ex_fireLeft(a, b, d)
+	local f
+	if MV[a] then
+		f = C.fireOpen
+		if C.backFire < 1.0 then
+			local wx, wz
+			if (PK[a] or 0) > 0 then
+				wx, wz = PEX[a] - PSX[a], PEZ[a] - PSZ[a]
+			elseif EGO[a] and EGO[a] > 0 then
+				wx, wz = EDX[a], EDZ[a]
+			end
+			local lw = wx and sqrt(wx * wx + wz * wz) or 0.0
+			if lw > EPS and d > EPS then
+				local c = (wx * (X[b] - X[a]) + wz * (Z[b] - Z[a])) / (lw * d)
+				if c < 0.0 then f = f * (1.0 + (C.backFire - 1.0) * (-c)) end
+			end
+		end
+		return f
+	end
+	local cv = COV[a]
+	if not cv then return C.fireOpen end
+	if cv.g then return C.fireH end
+	local g = cv.t
+	if cv.o > g then
+		local c = aai_ex_facing(cv, X[a], Z[a], X[b], Z[b])
+		if c == nil or c >= C.facingMin then g = cv.o end
+	end
+	return g >= 2 and C.fireH or g == 1 and C.fireL or C.fireOpen
+end
+
+---Attacker a's fire on vehicle b weapon by weapon, as AAI_DPS.Damage prices a vehicle: each weapon a's row fires
+---(`wl`; a weapon row is its own) at its own penetration, deflection and multipliers against b's unit types,
+---with b's cover and a's moving ratio, summed before the hit chance and with each weapon's own. Their ratio
+---stands in for the pair's hit chance, which the run then scales by flank and state. Moves the grid segment.
+---@param A table a's row
+---@param a integer
+---@param b integer
+---@param d number
+---@return number fire before the hit chance
+---@return number fire at each weapon's hit chance
+local function aai_ex_armour(A, a, b, d)
+	local T, rows, wl = ROW[b], C.weapons, A.wl
+	local tk, arm, ts = T.tk, max(0.01, T.arm or 1.0), T.ts or 1.0
+	local x, hx = 0.0, 0.0
+	local n = wl and #wl or 2
+	exWork = exWork + n
+	for i = 1, n, 2 do
+		local w, k = A, 1.0
+		if wl then w, k = rows[wl[i]], wl[i + 1] end
+		if w and d < w.rmax then
+			aai_ex_seg(d, w.rmax)
+			local dm = aai_ex_read(w.dmg)
+			if dm > 0.0 then
+				local pen, acc = aai_ex_read(w.pen), aai_ex_read(w.acc)
+				local m = tk and w.tm and w.tm[tk]
+				if m then dm, pen, acc = dm * (m.d or 1.0), pen * (m.p or 1.0), acc * (m.a or 1.0) end
+				local pr = pen / arm
+				if pr < 0.03 then pr = 0.0 elseif pr > 1.0 then pr = 1.0 end
+				local e = k * dm * (pr + (1.0 - pr) * (w.df or 0.0))
+				if e > 0.0 then
+					if not MV[b] then e = e * aai_ex_coverMult(COV[b], w, d, X[b], Z[b], X[a], Z[a]) end
+					if MV[a] then e = e * aai_ex_read(w.mov) end
+					local h = acc * ts
+					x, hx = x + e, hx + e * (h < 1.0 and h or 1.0)
+				end
+			end
+		end
+	end
+	return x, hx
+end
+
+---Reads pair a -> b at the squads' present places: whether a can shoot b at all (range, a gun's arc,
+---the line of fire, damage it can do), and its expected damage per second before the hit chance and the
+---run's multipliers, with the hit chance apart: AAI_DPS.Damage's arithmetic, the moving ratio at
+---Exchange_WalkFire for a walker and no cover for a moving target; a vehicle weapon by weapon (aai_ex_armour).
+---@param a integer
+---@param b integer
+local function aai_ex_pair(a, b)
+	exWork = exWork + 4
+	local p = (a - 1) * N + b
+	local dx, dz = X[b] - X[a], Z[b] - Z[a]
+	local d = sqrt(dx * dx + dz * dz)
+	PD[p], PR[p], PDm[p], PH[p] = d, false, 0.0, 0.0
+	PW[p] = C.L > 0.0 and exp(-d / C.L) or 1.0
+	local A = ROW[a]
+	local rmax = A.rmax or 0.0
+	if d >= rmax then return end
+	if GUN[a] and d > 1.0 and (dx * HX[a] + dz * HZ[a]) / d < C.cosArc then return end
+	aai_ex_seg(d, rmax)
+	local dmg = aai_ex_read(A.dmg)
+	if dmg <= 0.0 then return end
+	local T = ROW[b]
+	local pr, hx = 0.0, 0.0
+	local x = nil ---@type number?
+	if T.veh and C.weapons and (A.wl or A.cls) then
+		x, hx = aai_ex_armour(A, a, b, d)
+		if x <= 0.0 then return end
+	else
+		pr = aai_ex_read(A.pen) / max(0.01, T.arm or 1.0)
+		if pr < 0.03 then return end
+		if pr > 1.0 then pr = 1.0 end
+	end
+	-- Only the men with a line of fire shoot (none, no shot).
+	local los = 1.0
+	if losFn and not MV[a] and not MV[b] then
+		los = aai_ex_clear(X[a], Z[a], X[b], Z[b])
+		if los <= 0.0 then return end
+	end
+	PR[p] = true
+	if x then
+		local e = x * los * aai_ex_fireLeft(a, b, d)
+		if MV[a] then e = e * C.walkFire end
+		local vet = VET[a]
+		if vet > 0 and A.vet then e = e * A.vet[min(3, vet)] end
+		PDm[p] = e
+		PH[p] = hx / x
+		return
+	end
+	local e = dmg * pr * los * aai_ex_fireLeft(a, b, d)
+	if not MV[b] then e = e * aai_ex_coverMult(COV[b], A, d, X[b], Z[b], X[a], Z[a]) end
+	if MV[a] then e = e * aai_ex_read(A.mov) * C.walkFire end
+	local vet = VET[a]
+	if vet > 0 and A.vet then e = e * A.vet[min(3, vet)] end
+	PDm[p] = e
+	PH[p] = aai_ex_read(A.acc) * (T.ts or 1.0)
+end
+
+---Re-reads every pair a squad is in, as attacker and as target.
+---@param s integer
+local function aai_ex_rowcol(s)
+	if not touchedAt[s] then
+		touchedAt[s] = true
+		nTouched = nTouched + 1
+		touched[nTouched] = s
+	end
+	if s <= NA then
+		for b = NA + 1, N do
+			aai_ex_pair(s, b)
+			aai_ex_pair(b, s)
+		end
+	else
+		for a = 1, NA do
+			aai_ex_pair(a, s)
+			aai_ex_pair(s, a)
+		end
+	end
+end
+
+--#endregion
+
+--#region The run
+
+-- Each squad's anti-blob sum, which squads' sums moved since their multipliers were last taken, and
+-- the per-attacker factor and attacker count per target the allocation builds.
+local CL, CLX, FA, CNT, PNEXT, FIRST, NEXT = {}, {}, {}, {}, {}, {}, {}
+local clumpMoved = false
+local nKA = 0
+
+---Loads a snapshot's squads into the working arrays and its start geometry into the pair arrays: read
+---whole the first time, then (incremental) only the rows and columns the last run on it changed.
+---@param F AAI_Exchange_Fight
+---@param full boolean re-read every pair
+local function aai_ex_load(F, full)
+	N, NA = F.n, F.nA
+	exWork = exWork + 16 * N
+	local row, brk = F.row, C.brk
+	for s = 1, N do
+		local r = row[s]
+		ROW[s], STR[s], HP0[s], GUN[s], HX[s], HZ[s], MG[s], VET[s] = r, F.str[s], F.hp0[s], F.gun[s], F.hx[s], F.hz[s], F.mg[s], F.vet[s]
+		local sac, pac = r.sac, r.pac
+		SAC[s] = (sac and sac > 0.0) and sac or C.vsSup
+		PAC[s] = (pac and pac > 0.0) and pac or C.vsPin
+		X[s], Z[s], COV[s], MV[s] = F.x0[s], F.z0[s], F.cov[s], false
+		DEAD[s] = F.hp0[s] <= brk * r.hp and 1 or 0
+	end
+	local fp, fD, fH, fR, fW = F.pd, F.pD, F.pH, F.pR, F.pW
+	if not F.based or full then
+		for i = 1, nTouched do touchedAt[touched[i]] = nil end
+		nTouched = 0
+		for a = 1, NA do
+			for b = NA + 1, N do
+				aai_ex_pair(a, b)
+				aai_ex_pair(b, a)
+			end
+		end
+		if not F.based then
+			for p = 1, N * N do fp[p], fD[p], fH[p], fR[p], fW[p] = PD[p], PDm[p], PH[p], PR[p], PW[p] end
+			-- The anti-blob sums where everyone stands.
+			local R, inner = C.blobR, C.blobIn
+			local span, R2 = max(EPS, R - inner), R * R
+			local fcl = F.cl
+			for s = 1, N do
+				local c = 0.0
+				if R > 0.0 and DEAD[s] == 0 then
+					local lo, hi = 1, NA
+					if s > NA then lo, hi = NA + 1, N end
+					for v = lo, hi do
+						if v ~= s and DEAD[v] == 0 then
+							local dx, dz = X[v] - X[s], Z[v] - Z[s]
+							local dSq = dx * dx + dz * dz
+							if dSq < R2 then
+								local d = sqrt(dSq)
+								c = c + 1.0 - (d > inner and d - inner or 0.0) / span
+							end
+						end
+					end
+				end
+				fcl[s] = c
+			end
+			F.based = true
+		end
+		pairOf = F
+		return
+	end
+	if pairOf ~= F then
+		for p = 1, N * N do PD[p], PDm[p], PH[p], PR[p], PW[p] = fp[p], fD[p], fH[p], fR[p], fW[p] end
+	else
+		for i = 1, nTouched do
+			local s = touched[i]
+			for j = 1, N do
+				local p, q = (s - 1) * N + j, (j - 1) * N + s
+				PD[p], PDm[p], PH[p], PR[p], PW[p] = fp[p], fD[p], fH[p], fR[p], fW[p]
+				PD[q], PDm[q], PH[q], PR[q], PW[q] = fp[q], fD[q], fH[q], fR[q], fW[q]
+			end
+		end
+	end
+	for i = 1, nTouched do touchedAt[touched[i]] = nil end
+	nTouched = 0
+	pairOf = F
+end
+
+---Moves squad s's share of its side's anti-blob sums from (ox, oz) to where it stands now (TE's crowding:
+---each friend within CoverMove_BlobRange adds 1 - max(0, d - BlobMinRange) / (BlobRange - BlobMinRange)).
+---With `gone`, takes it out instead: the squad has left the fight.
+---@param s integer
+---@param ox number
+---@param oz number
+---@param gone boolean?
+local function aai_ex_clumpShift(s, ox, oz, gone)
+	local R = C.blobR
+	if R <= 0.0 then return end
+	local inner = C.blobIn
+	local span, R2 = max(EPS, R - inner), R * R
+	local lo, hi = 1, NA
+	if s > NA then lo, hi = NA + 1, N end
+	local x, z = X[s], Z[s]
+	local c = 0.0
+	for v = lo, hi do
+		if v ~= s and DEAD[v] == 0 then
+			local vx, vz = X[v], Z[v]
+			local wn, wo = 0.0, 0.0
+			if not gone then
+				local dx, dz = vx - x, vz - z
+				local dSq = dx * dx + dz * dz
+				if dSq < R2 then
+					local d = sqrt(dSq)
+					wn = 1.0 - (d > inner and d - inner or 0.0) / span
+				end
+			end
+			local dx, dz = vx - ox, vz - oz
+			local dSq = dx * dx + dz * dz
+			if dSq < R2 then
+				local d = sqrt(dSq)
+				wo = 1.0 - (d > inner and d - inner or 0.0) / span
+			end
+			if wn ~= wo then
+				local nv = CL[v] + wn - wo
+				CL[v] = nv > 0.0 and nv or 0.0
+				CLX[v] = true
+			end
+			c = c + wn
+		end
+	end
+	CL[s], CLX[s] = c, true
+	clumpMoved = true
+end
+
+---The anti-blob multipliers of the squads whose sums moved: BlobDealt and BlobTaken to the power of the
+---sum raised to BlobExponent.
+local function aai_ex_clumpApply()
+	local ex, dealt, taken = C.blobExp, C.blobDealt, C.blobTaken
+	for s = 1, N do
+		if CLX[s] then
+			CLX[s] = false
+			local c = CL[s]
+			if c > 1e-6 then
+				local e = c ^ ex
+				BDM[s], BTM[s] = dealt ^ e, taken ^ e
+			else
+				BDM[s], BTM[s] = 1.0, 1.0
+			end
+		end
+	end
+	clumpMoved = false
+end
+
+---Where a planned squad is over the interval starting at `t`, and whether that changed: walking (the
+---segment's midpoint, in the open), settling (silent) or arrived. A retreat walks silent and is out on
+---arrival. Sets PNEXT, its next change.
+---@param s integer
+---@param t number
+---@return boolean geometry changed
+---@return boolean allocation changed
+local function aai_ex_place(s, t)
+	local k = PK[s]
+	local tw = PTW[s]
+	local x, z, mv, cov, sil
+	if t < tw - EPS then
+		local n = PNS[s]
+		local seg = min(n, floor(t / tw * n + EPS) + 1)
+		local f = (seg - 0.5) / n
+		x, z, mv, cov = PSX[s] + (PEX[s] - PSX[s]) * f, PSZ[s] + (PEZ[s] - PSZ[s]) * f, true, nil
+		sil = k == KRETREAT
+		PNEXT[s] = tw * seg / n
+	else
+		if k == KRETREAT then
+			PNEXT[s] = huge
+			if DEAD[s] == 0 then
+				DEAD[s] = 2
+				aai_ex_clumpShift(s, X[s], Z[s], true)
+				return true, true
+			end
+			return false, false
+		end
+		x, z, mv = PEX[s], PEZ[s], false
+		local settles = (k == KSPOT or k == KWALK) and tw > 0.3
+		cov = (k == KSPOT or k == KWALK) and PCOV[s] or nil
+		sil = settles and t < tw + C.settle - EPS
+		PNEXT[s] = sil and tw + C.settle or huge
+	end
+	local ox, oz = X[s], Z[s]
+	local geo = x ~= ox or z ~= oz or mv ~= MV[s] or cov ~= COV[s]
+	local al = geo or sil ~= SIL[s]
+	X[s], Z[s], MV[s], COV[s], SIL[s] = x, z, mv, cov, sil
+	if (x ~= ox or z ~= oz) and DEAD[s] == 0 then aai_ex_clumpShift(s, ox, oz) end
+	return geo, al
+end
+
+---The coefficients of the allocation as it stands: each entry's expected damage at the target's state and
+---flank, the attacker's anti-blob, suppression and fire per HP left, the target's anti-blob, the share.
+local function aai_ex_coef()
+	local n = N
+	local supFire = C.supFire
+	for s = 1, n do
+		if DEAD[s] == 0 then
+			local f = STR[s] / HP0[s] * BDM[s]
+			if ST[s] == 1 then f = f * supFire end
+			FA[s] = f
+		end
+	end
+	local KA_, KB_, KSH_, PH_, PDm_, KK_ = KA, KB, KSH, PH, PDm, KK
+	for j = 1, nK do
+		local a, b = KA_[j], KB_[j]
+		local p = (a - 1) * n + b
+		local am = FL[b]
+		local sb = ST[b]
+		if sb == 1 then am = am * SAC[a] elseif sb == 2 then am = am * PAC[a] end
+		local hit = PH_[p] * am
+		if hit > 1.0 then hit = 1.0 end
+		KK_[j] = PDm_[p] * hit * FA[a] * BTM[b] * KSH_[j]
+	end
+end
+
+---The freed fire of enemies with none of ours in reach, and our credit once none is left (AAI_Exchange
+---settings Freed*): rates on the side, not on any squad.
+---@param F AAI_Exchange_Fight
+local function aai_ex_freed(F)
+	local nA, n = NA, N
+	freedA, freedB = 0.0, 0.0
+	local fref, liveB = F.fref, false
+	local g = C.fground * F.g
+	for e = nA + 1, n do
+		if DEAD[e] == 0 then
+			liveB = true
+			if NOTHING[e] and not GUN[e] and fref[e] > 0.0 then
+				local reach = ROW[e].rmax + C.turnReach
+				local r2, turn = reach * reach, 0.0
+				local ex, ez = X[e], Z[e]
+				for a = 1, nA do
+					if DEAD[a] == 0 and not LEAVE[a] then
+						local dx, dz = X[a] - ex, Z[a] - ez
+						if dx * dx + dz * dz < r2 then
+							turn = 1.0
+							break
+						end
+					end
+				end
+				freedB = freedB + min(1.0, C.fbase + C.fturn * turn + g) * fref[e]
+			end
+		end
+	end
+	if not liveB then
+		for a = 1, nA do
+			if DEAD[a] == 0 then freedA = freedA + C.credit * fref[a] end
+		end
+	end
+end
+
+---Who shoots whom from here, and the coefficients the integration runs on: each squad of ours keeps
+---AAI_DPS.KeepShare of its fire on its target (the nearest it can reach when it has none or lost it) and
+---spreads the rest; each enemy splits its fire over ours by the draw softmax (CoverMove_DrawScale), the
+---nearest taking most. Then TE's flanking fire on each target from the squads whose main target it is,
+---the freed fire of enemies with nothing in reach, and our credit once none is left. Ours' entries come
+---first (nKA of them).
+---@param F AAI_Exchange_Fight
+---@param withFreed boolean
+local function aai_ex_alloc(F, withFreed)
+	local n, nA = N, NA
+	local keep = C.keep
+	local PR_, PD_, DEAD_, KA_, KB_, KSH_, MAIN_, CNT_ = PR, PD, DEAD, KA, KB, KSH, MAIN, CNT
+	local k = 0
+	for s = 1, n do MAIN_[s], UNDER[s], NOTHING[s], CNT_[s], FIRST[s] = 0, false, false, 0, 0 end
+	for a = 1, nA do
+		if DEAD_[a] == 0 and not SIL[a] and ST[a] ~= 2 then
+			local base = (a - 1) * n
+			local cnt, near, nearD = 0, 0, huge
+			for b = nA + 1, n do
+				local p = base + b
+				if PR_[p] and DEAD_[b] == 0 then
+					cnt = cnt + 1
+					local d = PD_[p]
+					if d < nearD then near, nearD = b, d end
+				end
+			end
+			if cnt > 0 then
+				local t = TGT[a]
+				if t == 0 or DEAD_[t] ~= 0 or not PR_[base + t] then
+					t = near
+					TGT[a] = t
+				end
+				MAIN_[a] = t
+				CNT_[t] = CNT_[t] + 1
+				NEXT[a], FIRST[t] = FIRST[t], a
+				if MG[a] then UNDER[t] = true end
+				if cnt == 1 then
+					k = k + 1
+					KA_[k], KB_[k], KSH_[k] = a, t, 1.0
+				else
+					local other = (1.0 - keep) / (cnt - 1)
+					for b = nA + 1, n do
+						if PR_[base + b] and DEAD_[b] == 0 then
+							k = k + 1
+							KA_[k], KB_[k] = a, b
+							KSH_[k] = b == t and keep or other
+						end
+					end
+				end
+			end
+		end
+	end
+	nKA = k
+	for e = nA + 1, n do
+		if DEAD_[e] == 0 and ST[e] ~= 2 then
+			local base = (e - 1) * n
+			local cnt, near, dmin = 0, 0, huge
+			for a = 1, nA do
+				local p = base + a
+				if PR_[p] and DEAD_[a] == 0 then
+					cnt = cnt + 1
+					local d = PD_[p]
+					if d < dmin then near, dmin = a, d end
+				end
+			end
+			if cnt == 0 then
+				NOTHING[e] = true
+			else
+				MAIN_[e] = near
+				CNT_[near] = CNT_[near] + 1
+				NEXT[e], FIRST[near] = FIRST[near], e
+				if MG[e] then UNDER[near] = true end
+				if cnt == 1 then
+					k = k + 1
+					KA_[k], KB_[k], KSH_[k] = e, near, 1.0
+				else
+					local k0, sum = k, 0.0
+					local PW_ = PW
+					for a = 1, nA do
+						local p = base + a
+						if PR_[p] and DEAD_[a] == 0 then
+							local w = PW_[p]
+							k = k + 1
+							KA_[k], KB_[k], KSH_[k] = e, a, w
+							sum = sum + w
+						end
+					end
+					local inv = 1.0 / sum
+					for j = k0 + 1, k do KSH_[j] = KSH_[j] * inv end
+				end
+			end
+		end
+	end
+	nK = k
+	-- TE's flanking fire, as the multiplier on received accuracy: only a target two squads aim at has an arc.
+	local flankMax = C.flankMax
+	for s = 1, n do FL[s] = 1.0 end
+	if flankMax > 0.0 then
+		local minA = C.flankMin
+		local span = pi - minA - C.flankDead
+		for b = 1, n do
+			if CNT_[b] > 1 and DEAD_[b] == 0 then
+				local m = 0
+				local bx, bz = X[b], Z[b]
+				local a = FIRST[b]
+				while a > 0 do
+					local ax, az = X[a] - bx, Z[a] - bz
+					local l = sqrt(ax * ax + az * az)
+					if l > 1e-6 then
+						m = m + 1
+						FAX[m], FAZ[m] = ax / l, az / l
+					end
+					a = NEXT[a]
+				end
+				if m > 1 then
+					local cmin = 1.0
+					for i = 1, m - 1 do
+						local xi, zi = FAX[i], FAZ[i]
+						for j = i + 1, m do
+							local c = xi * FAX[j] + zi * FAZ[j]
+							if c < cmin then cmin = c end
+						end
+					end
+					local v = (acos(max(-1.0, cmin)) - minA) / span
+					if v > 0.0 then FL[b] = 1.0 + flankMax * ceil(min(1.0, v) * 10.0 - 1e-9) / 10.0 end
+				end
+			end
+		end
+	end
+	aai_ex_coef()
+	if withFreed then aai_ex_freed(F) else freedA, freedB = 0.0, 0.0 end
+end
+
+---Each enemy's move for the interval starting now. One out-ranging a squad of ours by Exchange_KiteMargin
+---keeps its distance: it steps back to that squad's range plus a metre at once, and walks (not firing on
+---the move) for the interval. Else, with the odds at Exchange_CloseInOdds against us, one whose main
+---target is pinned walks in on it to the close-in distance at infantry speed. Set-up guns never move.
+---EGO: 0 still, 1 closing in (EDX / EDZ over `h`), 2 stepped back, walking for the seconds it took.
+---@param closing boolean the odds let enemies close in
+---@param h number the step a close-in may walk for
+---@return boolean any
+---@return boolean closing
+---@return number kite the longest walk back, in seconds
+local function aai_ex_enemySteps(closing, h)
+	local any, closingAny, kite = false, false, 0.0
+	local reach = C.speed * h
+	local margin = C.kite
+	for e = NA + 1, N do
+		EGO[e] = 0
+		if DEAD[e] == 0 and not GUN[e] and ST[e] < 2 then
+			local re = ROW[e].rmax
+			for a = 1, NA do
+				if DEAD[a] == 0 then
+					local ra = ROW[a].rmax
+					if re >= ra + margin then
+						local dx, dz = X[e] - X[a], Z[e] - Z[a]
+						local d = sqrt(dx * dx + dz * dz)
+						if d > 0.1 and d < ra + 1.0 - 0.05 then
+							local st = ra + 1.0 - d
+							local ox, oz = X[e], Z[e]
+							X[e], Z[e], EGO[e] = ox + dx / d * st, oz + dz / d * st, 2
+							aai_ex_clumpShift(e, ox, oz)
+							if st / C.speed > kite then kite = st / C.speed end
+							break
+						end
+					end
+				end
+			end
+		end
+		if EGO[e] == 0 and closing and DEAD[e] == 0 and not GUN[e] then
+			local t = MAIN[e]
+			if t > 0 and DEAD[t] == 0 and ST[t] == 2 then
+				local dx, dz = X[t] - X[e], Z[t] - Z[e]
+				local d = sqrt(dx * dx + dz * dz)
+				if d > C.closeDist + 0.05 then
+					local st = min(d - C.closeDist, reach)
+					EDX[e], EDZ[e], EGO[e] = dx / d * st, dz / d * st, 1
+					closingAny = true
+				end
+			end
+		end
+		if EGO[e] > 0 then any = true end
+	end
+	return any, closingAny, kite
+end
+
+---@class AAI_Exchange_Ledger
+---@field dealt number HP our side deals over the horizon, our credit included
+---@field taken number HP our side takes, freed fire included
+---@field freedA number
+---@field freedB number
+---@field rateD number the rates at the horizon, which the tail holds
+---@field rateT number
+---@field U number the exchange
+---@field steps integer
+local led = { dealt = 0.0, taken = 0.0, freedA = 0.0, freedB = 0.0, rateD = 0.0, rateT = 0.0, U = 0.0, steps = 0 }
+
+---One projection: every squad of the snapshot from where it stands, the planned ones (`plans`, the
+---snapshot's own orders under them) moving, for Exchange_Horizon seconds. Time runs from event to event --
+---a walk segment, an arrival, the end of a settle, a break, a suppression threshold -- in steps of at most
+---Exchange_Step (1 s while an enemy walks in), each integrated at its midpoint with the coefficients fixed.
+---Fills `led`. With `stay`, also each squad's opening fire (F.fref) and HP at the horizon.
+---@param F AAI_Exchange_Fight
+---@param nPlan integer squads planned in `planS`
+---@param planS integer[]
+---@param planK integer[]
+---@param planX number[]
+---@param planZ number[]
+---@param planC (AAI_Exchange_Cover|false)[]
+---@param stay boolean
+---@param full boolean re-read every pair
+local function aai_ex_run(F, nPlan, planS, planK, planX, planZ, planC, stay, full)
+	runStop = false
+	aai_ex_load(F, full)
+	local nu = F.nu
+	local T = C.T
+	local brkShare = C.brk
+	local supSec, pinSec = C.sup, C.pin
+	local fcl = F.cl
+	local anyMG, kiteable = false, false
+	for s = 1, N do
+		HP[s], SIL[s], TA[s], LEAVE[s], PK[s], PNEXT[s] = HP0[s], false, 0.0, false, 0, huge
+		local m = F.mgt0[s]
+		MGT[s] = m
+		ST[s] = m >= pinSec - EPS and 2 or (m >= supSec - EPS and 1 or 0)
+		if m > 0.0 or MG[s] then anyMG = true end
+		TGT[s], MAIN[s], EGO[s] = F.tgt[s], 0, 0
+		CL[s], CLX[s] = fcl[s], true
+		if F.wk[s] > 0 then
+			PK[s], PEX[s], PEZ[s], PCOV[s] = F.wk[s], F.wx[s], F.wz[s], F.wcov[s] or nil
+		end
+		if s > NA and not GUN[s] and C.kite < huge then
+			local re = ROW[s].rmax
+			for a = 1, NA do
+				if re >= ROW[a].rmax + C.kite then kiteable = true end
+			end
+		end
+	end
+	local closing = (nu <= 0.0 or 1.0 / nu >= C.closeIn) and anyMG
+	local mobile = kiteable or closing
+	-- The option's own moves, over the snapshot's orders.
+	local cx, cz = F.ex, F.ez
+	for i = 1, nPlan do
+		local s, k = planS[i], planK[i]
+		PK[s], PCOV[s] = k, planC[i] or nil
+		if k == KPULL or k == KRETREAT then
+			local px, pz = planX[i], planZ[i]
+			if not px then
+				local dx, dz = X[s] - cx, Z[s] - cz
+				local l = sqrt(dx * dx + dz * dz)
+				if l < EPS then dx, dz, l = 0.0, -1.0, 1.0 end
+				local len = k == KRETREAT and C.rdist or C.pdist
+				px, pz = X[s] + dx / l * len, Z[s] + dz / l * len
+			end
+			PEX[s], PEZ[s] = px, pz
+			LEAVE[s] = true
+		else
+			PEX[s], PEZ[s] = planX[i], planZ[i]
+			if k == KSPOT then
+				-- Out of every enemy's reach is leaving, not a cover move: it counts for no freed fire.
+				local out = true
+				local ra = ROW[s].rmax
+				for e = NA + 1, N do
+					local dx, dz = PEX[s] - X[e], PEZ[s] - Z[e]
+					local r = max(ra, ROW[e].rmax)
+					if dx * dx + dz * dz < r * r then
+						out = false
+						break
+					end
+				end
+				LEAVE[s] = out
+			end
+		end
+	end
+	local nPlanned = 0
+	for s = 1, NA do
+		local k = PK[s]
+		if k > 0 then
+			nPlanned = nPlanned + 1
+			PSX[s], PSZ[s] = X[s], Z[s]
+			local dx, dz = PEX[s] - X[s], PEZ[s] - Z[s]
+			local len = sqrt(dx * dx + dz * dz)
+			PTW[s] = len / (k == KRETREAT and C.rspeed or C.speed)
+			PNS[s] = max(1, ceil(len / C.segLen - EPS))
+			if aai_ex_place(s, 0.0) then aai_ex_rowcol(s) end
+		end
+	end
+	aai_ex_clumpApply()
+	local allocDirty, coefDirty = true, false
+	local t = 0.0
+	local dealt, taken, fA, fB = 0.0, 0.0, 0.0, 0.0
+	local first = true
+	local steps = 0
+	local anyMoving = false
+	local decay = pinSec / 13.0
+	local hMax, moveStep = C.step, min(C.step, C.moveStep * F.coarse)
+	while t < T - 1e-6 and steps < 200 do
+		-- Past the read's ceiling the run stops where it is: the next load restores what it changed.
+		if exWork > runEnd then
+			runStop = true
+			return
+		end
+		steps = steps + 1
+		exWork = exWork + N + nK
+		local hCap = hMax
+		local closingNow = false
+		if mobile then
+			local moved, cl, kite = aai_ex_enemySteps(closing, moveStep)
+			closingNow = cl
+			if cl then hCap = moveStep end
+			if kite > 0.0 then hCap = min(hCap, max(0.1, kite)) end
+			if moved or anyMoving then
+				anyMoving = false
+				for e = NA + 1, N do
+					local go = EGO[e]
+					if go > 0 then
+						if go == 1 then
+							local ox, oz = X[e], Z[e]
+							X[e], Z[e] = ox + EDX[e] * 0.5, oz + EDZ[e] * 0.5
+							aai_ex_clumpShift(e, ox, oz)
+						end
+						MV[e], COV[e] = true, nil
+						anyMoving = true
+						aai_ex_rowcol(e)
+						allocDirty = true
+					elseif MV[e] then
+						MV[e] = false
+						aai_ex_rowcol(e)
+						allocDirty = true
+					end
+				end
+			end
+		end
+		if clumpMoved then
+			aai_ex_clumpApply()
+			coefDirty = true
+		end
+		if allocDirty then
+			aai_ex_alloc(F, not (first and stay))
+			allocDirty, coefDirty = false, false
+		elseif coefDirty then
+			aai_ex_coef()
+			coefDirty = false
+		end
+		if first then
+			if stay then
+				local fref = F.fref
+				for s = 1, N do fref[s] = 0.0 end
+				for k = 1, nK do
+					local a = KA[k]
+					fref[a] = fref[a] + KK[k] * HP[a]
+				end
+				aai_ex_freed(F)
+			end
+			first = false
+		end
+		-- The next event.
+		local tn = t + hCap
+		if tn > T then tn = T end
+		if nPlanned > 0 then
+			for s = 1, NA do
+				local te = PNEXT[s]
+				if te < tn and DEAD[s] == 0 then tn = te end
+			end
+		end
+		if anyMG then
+			for s = 1, N do
+				if DEAD[s] == 0 then
+					local m = MGT[s]
+					local te = huge
+					if UNDER[s] then
+						if m < supSec - EPS then te = supSec - m elseif m < pinSec - EPS then te = pinSec - m end
+					elseif m > 0.0 then
+						if m >= pinSec - EPS then te = (m - pinSec) / decay + 1e-6
+						elseif m >= supSec - EPS then te = (m - supSec) / decay + 1e-6 end
+					end
+					if t + te < tn then tn = t + te end
+				end
+			end
+		end
+		local h = tn - t
+		if h < 1e-6 then h = 1e-6 end
+		-- Midpoint: rates at the start give the HP halfway, whose rates carry the step.
+		local n, nk, nka = N, nK, nKA
+		for s = 1, n do INC[s] = 0.0 end
+		for j = 1, nk do
+			local b = KB[j]
+			INC[b] = INC[b] + KK[j] * HP[KA[j]]
+		end
+		local half = 0.5 * h
+		for s = 1, n do
+			local v = HP[s] - INC[s] * half
+			HM[s] = v > 0.0 and v or 0.0
+			INC[s] = 0.0
+		end
+		local dA, dB = 0.0, 0.0
+		for j = 1, nka do
+			local b = KB[j]
+			local v = KK[j] * HM[KA[j]]
+			INC[b] = INC[b] + v
+			dA = dA + v
+		end
+		for j = nka + 1, nk do
+			local b = KB[j]
+			local v = KK[j] * HM[KA[j]]
+			INC[b] = INC[b] + v
+			dB = dB + v
+		end
+		-- The first squad to break inside the step ends it there.
+		local f = 1.0
+		for s = 1, n do
+			local r = INC[s]
+			if r > 0.0 and DEAD[s] == 0 then
+				local fs = (HP[s] - brkShare * ROW[s].hp) / (r * h)
+				if fs < f then f = fs end
+			end
+		end
+		if f < 1.0 then
+			if f < 0.0 then f = 0.0 end
+			h = h * f
+		end
+		dealt = dealt + (dA + freedA) * h
+		taken = taken + (dB + freedB) * h
+		fA, fB = fA + freedA * h, fB + freedB * h
+		for s = 1, n do
+			if DEAD[s] == 0 then
+				local loss = INC[s] * h
+				if loss > 0.0 then
+					local v = HP[s] - loss
+					HP[s] = v > 0.0 and v or 0.0
+					if s > NA then TA[s] = TA[s] + loss end
+					if HP[s] <= brkShare * ROW[s].hp + 1e-6 then
+						DEAD[s] = 1
+						aai_ex_clumpShift(s, X[s], Z[s], true)
+						allocDirty = true
+					end
+				end
+				if anyMG and DEAD[s] == 0 then
+					local m = MGT[s]
+					if UNDER[s] then m = m + h else m = m - h * decay end
+					if m < 0.0 then m = 0.0 end
+					MGT[s] = m
+					local st = m >= pinSec - EPS and 2 or (m >= supSec - EPS and 1 or 0)
+					if st ~= ST[s] then
+						if st == 2 or ST[s] == 2 then allocDirty = true else coefDirty = true end
+						ST[s] = st
+					end
+				end
+			end
+		end
+		if closingNow then
+			-- The walking enemies finish their step: the other half of it, scaled to the step taken.
+			local share = h / hCap
+			for e = NA + 1, N do
+				if EGO[e] == 1 then
+					local ox, oz = X[e], Z[e]
+					X[e], Z[e] = ox + EDX[e] * (share - 0.5), oz + EDZ[e] * (share - 0.5)
+					aai_ex_clumpShift(e, ox, oz)
+				end
+			end
+		end
+		t = t + h
+		if nPlanned > 0 then
+			for s = 1, NA do
+				if PNEXT[s] <= t + EPS and DEAD[s] == 0 then
+					local g, al = aai_ex_place(s, t)
+					if g and DEAD[s] == 0 then aai_ex_rowcol(s) end
+					if al then allocDirty = true end
+				end
+			end
+		end
+	end
+	for e = NA + 1, N do
+		if MV[e] then
+			MV[e] = false
+			aai_ex_rowcol(e)
+			allocDirty = true
+		end
+	end
+	if clumpMoved then
+		aai_ex_clumpApply()
+		coefDirty = true
+	end
+	if allocDirty then aai_ex_alloc(F, true) elseif coefDirty then aai_ex_coef() end
+	-- The rates the option ends on, which the tail holds; damage to a single model that did not break
+	-- removed none of its fire, so it is not counted at all.
+	local rD, rT = freedA, freedB
+	for s = 1, N do INC[s] = 0.0 end
+	for k = 1, nK do
+		local a, b = KA[k], KB[k]
+		local v = KK[k] * HP[a]
+		INC[b] = INC[b] + v
+		if k <= nKA then rD = rD + v else rT = rT + v end
+	end
+	local single = F.single
+	for e = NA + 1, N do
+		if single[e] and DEAD[e] ~= 1 then
+			dealt = dealt - TA[e]
+			rD = rD - INC[e]
+		end
+	end
+	if stay then
+		local sh = F.stayHp
+		for s = 1, N do sh[s] = HP[s] end
+	end
+	led.dealt, led.taken, led.freedA, led.freedB, led.rateD, led.rateT, led.steps = dealt, taken, fA, fB, rD, rT, steps
+	local tail = C.tail
+	local Dd, Dt = dealt + tail * rD, taken + tail * rT
+	local credit = fA
+	if fA > 0.0 and rD > 0.0 then credit = fA + tail * rD end
+	led.U = nu * (Dd - credit) + credit - Dt
+	F.cost = F.cost + 1
+end
+
+--#endregion
+
+--#region Scoring options
+
+-- The options being priced, filled by AAI_Exchange.Begin / AAI_Exchange.Add: kind, where, the cover there.
+local optN = 0
+local optK, optX, optZ, optC, optLeave, optE, optU = {}, {}, {}, {}, {}, {}, {}
+-- Options a read may leave unpriced to fit Exchange_WorkCeiling (AAI_Exchange.Optional), and those it did.
+local optOpt, optDrop = {}, {} ---@type boolean[], boolean[]
+-- An option's run against the stay's, before any has run: a walk adds its segments' events.
+local OPT_RUN = 1.6
+-- The close-in step's multiple once a read is cut to a coarser step.
+local COARSE = 2.0
+
+---@class AAI_Exchange_Fit
+---@field cut boolean the read would have passed Exchange_WorkCeiling and gave nothing
+---@field rung integer what it was cut down by: 0 nothing, 1 fewer spots, 2 fewer squads, 3 a coarser step
+---@field dropped integer spots left unpriced
+---@field nA integer? squads of ours kept, when fewer
+---@field nB integer? enemies kept, when fewer
+---@field coarse number the close-in step's multiple
+local fit = { cut = false, rung = 0, dropped = 0, nA = nil, nB = nil, coarse = 1.0 }
+
+local function aai_ex_fitReset()
+	fit.cut, fit.rung, fit.dropped, fit.nA, fit.nB, fit.coarse = false, 0, 0, nil, nil, 1.0
+end
+local optCov = {} ---@type AAI_Exchange_Cover[]
+local planS, planK, planX, planZ, planC = {}, {}, {}, {}, {}
+
+---@class AAI_Exchange_Result
+---@field n integer options priced, besides staying
+---@field kind integer[] each option's kind
+---@field E number[] each option's gain over staying, a share of the mover's HP
+---@field leave boolean[] a spot out of every enemy's reach, a pullback or a retreat: leaving the fight
+---@field drop boolean[] options left unpriced to fit Exchange_WorkCeiling, their E -huge
+---@field best integer the best cover option, 0 to stay
+---@field bestE number its E, 0 to stay
+---@field stall number? the best in-fight option (stay, a spot in reach, the assault) less the best leave
+---@field assault number? the assault's E less the best cover option's
+---@field nu number the square-law weight
+---@field g number the ground's worth
+---@field vShare number the share of the enemy's fire from squads none of ours can hurt
+---@field runs integer projections run for this read
+---@field cached boolean the fight's stay came from an earlier read this second
+---@field stale boolean the fight read was not this squad's, and the sides were read again
+---@field F AAI_Exchange_Fight?
+---@field mover integer the mover's index in F
+local res = { n = 0, kind = optK, E = optE, leave = optLeave, drop = optDrop, best = 0, bestE = 0.0, stall = nil, assault = nil,
+	nu = 1.0, g = 0.0, vShare = 0.0, runs = 0, cached = false, stale = false, F = nil, mover = 1 }
+
+---Starts a new set of options to price; staying is always priced and needs none.
+function AAI_Exchange.Begin()
+	optN = 0
+end
+
+---One option for the mover: Spot (walk there, settle into `t` / `o`), Assault (walk there, arrive in the
+---open), Pull (walk off, firing; `x` nil for PullBack_Distance straight away from the enemy) or Retreat
+---(run off silent at Exchange_RetreatSpeed; `x` nil for Exchange_RetreatDistance straight away).
+---@param kind integer
+---@param x number?
+---@param z number?
+---@param t integer? terrain cover grade at a spot
+---@param o integer? object cover grade at a spot
+---@param dx number? the direction the object faces, when the map's cell does not say
+---@param dz number?
+---@param k integer? the map's cell, whose object centre says which side it faces
+---@return integer index
+function AAI_Exchange.Add(kind, x, z, t, o, dx, dz, k)
+	optN = optN + 1
+	local i = optN
+	optK[i], optX[i], optZ[i], optOpt[i], optDrop[i] = kind, x, z, false, false
+	if kind == KSPOT then
+		local c = optCov[i]
+		if not c then
+			c = { t = 0, o = 0 }
+			optCov[i] = c
+		end
+		c.t, c.o, c.g, c.k, c.fx, c.fz, c.dx, c.dz, c.own = t or 0, o or 0, nil, k, nil, nil, dx, dz, nil
+		optC[i] = c
+	else
+		optC[i] = false
+	end
+	return i
+end
+
+---Marks option `i` as one a read may leave unpriced when it would pass Exchange_WorkCeiling: the last
+---marked goes first.
+---@param i integer
+function AAI_Exchange.Optional(i)
+	optOpt[i] = true
+end
+
+---The point an option's object cover stands toward, in place of a direction or a cell (a hand-built
+---scene's cover).
+---@param i integer
+---@param fx number
+---@param fz number
+function AAI_Exchange.Face(i, fx, fz)
+	local c = optC[i]
+	if c then c.fx, c.fz, c.k, c.dx, c.dz = fx, fz, nil, nil, nil end
+end
+
+---The square-law weight from the start geometry: our HP in reach of an enemy over the HP of the enemies
+---within reach of those squads (all of them when none is), believed unseen mass at Exchange_UnseenShare.
+---@param F AAI_Exchange_Fight
+local function aai_ex_nu(F)
+	local n, nA = F.n, F.nA
+	local pR, pd = F.pR, F.pd
+	local hA, hB = 0.0, 0.0
+	for a = 1, nA do
+		local base = (a - 1) * n
+		INC[a] = 0.0
+		for b = nA + 1, n do
+			if pR[base + b] then
+				hA = hA + F.hp0[a]
+				INC[a] = 1.0
+				break
+			end
+		end
+	end
+	local any = false
+	for b = nA + 1, n do
+		local rb = F.row[b].rmax or 0.0
+		for a = 1, nA do
+			if INC[a] > 0.0 then
+				local d = pd[(a - 1) * n + b]
+				if d < max(F.row[a].rmax or 0.0, rb) then
+					hB = hB + F.hp0[b]
+					any = true
+					break
+				end
+			end
+		end
+	end
+	if not any then
+		hB = 0.0
+		for b = nA + 1, n do hB = hB + F.hp0[b] end
+	end
+	hB = hB + F.unseenHP * C.unseen
+	F.hA, F.hB = hA, hB
+	F.nu = hB > 0.0 and max(C.numin, min(C.numax, hA / hB)) or C.numax
+end
+
+---The snapshot's stay, run once: its odds weight, then every squad holding its place or walking its own
+---order. Leaves F.stayU and the opening fire F.fref.
+---@param F AAI_Exchange_Fight
+---@param full boolean
+local function aai_ex_stay(F, full)
+	if F.stayU ~= nil then return end
+	if not F.based then aai_ex_load(F, false) end
+	local w0 = exWork
+	if not F.fixed then aai_ex_nu(F) end
+	aai_ex_run(F, 0, planS, planK, planX, planZ, planC, true, full)
+	if runStop then return end
+	F.stayU, F.stayW = led.U, exWork - w0
+	-- The share of the enemy's opening fire from squads none of ours can hurt at any range (a vehicle
+	-- our weapons cannot penetrate): what a stall must not hold a squad against.
+	local all, unhurt = 0.0, 0.0
+	for e = F.nA + 1, F.n do
+		local f = F.fref[e]
+		all = all + f
+		local hurt = false
+		for a = 1, F.nA do
+			if AAI_DPS.Hurts(F.row[a], F.row[e]) then
+				hurt = true
+				break
+			end
+		end
+		if not hurt then unhurt = unhurt + f end
+	end
+	F.vShare = all > 0.0 and unhurt / all or 0.0
+end
+
+---Runs options i0..optN of the mover in `F`, the stay already run, and keeps each one's E and whether it
+---leaves the fight (a pullback, a retreat, a spot out of every enemy's reach). The options a read may leave
+---(AAI_Exchange.Optional) run last, in the order they were added, each while the read's ceiling leaves room
+---for it and `reserve` runs more at the dearest run so far; from the first that does not fit, the rest are
+---dropped (E -huge).
+---@param F AAI_Exchange_Fight
+---@param mover integer
+---@param i0 integer
+---@param full boolean
+---@param reserve integer
+local function aai_ex_price(F, mover, i0, full, reserve)
+	local hpmax = max(EPS, F.row[mover].hp)
+	local stayU = F.stayU or 0.0
+	local ra = F.row[mover].rmax or 0.0
+	local dear, dropping = 0, false
+	for pass = 1, 2 do
+		for i = i0, optN do
+			local k = optK[i]
+			if (pass == 2) == (optOpt[i] == true) then
+				if pass == 2 and not dropping and readEnd < huge then
+					local per = dear > 0 and dear or OPT_RUN * (F.stayW or 0)
+					dropping = readEnd - exWork < (reserve + 1) * per
+				end
+				optDrop[i] = pass == 2 and dropping
+				if optDrop[i] then
+					optU[i], optE[i], optLeave[i] = stayU, -huge, false
+					fit.dropped = fit.dropped + 1
+				else
+					local w0 = exWork
+					planS[1], planK[1], planX[1], planZ[1], planC[1] = mover, k, optX[i], optZ[i], optC[i]
+					aai_ex_run(F, 1, planS, planK, planX, planZ, planC, false, full)
+					if runStop then return end
+					if exWork - w0 > dear then dear = exWork - w0 end
+					optU[i] = led.U
+					optE[i] = (led.U - stayU) / hpmax
+					local leave = k == KPULL or k == KRETREAT
+					if k == KSPOT then
+						leave = true
+						for b = F.nA + 1, F.n do
+							local dx, dz = optX[i] - F.x0[b], optZ[i] - F.z0[b]
+							local r = max(ra, F.row[b].rmax or 0.0)
+							if dx * dx + dz * dz < r * r then
+								leave = false
+								break
+							end
+						end
+					end
+					optLeave[i] = leave
+				end
+			end
+		end
+	end
+	if fit.dropped > 0 and fit.rung == 0 then fit.rung = 1 end
+end
+
+---Fills the shared result from every option priced: the best cover spot in reach, the stall, the assault's
+---edge.
+---@param F AAI_Exchange_Fight
+---@param mover integer
+---@param runs0 integer F.cost before this read's runs
+local function aai_ex_sum(F, mover, runs0)
+	local best, bestE, inMax, outMax, asE = 0, 0.0, 0.0, nil, nil
+	for i = 1, optN do
+		local k, e = optK[i], optE[i]
+		if not optDrop[i] then
+			if optLeave[i] then
+				if not outMax or e > outMax then outMax = e end
+			else
+				if k == KSPOT and e > bestE then best, bestE = i, e end
+				if e > inMax then inMax = e end
+			end
+			if k == KASSAULT and (not asE or e > asE) then asE = e end
+		end
+	end
+	res.n, res.best, res.bestE = optN, best, bestE
+	res.stall = outMax and inMax - outMax or nil
+	res.assault = asE and asE - bestE or nil
+	res.nu, res.g, res.vShare, res.F, res.mover = F.nu, F.g, F.vShare, F, mover
+	res.runs = F.cost - runs0
+end
+
+--#region Fitting a read under Exchange_WorkCeiling
+
+-- Scratch for cutting a snapshot down: kept, distance from the mover, new index; and the two snapshots cut
+-- into, so a read of one cut snapshot can cut another.
+local SK, SD, SM = {}, {}, {} ---@type boolean[], number[], integer[]
+local shrunk = {} ---@type AAI_Exchange_Fight[]
+-- A snapshot's weight a step (squads, and twice the pairs) at three a side: a read is cut to fewer squads
+-- down to this before its close-in step is made coarser, and below it only after.
+local FLOOR = 24
+
+---Whether F fits what the read has left: its stay, then `need` more runs at OPT_RUN of the stay's work. The
+---stay, unless kept, runs within its share of that; one stopped there leaves F.over, the work it reached. A
+---kept stay that does not fit is measured whole (F.stayW) for the cut that follows.
+---@param F AAI_Exchange_Fight
+---@param full boolean
+---@param need integer
+---@return boolean
+local function aai_ex_probe(F, full, need)
+	if F.stayU == nil then
+		if not F.based then aai_ex_load(F, false) end
+		local share = (readEnd - exWork) / (1.0 + need * OPT_RUN)
+		if F.over and F.over >= share then return false end
+		local w0 = exWork
+		runEnd = min(readEnd, w0 + share)
+		aai_ex_stay(F, full)
+		runEnd = readEnd
+		if F.stayU == nil then
+			F.over = exWork - w0
+			return false
+		end
+	end
+	return need * OPT_RUN * (F.stayW or 0) <= readEnd - exWork
+end
+
+---F cut to the squads nearest the mover until its weight a step (squads, and twice the pairs) is at most
+---`goal`: each side loses its farthest in turn so the two keep their proportion (ours first on a tie), the
+---mover and one enemy always kept. A scratch snapshot at close-in step multiple `coarse`, carrying F's odds
+---weight, ground and centroids.
+---@param F AAI_Exchange_Fight
+---@param mover integer
+---@param goal number
+---@param coarse number
+---@return AAI_Exchange_Fight
+---@return integer mover
+local function aai_ex_shrink(F, mover, goal, coarse)
+	local n, nA = F.n, F.nA
+	local nB = n - nA
+	local mx, mz = F.x0[mover], F.z0[mover]
+	for s = 1, n do
+		local dx, dz = F.x0[s] - mx, F.z0[s] - mz
+		SK[s], SD[s] = true, dx * dx + dz * dz
+	end
+	local a, b = nA, nB
+	while a + b + 2 * a * b > goal and (a > 1 or b > 1) do
+		local ours = b <= 1 or (a > 1 and a * nB >= b * nA)
+		local lo, hi = 1, nA
+		if not ours then lo, hi = nA + 1, n end
+		local far, fd = 0, -1.0
+		for s = lo, hi do
+			if SK[s] and s ~= mover and SD[s] > fd then far, fd = s, SD[s] end
+		end
+		if far == 0 then break end
+		SK[far] = false
+		if ours then a = a - 1 else b = b - 1 end
+	end
+	local slot = F == shrunk[1] and 2 or 1
+	local G = AAI_Exchange.NewFight(shrunk[slot])
+	shrunk[slot] = G
+	for s = 1, n do
+		if SK[s] then
+			local i = AAI_Exchange.AddSquad(G, s <= nA, F.row[s], F.x0[s], F.z0[s], F.hp0[s], F.str[s], F.id[s])
+			SM[s] = i
+			local c = F.cov[s]
+			AAI_Exchange.Cover(G, i, c.t, c.o, c.g, c.k, c.fx, c.fz, c.dx, c.dz, c.own)
+			G.gun[i], G.hx[i], G.hz[i], G.mg[i] = F.gun[s], F.hx[s], F.hz[s], F.mg[s]
+			G.single[i], G.inf[i], G.vet[i], G.mgt0[i] = F.single[s], F.inf[s], F.vet[s], F.mgt0[s]
+			G.wk[i], G.wx[i], G.wz[i], G.wcov[i] = F.wk[s], F.wx[s], F.wz[s], F.wcov[s]
+		else
+			SM[s] = 0
+		end
+	end
+	for s = 1, n do
+		if SK[s] then
+			local t = F.tgt[s]
+			G.tgt[SM[s]] = t > 0 and SM[t] or 0
+		end
+	end
+	G.nu, G.hA, G.hB, G.unseenHP, G.g, G.fixed = F.nu, F.hA, F.hB, F.unseenHP, F.g, true
+	G.ex, G.ez, G.ux, G.uz, G.second, G.coarse = F.ex, F.ez, F.ux, F.uz, F.second, coarse
+	return G, SM[mover]
+end
+
+---The snapshot a read can afford (aai_ex_probe): F; else F cut to fewer squads, the nearest the mover kept,
+---down to FLOOR -- to the weight a step its measured stay says fits, or half when the stay was stopped --
+---then the same at a coarser close-in step, down to a squad against one. Nil when even that does not fit.
+---The optional spots are left to the pricing.
+---@param F AAI_Exchange_Fight
+---@param mover integer
+---@param full boolean
+---@param need integer
+---@return AAI_Exchange_Fight?
+---@return integer mover
+local function aai_ex_fit(F, mover, full, need)
+	if readEnd == huge then
+		aai_ex_stay(F, full)
+		return F, mover
+	end
+	if aai_ex_probe(F, full, need) then return F, mover end
+	local G, m = F, mover
+	local a, b = F.nA, F.n - F.nA
+	local w, coarse = a + b + 2 * a * b, 1.0
+	while true do
+		if coarse == 1.0 and w <= FLOOR then
+			coarse = COARSE
+		elseif w > 4 then
+			local goal = w // 2
+			if G.stayU ~= nil then
+				-- A stay measured whole: its work scales with the weight a step.
+				goal = w * 0.9 * (readEnd - exWork) / ((1.0 + need * OPT_RUN) * max(1, G.stayW or 0))
+			end
+			w = max(coarse == 1.0 and FLOOR or 4, min(w - 1, goal))
+		else
+			return nil, 0
+		end
+		G, m = aai_ex_shrink(F, mover, w, coarse)
+		a, b = G.nA, G.n - G.nA
+		fit.rung, fit.coarse, fit.nA, fit.nB = coarse > 1.0 and 3 or 2, coarse, a, b
+		if aai_ex_probe(G, false, need) then return G, m end
+		w = a + b + 2 * a * b
+	end
+end
+
+---How the last read was fitted under Exchange_WorkCeiling, for the recorder.
+---@return AAI_Exchange_Fit
+function AAI_Exchange.Fit()
+	return fit
+end
+
+--#endregion
+
+---Prices every option of the mover in `F` against staying: the stay is run once per snapshot, each
+---option re-reads only the pairs of the squads it moves (all of them with `full`). Opens a read, which
+---Extend and ScoreMany go on with, held under Exchange_WorkCeiling (aai_ex_fit): the result may be of
+---a snapshot cut down from F (r.F, r.mover). Fills and returns the shared result, valid until the next
+---read; nil when the read would not fit (AAI_Exchange.Fit().cut).
+---@param F AAI_Exchange_Fight
+---@param mover integer the mover's index in F, one of ours
+---@param full boolean?
+---@param reserve integer? runs the caller may add to this read (Extend, a line body)
+---@return AAI_Exchange_Result?
+function AAI_Exchange.Score(F, mover, full, reserve)
+	aai_ex_config()
+	reserve = reserve or 0
+	readEnd = C.ceiling < huge and exWork + C.ceiling or huge
+	runEnd, runStop = readEnd, false
+	aai_ex_fitReset()
+	local need = reserve
+	for i = 1, optN do
+		optDrop[i] = false
+		if not optOpt[i] then need = need + 1 end
+	end
+	local cached, cost0 = F.stayU ~= nil, F.cost
+	local G, m = aai_ex_fit(F, mover, full == true, need)
+	if G then
+		aai_ex_price(G, m, 1, full == true, reserve)
+		if not runStop then
+			res.cached = cached and G == F
+			aai_ex_sum(G, m, G == F and cost0 or 0)
+			return res
+		end
+	end
+	fit.cut = true
+	res.F, res.n = nil, 0
+	return nil
+end
+
+---The exchange of `F` with the squads in `movers` walking to their spots together (a line stepping as one),
+---as a gain over staying in the mover's HP: the same run with several plans, going on with the read under
+---way. Nil when that passes its ceiling.
+---@param F AAI_Exchange_Fight
+---@param mover integer
+---@param n integer
+---@param movers integer[]
+---@param xs number[]
+---@param zs number[]
+---@param covers (AAI_Exchange_Cover|false)[]
+---@return number? E
+function AAI_Exchange.ScoreMany(F, mover, n, movers, xs, zs, covers)
+	aai_ex_config()
+	aai_ex_stay(F, false)
+	if F.stayU == nil then
+		fit.cut = true
+		return nil
+	end
+	for i = 1, n do
+		planS[i], planK[i], planX[i], planZ[i], planC[i] = movers[i], KSPOT, xs[i], zs[i], covers[i]
+	end
+	aai_ex_run(F, n, planS, planK, planX, planZ, planC, false, false)
+	if runStop then
+		fit.cut = true
+		return nil
+	end
+	return (led.U - F.stayU) / max(EPS, F.row[mover].hp)
+end
+
+---The last run's ledger: what our side dealt and took, the freed fire, the end rates and the exchange.
+---@return AAI_Exchange_Ledger
+function AAI_Exchange.Ledger()
+	return led
+end
+
+---The work every run so far has done, a running count (exWork): a caller charges the difference across its
+---reads at Exchange_WorkCost a count, and a read is held under Exchange_WorkCeiling of it.
+---@return integer
+function AAI_Exchange.Work()
+	return exWork
+end
+
+---The line-of-fire read the runs use, nil for every line clear; AAI_Exchange.Evaluate sets the map's own. It answers
+---the share of a squad's line with a line of fire, or true or false for all or none.
+---@param fn (fun(ax: number, az: number, bx: number, bz: number): (boolean|number)?)?
+function AAI_Exchange.SetLine(fn)
+	losFn = fn
+end
+
+---The last run's squads at its horizon, by index: HP, 0 in the fight / 1 broken / 2 gone, and where.
+---@return number[] hp
+---@return integer[] dead
+---@return number[] x
+---@return number[] z
+function AAI_Exchange.State()
+	return HP, DEAD, X, Z
+end
+
+--#endregion
+
+--#region Reading a fight in the game
+
+-- Scratch for reading the sides: squads, their sides, the target each shoots and the distance from the
+-- mover, ours then theirs; and the walking friends found beyond the fight read.
+local rdS, rdSide, rdTgt, rdD, rdPos, rdIds = {}, {}, {}, {}, {}, {}
+local rdUnseen = {} ---@type { squad: Squad }[]
+local exPoints = {} ---@type AAI_C_MilitaryPoint[]
+
+---@return number share
+local function aai_ex_line(ax, az, bx, bz)
+	return AAI_CoverMap.ShotShare(ax, az, bx, bz, AAI_Personality.CoverMove_ShotHalfWidth)
+end
+
+---Inserts entry i of the read scratch among the first `n` of its side, nearest the mover first, keeping
+---at most `cap`; ties keep the read's own order.
+---@return integer n
+local function aai_ex_insert(lo, n, cap, squad, side, tgt, d, pos)
+	local at = n + 1
+	while at > 1 and rdD[lo + at - 1] > d do at = at - 1 end
+	if at > cap then return n end
+	local last = min(n, cap - 1)
+	for k = last, at, -1 do
+		local i, j = lo + k, lo + k + 1
+		rdS[j], rdSide[j], rdTgt[j], rdD[j], rdPos[j] = rdS[i], rdSide[i], rdTgt[i], rdD[i], rdPos[i]
+	end
+	local i = lo + at
+	rdS[i], rdSide[i], rdTgt[i], rdD[i], rdPos[i] = squad, side, tgt, d, pos
+	return min(n + 1, cap)
+end
+
+---The ground's worth round a point, 0..1: the most valuable capturable point within Exchange_GroundRadius,
+---by its capture value to the team, faded to nothing at the radius, a fuel point the team does not hold
+---raised by Exchange_GroundFocus x the opening's fuel focus, over the team's most valuable point now.
+---@param teamIndex integer
+---@param x number
+---@param z number
+---@return number
+local function aai_ex_ground(teamIndex, x, z)
+	local P = AAI_Personality
+	local R = P.Exchange_GroundRadius
+	if R <= 0.0 or not AAI_C_MilPtQT or not AAI_C_MilitaryPoints then return 0.0 end
+	local V = AAI_Exchange_Var
+	local second = floor(World_GetGameTime())
+	if V.groundSecond[teamIndex] ~= second then
+		local top = 0.0
+		for i = 1, #AAI_C_MilitaryPoints do
+			local mp = AAI_C_MilitaryPoints[i]
+			if mp.canBeCaptured and mp.entity then
+				local _, capture = AAI_C.PointValue(teamIndex, mp)
+				if capture > top then top = capture end
+			end
+		end
+		V.groundSecond[teamIndex], V.groundMax[teamIndex] = second, top
+	end
+	local top = V.groundMax[teamIndex] or 0.0
+	if top <= 0.0 then return 0.0 end
+	AAI_C_MilPtQT:Query(exPoints, World_Pos(x, 0.0, z), R, function(mp) return mp.canBeCaptured and mp.entity ~= nil end)
+	local focus = P.Exchange_GroundFocus > 0.0 and AAI_C.FuelFocus() or 0.0
+	local g = 0.0
+	for i = 1, #exPoints do
+		local mp = exPoints[i]
+		local e = mp.entity
+		local ep = Entity_GetPosition(e)
+		local d = sqrt((ep.x - x) ^ 2 + (ep.z - z) ^ 2)
+		if d < R then
+			local ours = not World_OwnsEntity(e) and TEUtils.TeamIndex(Entity_GetPlayerOwner(e)) == teamIndex
+			local bp = mp.bpName or BP_GetName(Entity_GetBlueprint(e))
+			local _, v = AAI_C.PointValue(teamIndex, mp, bp, not ours and not World_OwnsEntity(e))
+			if focus > 0.0 and not ours and AAI_C.FuelIncomeOf(bp) > 0.0 then
+				v = v * (1.0 + P.Exchange_GroundFocus * focus)
+			end
+			v = v * (1.0 - d / R) / top
+			if v > g then g = v end
+		end
+	end
+	for i = #exPoints, 1, -1 do exPoints[i] = nil end
+	return min(1.0, g)
+end
+
+---A squad's cover where it stands, for the snapshot: the terrain under it read fresh, which shelters from
+---every side, and the object cover the game says it has beyond that (AAI_DPS.Side's grade), facing the
+---way the baked map's object centre says, else toward the other side.
+---@param F AAI_Exchange_Fight
+---@param s integer
+---@param side AAI_DPS_Side
+---@param pos Position
+---@param fx number
+---@param fz number
+local function aai_ex_coverOf(F, s, side, pos, fx, fz)
+	if side.cover == 3 then
+		AAI_Exchange.Cover(F, s, 0, 0, true)
+		return
+	end
+	local t = AAI_Exchange.Grade(TEUtils.GetCoverValue(Terrain_GetCoverType_AsString(pos)))
+	local o = side.cover > t and side.cover or 0
+	local k = nil
+	if o > 0 and AAI_CoverMap.Ready() then
+		k = AAI_CoverMap.Index(pos.x, pos.z)
+		if k and not AAI_CoverMap_Var.entity[k] then k = nil end
+	end
+	AAI_Exchange.Cover(F, s, t, o, false, k, fx, fz, nil, nil, true)
+end
+
+---The cover the baked map holds at a spot as an exchange cover, or false for none.
+---@param c AAI_Exchange_Cover?
+---@param x number
+---@param z number
+---@return AAI_Exchange_Cover|false
+local function aai_ex_mapCover(c, x, z)
+	if not AAI_CoverMap.Ready() then return false end
+	local k = AAI_CoverMap.Index(x, z)
+	if not k then return false end
+	local V = AAI_CoverMap_Var
+	local t = AAI_Exchange.Grade(V.terrain[k])
+	local e = V.entity[k]
+	local o = e and AAI_Exchange.Grade(e) or 0
+	if t <= 0 and o <= t then return false end
+	c = c or { t = 0, o = 0 }
+	c.t, c.o, c.g, c.k, c.fx, c.fz, c.dx, c.dz, c.own = t, o > t and o or 0, nil, o > t and k or nil, nil, nil, nil, nil, nil
+	return c
+end
+
+---Reads the fight `squadInfo` is in into a snapshot, or takes this second's when the same squads were
+---read already: from the fight read when it is this squad's own (AAI_C.DpsReadStamp), else read again
+---the way it reads -- the squad and its friends within Assault_DpsFightRadius or reaching the closest
+---enemy, that enemy and the enemies near it or reaching either -- plus friends walking to help it. Our
+---retreating squads and theirs are left out, theirs kept only when seen or hitting us
+---(Cover_ThreatWindow); each side is the nearest Exchange_MaxOurs / MaxTheirs. Nil with no enemy squad.
+---@param squadInfo AAI_SquadInfo
+---@param pos Position
+---@return AAI_Exchange_Fight?
+---@return integer mover
+local function aai_ex_readFight(squadInfo, pos)
+	local P = AAI_Personality
+	local squad = squadInfo.squad
+	local myID = squadInfo.squadID
+	local now = World_GetGameTime()
+	local player = Squad_GetPlayerOwner(squad)
+	local teamIndex = TEUtils.TeamIndex(player)
+	local capA, capB = max(1, P.Exchange_MaxOurs), max(1, P.Exchange_MaxTheirs)
+	local hit = SGroup_CreateIfNotFound("aai_ex_hit")
+	SGroup_Clear(hit)
+	Squad_GetLastAttackers(squad, hit, P.Cover_ThreatWindow)
+	local nA, nB = 0, 0
+	local loB = capA + 1
+	local stamp = AAI_C.DpsReadStamp
+	local ours, theirs = aai_c_updateData_dpsOurs, aai_c_updateData_dpsTheirs
+	res.stale = not (stamp.id == myID and stamp.at == now and ours and theirs)
+	local closest = nil ---@type Position?
+	if not res.stale then
+		---@cast ours table[]
+		---@cast theirs table[]
+		for i = 1, #ours do
+			local o = ours[i]
+			if o.squad == squad then
+				nA = aai_ex_insert(0, nA, capA, o.squad, o.side, o.target, -1.0, o.pos)
+			elseif not o.side.retreating then
+				nA = aai_ex_insert(0, nA, capA, o.squad, o.side, o.target, World_DistancePointToPoint(pos, o.pos), o.pos)
+			end
+		end
+		closest = theirs[1] and theirs[1].pos
+		for j = 1, #theirs do
+			local o = theirs[j]
+			local s = o.squad
+			if s and not o.side.retreating
+					and (Player_CanSeeSquad(player, s, false) or SGroup_ContainsSquad(hit, Squad_GetID(s), false)) then
+				nB = aai_ex_insert(capA, nB, capB, s, o.side, o.target, World_DistancePointToPoint(pos, o.pos), o.pos)
+			end
+		end
+	else
+		local sg = SGroup_CreateIfNotFound("aai_ex_scan")
+		local R = P.Assault_DpsFightRadius
+		SGroup_Clear(sg)
+		World_GetSquadsNearPoint(player, sg, pos, R + 40.0, OT_Enemy)
+		local best = nil
+		for i = 1, SGroup_CountSpawned(sg) do
+			local e = SGroup_GetSpawnedSquadAt(sg, i)
+			local p = Squad_GetPosition(e)
+			local d = World_DistancePointToPoint(pos, p)
+			if not best or d < best then best, closest = d, p end
+		end
+		if not closest then return nil, 0 end
+		---@cast closest Position
+		for i = 1, SGroup_CountSpawned(sg) do
+			local e = SGroup_GetSpawnedSquadAt(sg, i)
+			local p = Squad_GetPosition(e)
+			local bp = BP_GetName(Squad_GetBlueprint(e))
+			local row = AAI_DPS.Row(bp)
+			if World_DistancePointToPoint(p, closest) <= R or AAI_C.DpsReaches(row, p, pos) or AAI_C.DpsReaches(row, p, closest) then
+				if Player_CanSeeSquad(player, e, false) or SGroup_ContainsSquad(hit, Squad_GetID(e), false) then
+					local side = AAI_DPS.Side(e, bp)
+					if side and not side.retreating then
+						nB = aai_ex_insert(capA, nB, capB, e, side, nil, World_DistancePointToPoint(pos, p), p)
+					end
+				end
+			end
+		end
+		SGroup_Clear(sg)
+		World_GetSquadsNearPoint(player, sg, pos, R + 40.0, OT_Ally)
+		local me = AAI_DPS.Side(squad, BP_GetName(Squad_GetBlueprint(squad)))
+		if not me then return nil, 0 end
+		nA = aai_ex_insert(0, nA, capA, squad, me, nil, -1.0, pos)
+		for i = 1, SGroup_CountSpawned(sg) do
+			local f = SGroup_GetSpawnedSquadAt(sg, i)
+			if f ~= squad then
+				local p = Squad_GetPosition(f)
+				local bp = BP_GetName(Squad_GetBlueprint(f))
+				if World_DistancePointToPoint(p, pos) <= R or AAI_C.DpsReaches(AAI_DPS.Row(bp), p, closest) then
+					local side = AAI_DPS.Side(f, bp)
+					if side and not side.retreating then
+						nA = aai_ex_insert(0, nA, capA, f, side, nil, World_DistancePointToPoint(pos, p), p)
+					end
+				end
+			end
+		end
+	end
+	if nB == 0 or nA == 0 then return nil, 0 end
+	-- Friends walking to help this fight from beyond it.
+	local reach = P.Exchange_HelperReach
+	if reach > 0.0 and nA < capA then
+		local sg = SGroup_CreateIfNotFound("aai_ex_help")
+		SGroup_Clear(sg)
+		World_GetSquadsNearPoint(player, sg, pos, reach, OT_Ally)
+		local r2 = P.Assault_DpsFightRadius ^ 2
+		for i = 1, SGroup_CountSpawned(sg) do
+			local f = SGroup_GetSpawnedSquadAt(sg, i)
+			local info = AAI_C.GetSquadInfo(Squad_GetID(f))
+			if info and info.helpState == "walk" and info.helpX and (info.helpX - pos.x) ^ 2 + (info.helpZ - pos.z) ^ 2 <= r2 then
+				local known = false
+				for k = 1, nA do
+					if rdS[k] == f then
+						known = true
+						break
+					end
+				end
+				if not known then
+					local side = AAI_DPS.Side(f, BP_GetName(Squad_GetBlueprint(f)))
+					local p = Squad_GetPosition(f)
+					if side and not side.retreating then
+						nA = aai_ex_insert(0, nA, capA, f, side, nil, World_DistancePointToPoint(pos, p), p)
+					end
+				end
+			end
+		end
+	end
+	-- The snapshot's key: its squads, sorted, and the second.
+	local n = nA + nB
+	for i = 1, nA do rdIds[i] = Squad_GetID(rdS[i]) end
+	for j = 1, nB do rdIds[nA + j] = Squad_GetID(rdS[loB + j - 1]) end
+	for i = n + 1, #rdIds do rdIds[i] = nil end
+	table.sort(rdIds)
+	local key = table.concat(rdIds, ",")
+	local second = floor(now)
+	local V = AAI_Exchange_Var
+	local ring = V.fights
+	for i = 1, 8 do
+		local F = ring[i]
+		if F and F.key == key and F.second == second then
+			for s = 1, F.nA do
+				if F.id[s] == myID then return F, s end
+			end
+		end
+	end
+	V.fightNext = V.fightNext % 8 + 1
+	local F = AAI_Exchange.NewFight(ring[V.fightNext])
+	ring[V.fightNext] = F
+	F.key, F.second = key, second
+	local ux, uz, ex, ez = 0.0, 0.0, 0.0, 0.0
+	for i = 1, nA do ux, uz = ux + rdPos[i].x, uz + rdPos[i].z end
+	for j = 1, nB do ex, ez = ex + rdPos[loB + j - 1].x, ez + rdPos[loB + j - 1].z end
+	ux, uz, ex, ez = ux / nA, uz / nA, ex / nB, ez / nB
+	F.ux, F.uz, F.ex, F.ez = ux, uz, ex, ez
+	local hmg = P.HMGBlueprints
+	local mover = 1
+	for pass = 1, 2 do
+		local lo, cnt, fx, fz = 0, nA, ex, ez
+		if pass == 2 then lo, cnt, fx, fz = capA, nB, ux, uz end
+		for i = 1, cnt do
+			local q = lo + i
+			local s, side, p = rdS[q], rdSide[q], rdPos[q]
+			local idx = AAI_Exchange.AddSquad(F, pass == 1, side.row, p.x, p.z, side.hp, side.strength or 1.0, Squad_GetID(s))
+			if s == squad then mover = idx end
+			F.vet[idx] = side.vet or 0
+			local st = side.state or 0
+			F.mgt0[idx] = st == 2 and C.pin or (st == 1 and C.sup or 0.0)
+			aai_ex_coverOf(F, idx, side, p, fx, fz)
+			if Squad_HasSetupTeamWeapon(s) then
+				local w = AAI_C.SyncWeaponEntity(s)
+				local hd = w and Entity_GetHeading(w)
+				if hd then AAI_Exchange.Gun(F, idx, hd.x, hd.z, hmg[BP_GetName(Squad_GetBlueprint(s))] ~= nil) end
+			end
+			if pass == 1 then
+				if Squad_HasTeamWeapon(s) then F.inf[idx] = false end
+				-- Staying is carrying on: a squad walking to an order of the AI's walks there in every option
+				-- that does not move it, the squad deciding included.
+				local info = AAI_C.GetSquadInfo(Squad_GetID(s))
+				if info then
+					local wx, wz, kind = nil, nil, KWALK
+					if info.helpState == "walk" and info.helpX then
+						wx, wz = info.helpX, info.helpZ
+					elseif info.movePos and Squad_HasDestination(s) then
+						wx, wz = info.movePos.x, info.movePos.z
+						if now < (info.companyGoUntil or 0.0) or now < (info.assaultCommitUntil or 0.0) then kind = KASSAULT end
+					end
+					if wx and wz and (wx - p.x) ^ 2 + (wz - p.z) ^ 2 > 1.0 then
+						local c = F.wpool[idx]
+						if not c then
+							c = { t = 0, o = 0 }
+							F.wpool[idx] = c
+						end
+						AAI_Exchange.Order(F, idx, kind, wx, wz, kind == KWALK and aai_ex_mapCover(c, wx, wz) or false)
+					end
+				end
+			end
+		end
+	end
+	-- Targets, as indices into the snapshot: the read's own, which index its lists.
+	if not res.stale then
+		for i = 1, nA do
+			local t = rdTgt[i]
+			local ts = t and theirs[t] and theirs[t].squad
+			for j = 1, nB do
+				if ts and rdS[loB + j - 1] == ts then F.tgt[i] = nA + j break end
+			end
+		end
+	end
+	-- Believed mass the read does not hold, as HP: (seen / (seen + unseen))^2 is what UnseenScale returns.
+	if closest and P.Exchange_UnseenShare > 0.0 then
+		for j = 1, nB do
+			local u = rdUnseen[j]
+			if not u then
+				u = {}
+				rdUnseen[j] = u
+			end
+			u.squad = rdS[loB + j - 1]
+		end
+		for j = nB + 1, #rdUnseen do rdUnseen[j] = nil end
+		local scale = AAI_C.UnseenScale(teamIndex, closest, rdUnseen)
+		local hB = 0.0
+		for s = nA + 1, F.n do hB = hB + F.hp0[s] end
+		F.unseenHP = scale > EPS and hB * (1.0 / sqrt(scale) - 1.0) or 0.0
+	end
+	F.g = aai_ex_ground(teamIndex, ux, uz)
+	return F, mover
+end
+
+---Gives the spots from i0 on whose object cover says nothing of its side the map's cell, whose object
+---centre does.
+---@param i0 integer
+local function aai_ex_cells(i0)
+	if not AAI_CoverMap.Ready() then return end
+	local entity = AAI_CoverMap_Var.entity
+	for i = i0, optN do
+		local c = optC[i]
+		if c and c.o > c.t and not c.k and not c.dx and not c.fx then
+			local k = AAI_CoverMap.Index(optX[i], optZ[i])
+			if k and entity[k] then c.k = k end
+		end
+	end
+end
+
+---Keeps a read on the squad for the danger read and the assault score.
+---@param squadInfo AAI_SquadInfo
+---@param r AAI_Exchange_Result
+---@param now number
+local function aai_ex_keep(squadInfo, r, now)
+	squadInfo.exAt, squadInfo.exStall, squadInfo.exAssault, squadInfo.exNu = now, r.stall, r.assault, r.nu
+	squadInfo.exV = r.vShare
+	if r.best > 0 then
+		local c = optC[r.best]
+		squadInfo.exBestX, squadInfo.exBestZ, squadInfo.exBestE = optX[r.best], optZ[r.best], r.bestE
+		squadInfo.exBestT, squadInfo.exBestO = c and c.t or 0, c and c.o or 0
+	else
+		squadInfo.exBestX, squadInfo.exBestZ, squadInfo.exBestE = nil, nil, 0.0
+	end
+end
+
+---Prices the options added since AAI_Exchange.Begin for a squad in a fight, staying and leaving always
+---among them: a pullback and a retreat are added when the caller gave none, and with `assault` a walk to
+---Assault_DefaultCloseInDistance of the nearest enemy. Kept on the squad (`exAt`, `exStall`,
+---`exAssault`, the best spot) for the danger read. Nil when the squad is in no fight the tables can price,
+---or when the read would pass Exchange_WorkCeiling (AAI_Exchange.Fit().cut).
+---@param squadInfo AAI_SquadInfo
+---@param pos Position
+---@param assault boolean?
+---@param reserve integer? runs the caller may add to the read (Extend, a line body)
+---@return AAI_Exchange_Result?
+function AAI_Exchange.Evaluate(squadInfo, pos, assault, reserve)
+	res.F, res.n = nil, 0
+	aai_ex_fitReset()
+	if not AAI_DPS.Trusted() then return nil end
+	aai_ex_config()
+	local now = World_GetGameTime()
+	local V = AAI_Exchange_Var
+	local second = floor(now)
+	if V.losSecond ~= second then
+		V.los, V.losSecond = {}, second
+	end
+	losFn = AAI_CoverMap.Ready() and AAI_CoverMap_Var.passes > 0 and aai_ex_line or nil
+	local F, mover = aai_ex_readFight(squadInfo, pos)
+	if not F then return nil end
+	local pull, ret, asl = false, false, false
+	for i = 1, optN do
+		local k = optK[i]
+		if k == KPULL then pull = true elseif k == KRETREAT then ret = true elseif k == KASSAULT then asl = true end
+	end
+	if assault and not asl then
+		local bx, bz, bd = nil, nil, huge
+		for b = F.nA + 1, F.n do
+			local dx, dz = F.x0[b] - F.x0[mover], F.z0[b] - F.z0[mover]
+			local d = sqrt(dx * dx + dz * dz)
+			if d < bd then bx, bz, bd = F.x0[b], F.z0[b], d end
+		end
+		if bx and bd > C.closeDist then
+			local f = C.closeDist / bd
+			AAI_Exchange.Add(KASSAULT, bx + (F.x0[mover] - bx) * f, bz + (F.z0[mover] - bz) * f)
+		end
+	end
+	if not pull then AAI_Exchange.Add(KPULL) end
+	if not ret then AAI_Exchange.Add(KRETREAT) end
+	aai_ex_cells(1)
+	local r = AAI_Exchange.Score(F, mover, nil, reserve)
+	if not r then return nil end
+	aai_ex_keep(squadInfo, r, now)
+	return r
+end
+
+---Prices the options added (AAI_Exchange.Add) since the last read and folds them into its result, the
+---fight's stay kept: one run each. Valid only straight after AAI_Exchange.Evaluate for the same squad;
+---nil when that read gave nothing, or when these runs pass its ceiling (AAI_Exchange.Fit().cut, the
+---result left as it was).
+---@param squadInfo AAI_SquadInfo
+---@return AAI_Exchange_Result?
+function AAI_Exchange.Extend(squadInfo)
+	local F = res.F
+	if not F or res.n == 0 then return nil end
+	if res.n >= optN then return res end
+	aai_ex_config()
+	local i0 = res.n + 1
+	aai_ex_cells(i0)
+	local runs0 = F.cost - res.runs
+	runStop = false
+	aai_ex_price(F, res.mover, i0, false, 0)
+	if runStop then
+		fit.cut = true
+		return nil
+	end
+	aai_ex_sum(F, res.mover, runs0)
+	aai_ex_keep(squadInfo, res, World_GetGameTime())
+	return res
+end
+
+---Where option `i` of the last read ends: its spot, or for a pullback or a retreat given none, the walk
+---straight away from the enemy the run lays out.
+---@param r AAI_Exchange_Result
+---@param i integer
+---@return number? x
+---@return number? z
+function AAI_Exchange.Where(r, i)
+	local x, z = optX[i], optZ[i]
+	if x and z then return x, z end
+	local F, m = r.F, r.mover
+	if not F then return nil, nil end
+	aai_ex_config()
+	local dx, dz = F.x0[m] - F.ex, F.z0[m] - F.ez
+	local l = sqrt(dx * dx + dz * dz)
+	if l < EPS then dx, dz, l = 0.0, -1.0, 1.0 end
+	local len = optK[i] == KRETREAT and C.rdist or C.pdist
+	return F.x0[m] + dx / l * len, F.z0[m] + dz / l * len
+end
+
+---The stall and the assault edge for AssessDanger: the squad's own cover decision's when it is younger
+---than Exchange_CacheSeconds, else a reduced read -- staying, the best spot that decision found, the
+---close-in, a pullback and a retreat. Nil stall when nothing could be read.
+---@param squadInfo AAI_SquadInfo
+---@param pos Position
+---@return number? stall
+---@return number? assault
+---@return boolean reused the cover decision's
+function AAI_Exchange.DangerRead(squadInfo, pos)
+	local now = World_GetGameTime()
+	if squadInfo.exAt and now - squadInfo.exAt < AAI_Personality.Exchange_CacheSeconds then
+		return squadInfo.exStall, squadInfo.exAssault, true
+	end
+	AAI_Exchange.Begin()
+	if squadInfo.exBestX then
+		AAI_Exchange.Add(KSPOT, squadInfo.exBestX, squadInfo.exBestZ, squadInfo.exBestT, squadInfo.exBestO)
+	end
+	local r = AAI_Exchange.Evaluate(squadInfo, pos, true)
+	if not r then return nil, nil, false end
+	return r.stall, r.assault, false
+end
+
+--#endregion
+
+--#region The line read
+
+-- The body move's scratch: the members moving and where to.
+local lnS, lnX, lnZ, lnC, lnCov = {}, {}, {}, {}, {} ---@type integer[], number[], number[], (AAI_Exchange_Cover|false)[], AAI_Exchange_Cover[]
+
+---The mean bearing from the mover to the enemies of the last read, and how far along it the front-most
+---of the mover's neighbours (its fight's squads of ours within Line_Radius) stands.
+---@param F AAI_Exchange_Fight
+---@param m integer
+---@return number ux
+---@return number uz
+---@return number? front nil with no neighbour
+local function aai_ex_bearing(F, m)
+	local x, z = F.x0[m], F.z0[m]
+	local ux, uz, n = 0.0, 0.0, 0
+	for b = F.nA + 1, F.n do
+		local dx, dz = F.x0[b] - x, F.z0[b] - z
+		local l = sqrt(dx * dx + dz * dz)
+		if l > EPS then
+			ux, uz, n = ux + dx / l, uz + dz / l, n + 1
+		end
+	end
+	if n > 0 then ux, uz = ux / n, uz / n end
+	local l = sqrt(ux * ux + uz * uz)
+	if l > EPS then ux, uz = ux / l, uz / l end
+	local R2 = AAI_Personality.Line_Radius ^ 2
+	local front = nil
+	for a = 1, F.nA do
+		if a ~= m then
+			local dx, dz = F.x0[a] - x, F.z0[a] - z
+			if dx * dx + dz * dz <= R2 then
+				local pf = F.x0[a] * ux + F.z0[a] * uz
+				if not front or pf > front then front = pf end
+			end
+		end
+	end
+	return ux, uz, front
+end
+
+---Whether a move from the mover's place to (x, z) takes it out of its line: more than Line_BackMin behind
+---the front-most neighbour along the bearing to the enemy (CoverGiveUp's measure), or more than
+---Line_FrontMin ahead of it. 0 within the line, 1 behind, 2 ahead, with the metres it opens.
+---@param r AAI_Exchange_Result
+---@param x number
+---@param z number
+---@return integer
+---@return number gap
+function AAI_Exchange.LineTrigger(r, x, z)
+	local F, m = r.F, r.mover
+	if not F then return 0, 0.0 end
+	local P = AAI_Personality
+	local ux, uz, front = aai_ex_bearing(F, m)
+	if not front then return 0, 0.0 end
+	local p0, p1 = F.x0[m] * ux + F.z0[m] * uz, x * ux + z * uz
+	local back = max(0.0, front - p1) - max(0.0, front - p0)
+	if back > P.Line_BackMin then return 1, back end
+	local ahead = max(0.0, p1 - front) - max(0.0, p0 - front)
+	if ahead > P.Line_FrontMin then return 2, ahead end
+	return 0, 0.0
+end
+
+---Line spots for the mover's neighbours that may move with it -- infantry of its fight within Line_Radius,
+---not garrisoned, not in a push or going in -- each its own place shifted by (sx, sz) and settled on the
+---map's best cover against the enemy within Line_SnapRadius. The mover is lnS[1].
+---@param F AAI_Exchange_Fight
+---@param m integer
+---@param sx number
+---@param sz number
+---@param mx number the mover's own spot
+---@param mz number
+---@param mc AAI_Exchange_Cover|false
+---@return integer n members, the mover counted
+local function aai_ex_lineSpots(F, m, sx, sz, mx, mz, mc)
+	local P = AAI_Personality
+	local now = World_GetGameTime()
+	local R2 = P.Line_Radius ^ 2
+	local snap = P.Line_SnapRadius
+	local ex, ez = F.ex, F.ez
+	lnS[1], lnX[1], lnZ[1], lnC[1] = m, mx, mz, mc
+	local n = 1
+	for a = 1, F.nA do
+		if a ~= m and F.inf[a] and not F.cov[a].g then
+			local dx, dz = F.x0[a] - F.x0[m], F.z0[a] - F.z0[m]
+			local info = AAI_C and AAI_C.GetSquadInfo and AAI_C.GetSquadInfo(F.id[a])
+			local free = dx * dx + dz * dz <= R2
+			if free and info then
+				free = info.lockStatus ~= AAI_LockStatus.Breakthrough and not info.breakthrough
+					and now >= (info.companyGoUntil or 0.0) and now >= (info.assaultCommitUntil or 0.0)
+			end
+			if free then
+				n = n + 1
+				local x, z = F.x0[a] + sx, F.z0[a] + sz
+				local c = lnCov[n]
+				if not c then
+					c = { t = 0, o = 0 }
+					lnCov[n] = c
+				end
+				local cover = false ---@type AAI_Exchange_Cover|false
+				if AAI_CoverMap and AAI_CoverMap.Ready() then
+					local params = AAI_CoverSearchParams_hold
+					local bx, bz = AAI_CoverMap.Best(x, z, snap, P.CoverMap_MinCover, function(cx, cz, v, d, k)
+						return AAI_CoverMap.ValueAgainst(k, cx, cz, ex, ez, params) * (1.0 - 0.5 * d / snap)
+					end)
+					if bx and bz then x, z = bx, bz end
+					cover = aai_ex_mapCover(c, x, z)
+				end
+				lnS[n], lnX[n], lnZ[n], lnC[n] = a, x, z, cover
+			end
+		end
+	end
+	return n
+end
+
+---The line read, for a move AAI_Exchange.LineTrigger says takes the mover out of its line: option `i` of
+---the last read, going alone, against its line stepping back with it as one body (back moves only:
+---forward bodies are the formation's push) and against `restE`, its best option that keeps the line.
+---The body steps when it beats both by Exchange_MoveMin; the mover goes alone when it beats the rest by
+---MoveMin + Line_LoneMargin x max(1, gap / Line_Gap); otherwise it keeps the line. A body verdict gives each
+---member its spot (`lineSpot`, until `lineUntil`, its claims in `lineClaims`) for its own next cover
+---decision to price, and the mover waits for Line_Agree of them (AAI_Exchange.LineAgreed). A body read
+---stands for the line Line_Hold seconds: a member reading again within it reuses it.
+---@param squadInfo AAI_SquadInfo
+---@param r AAI_Exchange_Result
+---@param i integer the option that triggered it
+---@param kind integer 1 behind, 2 ahead (LineTrigger)
+---@param gap number
+---@param restE number
+---@return integer verdict 1 keep the line, 2 the body steps, 3 alone, 4 the body, waiting for its members
+---@return number? bodyE
+---@return boolean projected the body was run now, not taken from the line's standing read
+---@return boolean cut the body's run passed the read's ceiling: no verdict, the caller decides without the line
+function AAI_Exchange.LineRead(squadInfo, r, i, kind, gap, restE)
+	local P = AAI_Personality
+	aai_ex_config()
+	local F, m = r.F, r.mover
+	if not F then return 1, nil, false, false end
+	local now = World_GetGameTime()
+	local loneE = optE[i]
+	local bodyE = nil
+	local projected = false
+	if kind == 1 then
+		if squadInfo.lineUntil and now < squadInfo.lineUntil and squadInfo.lineGain then
+			bodyE = squadInfo.lineGain / max(EPS, F.row[m].hp)
+		else
+			local ox, oz = optX[i], optZ[i]
+			if not ox then
+				local dx, dz = F.x0[m] - F.ex, F.z0[m] - F.ez
+				local l = sqrt(dx * dx + dz * dz)
+				if l < EPS then dx, dz, l = 0.0, -1.0, 1.0 end
+				ox, oz = F.x0[m] + dx / l * C.pdist, F.z0[m] + dz / l * C.pdist
+			end
+			local ux, uz = aai_ex_bearing(F, m)
+			local depth = (F.x0[m] - ox) * ux + (F.z0[m] - oz) * uz
+			local n = aai_ex_lineSpots(F, m, -ux * depth, -uz * depth, ox, oz, optC[i])
+			if n > 1 then
+				bodyE = AAI_Exchange.ScoreMany(F, m, n, lnS, lnX, lnZ, lnC)
+				if not bodyE then return 1, nil, false, true end
+				projected = true
+				local V = AAI_Exchange_Var
+				V.lineSeq = V.lineSeq + 1
+				local until_ = now + P.Line_Hold
+				local gain = bodyE * F.row[m].hp
+				local body = bodyE >= max(loneE, restE) + C.moveMin
+				local claims = body and {} or nil
+				local ids = {}
+				for k = 1, n do ids[k] = F.id[lnS[k]] end
+				for k = 1, n do
+					local info = AAI_C.GetSquadInfo(ids[k])
+					-- A snapshot lives for its game second, and its squads' infos until the next sweep: one killed
+					-- since has a stale handle no engine call may read.
+					if info and Squad_IsValid(ids[k]) then
+						info.lineKey, info.lineUntil, info.lineGain, info.lineAt, info.lineIds = V.lineSeq, until_, gain, now, ids
+						info.lineE = nil
+						if body then
+							local spot = World_GetNearestInteractablePoint(World_Pos(lnX[k], Squad_GetPosition(info.squad).y, lnZ[k]))
+							info.lineSpot = spot
+							claims[ids[k]] = spot
+							info.lineClaims = claims
+						else
+							info.lineSpot, info.lineClaims = nil, nil
+						end
+					end
+				end
+			end
+		end
+	end
+	return AAI_Exchange.LineVerdict(squadInfo, bodyE, loneE, restE, gap), bodyE, projected, false
+end
+
+---The line read's rule on its three prices: the body when it beats going alone and the rest by
+---Exchange_MoveMin (waiting, 4, until Line_Agree of the members have priced their own spot worth it);
+---alone when it beats the rest by MoveMin + Line_LoneMargin x max(1, gap / Line_Gap); else the line holds.
+---@param squadInfo AAI_SquadInfo?
+---@param bodyE number?
+---@param loneE number
+---@param restE number
+---@param gap number
+---@return integer verdict 1 hold, 2 body, 3 alone, 4 body waiting
+function AAI_Exchange.LineVerdict(squadInfo, bodyE, loneE, restE, gap)
+	local P = AAI_Personality
+	local moveMin = P.Exchange_MoveMin
+	if bodyE and bodyE >= max(loneE, restE) + moveMin then
+		if not squadInfo then return 2 end
+		local _, _, enough = AAI_Exchange.LineAgreed(squadInfo)
+		return enough and 2 or 4
+	end
+	if loneE >= restE + moveMin + P.Line_LoneMargin * max(1.0, gap / max(EPS, P.Line_Gap)) then return 3 end
+	return 1
+end
+
+---The best of the last read's options that keeps the mover in its line -- staying, or a spot in the
+---fight that AAI_Exchange.LineTrigger lets through -- and its E.
+---@param r AAI_Exchange_Result
+---@return integer option 0 to stay
+---@return number E
+function AAI_Exchange.LineRest(r)
+	local best, bestE = 0, 0.0
+	for i = 1, r.n do
+		if optK[i] == KSPOT and not optLeave[i] and optE[i] > bestE and AAI_Exchange.LineTrigger(r, optX[i], optZ[i]) == 0 then
+			best, bestE = i, optE[i]
+		end
+	end
+	return best, bestE
+end
+
+---A member's own price of its line spot, from its own cover decision, which the mover's agreement reads.
+---@param squadInfo AAI_SquadInfo
+---@param E number
+function AAI_Exchange.LineNote(squadInfo, E)
+	squadInfo.lineE = E
+	squadInfo.lineAt = World_GetGameTime()
+end
+
+---How many of the other members of a body verdict priced their spot at Exchange_MoveMin or better since it
+---was given, out of how many, and whether that is Line_Agree of them.
+---@param squadInfo AAI_SquadInfo the squad whose read gave the verdict
+---@return integer agree
+---@return integer asked
+---@return boolean enough
+function AAI_Exchange.LineAgreed(squadInfo)
+	local ids = squadInfo.lineIds
+	if not ids or not squadInfo.lineUntil or World_GetGameTime() >= squadInfo.lineUntil then return 0, 0, false end
+	local moveMin = AAI_Personality.Exchange_MoveMin
+	local agree, asked = 0, 0
+	for k = 1, #ids do
+		if ids[k] ~= squadInfo.squadID then
+			asked = asked + 1
+			local info = AAI_C.GetSquadInfo(ids[k])
+			if info and info.lineKey == squadInfo.lineKey and info.lineE and info.lineE >= moveMin then agree = agree + 1 end
+		end
+	end
+	return agree, asked, asked > 0 and agree >= ceil(AAI_Personality.Line_Agree * asked - 1e-9)
+end
+
+---A squad leaving its line alone (a retreat) clears the line's verdict on the squads it read, so their
+---next cover decision reads the line without it.
+---@param squadInfo AAI_SquadInfo
+function AAI_Exchange.LineRelease(squadInfo)
+	local ids = squadInfo.lineIds
+	if ids then
+		for k = 1, #ids do
+			local info = AAI_C.GetSquadInfo(ids[k])
+			if info and info.lineKey == squadInfo.lineKey then
+				info.lineUntil, info.lineSpot, info.lineClaims, info.lineGain = nil, nil, nil, nil
+			end
+		end
+	end
+	squadInfo.lineUntil, squadInfo.lineSpot, squadInfo.lineClaims, squadInfo.lineIds, squadInfo.lineGain = nil, nil, nil, nil, nil
+end
+
+--#endregion

@@ -1,0 +1,89 @@
+-- The camera facing the enemy (the setup's `camera_face`, each person's own): the local player's camera
+-- turns from their team's bases towards the enemy team's as play starts, or at once when it is chosen on
+-- the setup screen, and the turn becomes its default rotation, so resetting the camera turns back there. Only this machine's camera moves, and
+-- nothing in the simulation reads any of it. A save keeps the camera's view and its default rotation,
+-- so a load needs nothing here.
+
+local deg = math.deg
+local atan = math.atan
+
+AAI_Camera = {
+	__skipsave = true,
+}
+
+---The centre of a team's HQs, as the AI knows them.
+---@param teamIndex integer
+---@return number? x
+---@return number? z
+local function teamCentre(teamIndex)
+	local x, z, n = 0.0, 0.0, 0
+	local known = AAI_D_Var and AAI_D_Var.HQPositions
+	for i = 1, World_GetPlayerCount() do
+		local player = World_GetPlayerAt(i)
+		if TEUtils.TeamIndex(player) == teamIndex then
+			local hq = known and known[i] or Player_GetStartingPosition(player)
+			x, z, n = x + hq.x, z + hq.z, n + 1
+		end
+	end
+	if n == 0 then return nil, nil end
+	return x / n, z / n
+end
+
+-- The camera as it was before the setup screen first turned it (AAI_Camera.Turn), to turn back to.
+---@type {orbit: number?, default: number?}?
+local unturned = nil
+
+---@param v any
+---@return number?
+local function number(v)
+	return type(v) == 'number' and v or nil
+end
+
+---The orbit that puts the local player's team at the bottom of the screen and the enemy team's at the
+---top; nil in a replay, or where the teams' bases cannot be told apart.
+---@return number?
+function AAI_Camera.FacingOrbit()
+	if UI_IsLiveOrRecordedReplay() then return nil end
+	local me = Game_GetLocalPlayer()
+	local team = TEUtils.TeamIndex(me)
+	local ox, oz = teamCentre(team)
+	local ex, ez = teamCentre(TEUtils.EnemyTeamIndex(team))
+	if not ox or not oz or not ex or not ez then return nil end
+	local dx, dz = ex - ox, ez - oz
+	if dx == 0.0 and dz == 0.0 then return nil end
+	-- Relic's own facing (Options_SetDefaultCamera): orbit 270 less a heading puts the heading at the top.
+	return (270.0 - deg(atan(dz, dx))) % 360.0
+end
+
+---AAI_Camera.FacingOrbit while the local player's `camera_face` is on; nil otherwise.
+---@return number?
+function AAI_Camera.Facing()
+	local def = AAI_SetupDefs.ByKey.camera_face
+	if AAI_Setup.Effective(AAI_SetupDefs.Id(def, World_GetPlayerIndex(Game_GetLocalPlayer()))) ~= 'on' then return nil end
+	return AAI_Camera.FacingOrbit()
+end
+
+---Turns the camera towards the enemy, its default rotation with it, or back as it was: the setup
+---screen's choice while the match is held, at once.
+---@param on boolean
+function AAI_Camera.Turn(on)
+	if on then
+		local orbit = AAI_Camera.FacingOrbit()
+		if not orbit then return end
+		unturned = unturned or { orbit = number(Camera_GetOrbit()), default = number(Camera_GetDefaultOrbit()) }
+		Camera_SetDefaultOrbit(orbit)
+		Camera_SetOrbit(orbit)
+	elseif unturned then
+		if unturned.default then Camera_SetDefaultOrbit(unturned.default) end
+		if unturned.orbit then Camera_SetOrbit(unturned.orbit) end
+		unturned = nil
+	end
+end
+
+---Turns the camera as play starts, about the point it looks at, and makes the turn its default.
+function AAI_Camera.Start()
+	local orbit = AAI_Camera.Facing()
+	if not orbit then return end
+	Camera_SetDefaultOrbit(orbit)
+	Camera_SetOrbit(orbit)
+end

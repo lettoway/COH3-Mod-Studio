@@ -1,0 +1,46 @@
+
+Core_RegisterModule("AAI_CombatUnitControlSetting")
+
+---@class AAI_CombatUnitControlSetting : class
+---@field preferCloseRange boolean | fun(squadInfo: AAI_SquadInfo): boolean
+---@field pullbackThreshold number | fun(squadInfo: AAI_SquadInfo): number Lower value - pullback sooner
+---@field pullbackThresholdInCombat number | fun(squadInfo: AAI_SquadInfo): number Lower value - pullback sooner
+---@field pullbackInCombatDistanceThreshold number
+---@field assaultSafety fun(squadInfo: AAI_SquadInfo): number
+---@field closeInDistance number
+---@field unblobCloseInDistanceIncrease number
+---@field actionChance integer
+---@field actions AAI_UnitAction[]
+AAI_CombatUnitControlSetting = {
+	__skipsave = true,
+
+	preferCloseRange = false,
+	pullbackThreshold = -0.75,
+	pullbackThresholdInCombat = 0.25,
+	pullbackInCombatDistanceThreshold = 29.0,
+	actionChance = 60,
+	actions = {},
+}
+
+---@param o? AAI_CombatUnitControlSetting
+---@return AAI_CombatUnitControlSetting
+function AAI_CombatUnitControlSetting:new(o)
+	o = o or {}
+	o.__index = self
+	setmetatable(o, o)
+	return o
+end
+
+local function AAI_CombatUnitControlSetting_Startup()
+	AAI_CombatUnitControlSetting.assaultSafety = function(_) return AAI_C_Settings.Assault_DefaultThreshold end
+	AAI_CombatUnitControlSetting.closeInDistance = AAI_C_Settings.Assault_DefaultCloseInDistance
+	AAI_CombatUnitControlSetting.unblobCloseInDistanceIncrease = AAI_C_Settings.Assault_DefaultUnblobCloseInDistanceIncrease
+end
+
+function AAI_CombatUnitControlSetting_OnGameRestore()
+	AAI_CombatUnitControlSetting_Startup()
+end
+
+function AAI_CombatUnitControlSetting_OnInit()
+	AAI_CombatUnitControlSetting_Startup()
+end

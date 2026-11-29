@@ -1,0 +1,85 @@
+
+local floor = math.floor
+local sqrt = math.sqrt
+local min = math.min
+local max = math.max
+
+---@param data (number|false)[][]
+---@param grid_pos_x number
+---@param grid_pos_y number
+---@param start_x number
+---@param start_y number
+---@param end_x number
+---@param end_y number
+---@param dimensions? integer
+---@return number?, number?
+function TE_Raycast(data, grid_pos_x, grid_pos_y, size, start_x, start_y, end_x, end_y, dimensions)
+	if not dimensions then dimensions = #data end
+
+	local sizeDiv = 1.0 / size * dimensions
+
+	local direction_x = end_x - start_x
+	local direction_y = end_y - start_y
+
+	local len = max(0.001, sqrt(direction_x^2 + direction_y^2))
+	local directionLenDiv = 1.0 / len
+	direction_x = direction_x * directionLenDiv
+	direction_y = direction_y * directionLenDiv
+
+	local start_x_normalized = (start_x - grid_pos_x) * sizeDiv
+	local start_y_normalized = (start_y - grid_pos_y) * sizeDiv
+	local end_x_normalized = (end_x - grid_pos_x) * sizeDiv
+	local end_y_normalized = (end_y - grid_pos_y) * sizeDiv
+
+	local maxDistance = sqrt((end_x_normalized - start_x_normalized)^2 + (end_y_normalized - start_y_normalized)^2)
+
+	local unitStepSize_x = sqrt(1.0 + (direction_y / direction_x) ^ 2)
+	local unitStepSize_y = sqrt(1.0 + (direction_x / direction_y) ^ 2)
+
+	local dataCheckCoord_x = max(0, min(dimensions-1, floor(start_x_normalized)))
+	local dataCheckCoord_y = max(0, min(dimensions-1, floor(start_y_normalized)))
+	local rayLength_x = unitStepSize_x * 0.5
+	local rayLength_y = unitStepSize_y * 0.5
+	local step_x
+	local step_y
+
+	if direction_x < 0.0 then
+		step_x = -1
+		rayLength_x = (start_x_normalized - dataCheckCoord_x) * unitStepSize_x
+	else
+		step_x = 1
+		rayLength_x = (dataCheckCoord_x + 1.0 - start_x_normalized) * unitStepSize_x
+	end
+	if direction_y < 0.0 then
+		step_y = -1
+		rayLength_y = (start_y_normalized - dataCheckCoord_y) * unitStepSize_y
+	else
+		step_y = 1
+		rayLength_y = (dataCheckCoord_y + 1.0 - start_y_normalized) * unitStepSize_y
+	end
+
+	local distance = 0.0
+	while true do
+		if rayLength_x < rayLength_y then
+			dataCheckCoord_x = dataCheckCoord_x + step_x
+			distance = rayLength_x
+			rayLength_x = rayLength_x + unitStepSize_x
+		else
+			dataCheckCoord_y = dataCheckCoord_y + step_y
+			distance = rayLength_y
+			rayLength_y = rayLength_y + unitStepSize_y
+		end
+		if distance > maxDistance then
+			return nil
+		end
+		if
+				step_x < 0 and dataCheckCoord_x < 0 or
+				step_x > 0 and dataCheckCoord_x == dimensions or
+				step_y < 0 and dataCheckCoord_y < 0 or
+				step_y > 0 and dataCheckCoord_y == dimensions or
+				data[dataCheckCoord_x + 1][dataCheckCoord_y + 1] == false then
+			local dist = distance / sizeDiv
+			return start_x + direction_x * dist, start_y + direction_y * dist
+		end
+	end
+end

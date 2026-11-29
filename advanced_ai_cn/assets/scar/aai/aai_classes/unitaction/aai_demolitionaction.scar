@@ -1,0 +1,49 @@
+
+---@alias AAI_DemolitionFilterFunc fun(self: AAI_DemolitionSetting, unitInfo: AAI_UnitInfo, params?: table): Position | Squad | Entity | nil, number?
+
+---@class AAI_DemolitionSetting : AAI_UnitAction
+---@field requirement? AAI_UnitAction_Requirement
+---@field requirementParams? table
+AAI_DemolitionSetting = {
+	__skipsave = true,
+	__index = AAI_UnitAction,
+
+	type = AAI_UnitActionType_Demolition,
+}
+setmetatable(AAI_DemolitionSetting, AAI_DemolitionSetting)
+
+---@param requirement? AAI_UnitAction_Requirement
+---@param requirementParams? table
+---@param o? AAI_DemolitionSetting
+---@return AAI_DemolitionSetting
+function AAI_DemolitionSetting:newDefault(requirement, requirementParams, o)
+	o = o or {}
+	o.requirement = requirement
+	o.requirementParams = requirementParams
+	o.__index = self
+	setmetatable(o, o)
+	return o
+end
+
+---@param weight integer
+---@param o? AAI_DemolitionSetting
+---@return AAI_DemolitionSetting
+function AAI_DemolitionSetting:newWeighted(weight, o)
+	o = AAI_UnitAction:new(o) --[[@as AAI_DemolitionSetting]]
+	o.weight = weight
+	o.__index = self
+	setmetatable(o, o)
+	return o
+end
+
+---@param unitInfo AAI_UnitInfo
+---@param taskAway? boolean
+---@return boolean
+function AAI_DemolitionSetting:Do(unitInfo, taskAway)
+	local entity = unitInfo.unit--[[@as Entity]]
+	local player = Entity_GetPlayerOwner(entity)
+	local eg = EGroup_CreateIfNotFound("aai_demolitionsetting")
+	EGroup_Add(eg, entity)
+	LocalCommand_PlayerEntity(player, player, PCMD_DetonateCharges, eg)
+	return false
+end

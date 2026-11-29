@@ -1,0 +1,15 @@
+---@diagnostic disable: missing-fields
+
+AAI_PersonalityBuilders[AAI_PersonalityIndex.TankRush] = function()
+	return {
+		PurchaseLean = {
+			[AAI_C_PurchaseTag.Engineer] = 1.1,
+			[AAI_C_PurchaseTag.Aggressive] = 1.025,
+			[AAI_C_PurchaseTag.Defensive] = 1.025,
+			[AAI_C_PurchaseTag.Economy] = 1.05,
+			[AAI_C_PurchaseTag.Tech] = 0.75,
+			[AAI_C_PurchaseTag.Tank] = 1.15,
+		},
+		RetreatTactic_BaseSafety = AAI_C_Settings.RetreatTactic_BaseSafety * 1.05,
+	}
+end

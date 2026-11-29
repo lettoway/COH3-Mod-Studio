@@ -1,0 +1,29 @@
+local toRad = math.pi/180.0
+
+---@class AAI_C_VehicleRetreatSetting : class
+---@field reverseThreshold number
+---@field retreatTimer number
+---@field retreatTimerMissingHealthExtraDuration number
+---@field hqWiggleTimer number
+---@field actions AAI_Ability[]
+AAI_C_VehicleRetreatSetting = {
+	__skipsave = true,
+
+	reverseThreshold = 100 * toRad,
+	reverseByFacing = false, -- a thin-skinned vehicle reverses whenever it is facing the enemy, hard anti-tank seen or not; tanks need the anti-tank read
+	retreatTimer = 2.5,
+	retreatTimerMissingHealthExtraDuration = 15.0,
+	hqWiggleTimer = 50.0,
+	actions = {},
+}
+
+---@param o? AAI_C_VehicleRetreatSetting
+---@return AAI_C_VehicleRetreatSetting
+function AAI_C_VehicleRetreatSetting:new(o)
+	o = o or {}
+
+	o.__index = self
+	setmetatable(o, o)
+
+	return o
+end

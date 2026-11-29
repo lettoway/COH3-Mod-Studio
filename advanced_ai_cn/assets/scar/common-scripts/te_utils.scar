@@ -1,0 +1,789 @@
+
+local max = math.max
+local min = math.min
+local floor = math.floor
+local abs = math.abs
+local pi = math.pi
+local two_pi = pi * 2.0
+local toRad = math.pi/180.0
+local eps = 0.0005
+local zeroPos = World_Pos(0.0, 0.0, 0.0)
+
+---@class class
+---@field __index table
+
+require = setmetatable({
+	__skipsave = true
+}, {
+	__call = function(self, path)
+		if (not self[path]) then
+			TEImport(path..'.scar')
+			self[path] = _G[path]
+			_G[path] = nil
+		end
+		return self[path]
+	end,
+})
+
+Core_RegisterModule("TEUtils")
+
+TEUtils = {
+	__skipsave = true,
+}
+
+---@param n integer
+---@param val? any
+---@return table
+function TEUtils.PreallocateTable(n, val)
+	if val == nil then val = false end
+	local result = {}
+	if type(val) == "table" then
+		for i=1,n do
+			result[i] = TEUtils.ShallowCopy(val)
+		end
+	else
+		for i=1,n do
+			result[i] = val
+		end
+	end
+	return result
+end
+
+---@param n integer
+---@param overrides table
+---@param defaultVal? any
+---@return table
+function TEUtils.NTableWithOverrides(n, overrides, defaultVal)
+	local result = TEUtils.PreallocateTable(n, defaultVal)
+	if overrides then
+		for i,v in pairs(overrides) do
+			result[i] = v
+		end
+	end
+	return result
+end
+
+---Temporary SGroup, can immediately call SGroup_Single if squad is provided, otherwise it's automatically cleared
+---@param s? Squad
+function SG(s)
+	local sg = SGroup_CreateIfNotFound("tmp")
+	if s then
+		SGroup_Single(sg, s)
+	else
+		SGroup_Clear(sg)
+	end
+	return sg
+end
+
+---Temporary EGroup, can immediately call EGroup_Single if entity is provided, otherwise it's automatically cleared
+---@param e? Entity
+function EG(e)
+	local eg = EGroup_CreateIfNotFound("tmp")
+	if e then
+		EGroup_Single(eg, e)
+	else
+		EGroup_Clear(eg)
+	end
+	return eg
+end
+
+---Memoize a function with two arguments
+---@param f fun(arg1:any, arg2:any)
+---@return function
+-- Weak keys only. The second-level tables are made here and nothing else ever points at them,
+-- so weak *values* made every entry collectable the instant the call returned -- the memo could
+-- not hold anything, and worse, `mem[arg1] = {}` followed by a call that allocates let the
+-- collector take the entry back before it was written to. That is a nil index, and it was fatal.
+-- The sub-table is now held in a local across the call, so it cannot go anywhere mid-use.
+function TEUtils.MemoizeDouble(f)
+	local mem = {}
+	setmetatable(mem, {__mode = "k"})
+	return function(arg1, arg2)
+		local sub = mem[arg1]
+		if sub == nil then
+			sub = {}
+			mem[arg1] = sub
+		end
+		local r = sub[arg2]
+		if r == nil then
+			r = f(arg1, arg2)
+			sub[arg2] = r
+		end
+		return r
+	end
+end
+
+---Memoize a function with one argument
+---@param f fun(arg:any)
+---@return function
+-- Weak keys only, for the same reason as MemoizeDouble: a cached value that only the memo
+-- refers to was collectable immediately, which is not a cache.
+function TEUtils.MemoizeSingle(f)
+	local mem = {}
+	setmetatable(mem, {__mode = "k"})
+	return function(arg)
+		local r = mem[arg]
+		if r == nil then
+			r = f(arg)
+			mem[arg] = r
+		end
+		return r
+	end
+end
+
+---Returns team's index from TEAMS table 
+---@param player Player
+---@return integer
+function TEUtils.TeamIndex(player)
+	if Player_GetTeam(player) == 0 then
+		return 1
+	end
+	return 2
+end
+
+---Returns the other team's index from TEAMS table 
+---@param teamIndex 1|2
+---@return integer
+function TEUtils.EnemyTeamIndex(teamIndex)
+	return ((teamIndex-1)+1)%2 + 1
+end
+
+---@type table<ResourceName, ResourceType>
+local resourceNameToTypeMap = {
+	fuel = RT_Fuel,
+	manpower = RT_Manpower,
+	munition = RT_Munition,
+	command = RT_Command,
+	ability_resource_1 = RT_AbilityResource1,
+}
+---Get resource type from resource name which you might commonly receive from cost getter functions
+---@param name ResourceName
+---@return ResourceType?
+function TEUtils.ResourceTypeFromName(name)
+	return resourceNameToTypeMap[name]
+end
+
+---Check if a given squad is a vehicle
+---@param squad Squad
+---@return boolean
+function TEUtils.IsSquadVehicle(squad)
+	return Squad_HasVehicle(squad) and Squad_IsOfType(squad, "vehicle")
+end
+
+---Check if a given squad is of infantry type
+---@param squad Squad
+---@return boolean
+function TEUtils.IsSquadInfantry(squad)
+	return Squad_IsOfType(squad, "infantry") or Squad_IsOfType(squad, "teamweapon")
+end
+
+---Check if a given squad is of infantry type
+---@param squad Squad
+---@return boolean
+function TEUtils.IsSquadPlane(squad)
+	return Entity_IsPlane(Squad_EntityAt(squad, 0)) or Squad_IsOfType(squad, "airplane")
+end
+
+---Check if a given squad is part of an emplacement
+---@param squad Squad
+---@return boolean
+function TEUtils.IsSquadStatic(squad)
+	return Squad_IsOfType(squad, "building")
+		or Squad_IsOfType(squad, "emplacement")
+		or Squad_IsOfType(squad, "base_defense")
+		or Squad_IsOfType(squad, "stationary_anti_tank_weapon")
+end
+
+---@param entity Entity
+---@return number
+function TEUtils.GetScorchedEarthDamage(entity)
+	return Entity_GetStateModelFloat(entity, 'repair_non_healing_remaining_damage')
+end
+
+---@param squad Squad
+---@return SpeedInfo?
+function TEUtils.GetSpeedInfo(squad)
+	local speedCheckEntity
+	if TEUtils.IsSquadVehicle(squad) then
+		speedCheckEntity = Squad_EntityAt(squad, 0)
+	else
+		for i=0,Squad_AliveCount(squad)-1 do
+			local e = Squad_EntityAt(squad, i)
+			if Entity_IsInfantry(e) then
+				speedCheckEntity = e
+				break
+			end
+		end
+	end
+	if speedCheckEntity then
+		return BP_GetEntityBPMovementInfo(Entity_GetBlueprint(speedCheckEntity))
+	end
+	return nil
+end
+
+---Return index of first occurance of an item in an integer-indexed table
+---@param searchTable table
+---@param toFind any
+---@return integer?
+function TEUtils.Index(searchTable, toFind)
+	for i=1,#searchTable do
+		if searchTable[i] == toFind then
+			return i
+		end
+	end
+	return nil
+end
+
+---Create a LOC string from ansi text
+---@param text string
+---@return LocString
+function TEUtils.AnsiToLoc(text)
+	local result = Loc_Empty()
+	result.LocString = text
+	return result
+end
+
+---Looks for interactable points at map edges and returns their min and max coordinates. Returns minX, minZ, maxX, maxZ
+---@return number
+---@return number
+---@return number
+---@return number
+function TEUtils.GetWorldInteractableCoordBounds()
+	local worldHalfWidth  = World_GetWidth()  * 0.5
+	local worldHalfHeight = World_GetLength() * 0.5
+	local minX, maxX = worldHalfWidth ,-worldHalfWidth
+	local minZ, maxZ = worldHalfHeight,-worldHalfHeight
+	for z = -worldHalfHeight + 1.0, worldHalfHeight - 1.0, 5.0 do
+		local interactablePosMin = World_GetNearestInteractablePoint(V(-worldHalfWidth + 1.0, z))
+		local interactablePosMax = World_GetNearestInteractablePoint(V( worldHalfWidth - 1.0, z))
+		if interactablePosMin.x < minX then minX = interactablePosMin.x end
+		if interactablePosMax.x > maxX then maxX = interactablePosMax.x end
+	end
+	for x = -worldHalfWidth  + 1.0, worldHalfWidth  - 1.0, 5.0 do
+		local interactablePosMin = World_GetNearestInteractablePoint(V(x, -worldHalfHeight + 1.0))
+		local interactablePosMax = World_GetNearestInteractablePoint(V(x,  worldHalfHeight - 1.0))
+		if interactablePosMin.z < minZ then minZ = interactablePosMin.z end
+		if interactablePosMax.z > maxZ then maxZ = interactablePosMax.z end
+	end
+	return minX, minZ, maxX, maxZ
+end
+
+---@param v table
+---@param lvl? integer
+---@param maxdepth? integer
+function TEUtils.DumpTable(v, lvl, maxdepth)
+	if not lvl then lvl = 0 end
+	if not maxdepth then maxdepth = 5 end
+	local lvlStr = ""
+	for i=1,lvl do lvlStr = lvlStr.."\t" end
+	for i,w in pairs(v) do
+		local st = scartype(v)
+		if st == ST_ENTITY then
+			print(lvlStr.."ST_ENTITY: "..BP_GetName(Entity_GetBlueprint(v)).." ("..tostring(v)..")")
+		elseif st == ST_SQUAD then
+			print(lvlStr.."ST_SQUAD: "..BP_GetName(Squad_GetBlueprint(v)).." ("..tostring(v)..")")
+		elseif scartype(w) == ST_TABLE and lvl < maxdepth then
+			print(lvlStr..i.." = {")
+			TEUtils.DumpTable(w, lvl+1, maxdepth)
+			print(lvlStr.."},")
+		else
+			print(lvlStr.."["..i.."] = "..tostring(w))
+		end
+	end
+end
+
+---@param v any
+---@param maxdepth? integer
+function TEUtils.DumpVar(v, maxdepth)
+	if maxdepth == nil then maxdepth = 5 end
+	local st = scartype(v)
+	if st == ST_ENTITY then
+		print("ST_ENTITY: "..BP_GetName(Entity_GetBlueprint(v)).." ("..tostring(v)..")")
+	elseif st == ST_SQUAD then
+		print("ST_SQUAD: "..BP_GetName(Squad_GetBlueprint(v)).." ("..tostring(v)..")")
+	elseif type(v) == "table" then
+		print("{")
+		TEUtils.DumpTable(v, 1, maxdepth)
+		print("}")
+	else
+		print(tostring(v))
+	end
+end
+
+---Find a value by searching a table using for..in..pairs
+---@param t table
+---@param value any
+---@return integer?
+function TEUtils.IndexPairs(t, value)
+	for i,v in pairs(t) do
+		if v == value then
+			return i
+		end
+	end
+	return nil
+end
+
+---Get a table index with modulo
+---@param value integer
+---@param count integer
+---@return integer
+function TEUtils.ModIndex(value, count)
+	return 1 + ((value - 1) % count)
+end
+
+---Deep copy a variable (cannot be used on self referencing tables)
+---@param orig any
+---@return any
+function TEUtils.DeepCopy(orig)
+	local orig_type = type(orig)
+	local copy
+	if orig_type == 'table' then
+		copy = {}
+		for orig_key, orig_value in pairs(orig) do
+			copy[orig_key] = TEUtils.DeepCopy(orig_value)
+		end
+	else
+		copy = orig
+	end
+	return copy
+end
+
+---Shallow copy a table
+---@param orig table
+---@return table
+function TEUtils.ShallowCopy(orig)
+	local copy = {}
+	for i,v in pairs(orig) do
+		copy[i] = v
+	end
+	return copy
+end
+
+---@param arr number[]
+---@return number
+function TEUtils.Sum(arr)
+	local result = 0.0
+	for i=1,#arr do
+		result = result + arr[i]
+	end
+	return result
+end
+
+---@param value number
+---@param exponent number
+---@return number
+function TEUtils.ExpScale(value, exponent)
+	if value < 0.0 then
+		return -abs(value)^exponent
+	end
+	return value^exponent
+end
+
+local num_difficulties = 4
+local num_difficulty_steps = num_difficulties-1
+
+local no_bonuses_difficulty = 2
+
+---Creates AI difficulty table with linear scaling
+---@param maxBonus number
+---@return table
+function TEUtils.AIDiffMult(maxBonus)
+	local num_steps = num_difficulties - no_bonuses_difficulty
+	local step = (maxBonus - 1.0) / num_steps
+	local result = {}
+	for i=1,num_difficulty_steps do
+		result[i] = 1.0 + (i - no_bonuses_difficulty) * step
+	end
+	result[num_difficulties] = maxBonus
+	return result
+end
+
+---Creates AI difficulty table with linear scaling
+---@param maxBonus number
+---@return table
+function TEUtils.AIDiff(maxBonus)
+	local num_steps = num_difficulties - no_bonuses_difficulty
+	local step = maxBonus / num_steps
+	local result = {}
+	for i=1,num_difficulty_steps do
+		result[i] = (i - no_bonuses_difficulty) * step
+	end
+	result[num_difficulties] = maxBonus
+	return result
+end
+
+---Creates AI difficulty table of easy..hard values with linear scaling
+---@param easy number
+---@param hard number
+---@return table
+function TEUtils.AIDiffExact(easy, hard)
+	local step = (hard - easy) / num_difficulty_steps
+	local result = {}
+	result[1] = easy
+	for i=2,num_difficulty_steps do
+		result[i] = easy + step*(i-1)
+	end
+	result[num_difficulties] = hard
+	return result
+end
+
+---Creates AI difficulty double table with linear scaling
+---@param easy_min number
+---@param easy_max number
+---@param hard_min number
+---@param hard_max number
+---@return number[][]
+function TEUtils.AIDiffDouble(easy_min, easy_max, hard_min, hard_max)
+	local step_min = (hard_min - easy_min) / num_difficulty_steps
+	local step_max = (hard_max - easy_max) / num_difficulty_steps
+	local result = {{easy_min, easy_max}}
+	for i=2,num_difficulty_steps do
+		result[i] = {easy_min + step_min*(i-1), easy_max + step_max*(i-1)}
+	end
+	result[num_difficulties] = {hard_min, hard_max}
+	return result
+end
+
+---For cases where squads are missing models this function calculates remaining model average health percentage
+---@param squad Squad
+---@return number
+function TEUtils.GetAverageSquadEntityHealthPercentage(squad)
+	return Squad_GetHealthPercentage(squad, true)/(max(1, Squad_AliveCount(squad))/Squad_GetMax(squad))
+end
+
+---Reticules can be found in attrib\UI\reticule. Some may cause crashes.
+---@param from Position
+---@param to Position
+---@param reticule? string | PBG
+---@param reticuleDistance? number
+---@param reticuleRadius? number
+---@return ReticuleID[]
+function TEUtils.UI_CreateReticuleLine(from, to, reticule, reticuleDistance, reticuleRadius)
+	if not reticule then reticule = 'towing_detach_target_optional_direction' end
+	if not reticuleDistance then reticuleDistance = 0.5 end
+	if not reticuleRadius then reticuleRadius = 0.5 end
+
+	if scartype(reticule) == ST_STRING then
+		---@cast reticule string
+		reticule = BP_GetReticuleBlueprint(reticule)
+	end
+	---@cast reticule PBG
+
+	local distance = World_DistancePointToPoint(from, to)
+	local count = max(1, floor(distance / reticuleDistance))
+
+	local vStep = World_Pos((to.x - from.x) / count, 0.0, (to.z - from.z) / count)
+
+	local ids = {}
+	for i=0,count do
+		local pos
+		if i == 0 then
+			pos = from
+		elseif i == count then
+			pos = to
+		else
+			pos = VAddMult(from, vStep, i)
+		end
+		ids[#ids + 1] = UI_CreateReticule(VOnTerrain(pos), reticuleRadius, reticule)
+	end
+
+	return ids
+end
+
+---Reticules can be found in attrib\UI\reticule. Some may cause crashes.
+---@param pos Position
+---@param radius number
+---@param reticule? string | PBG
+---@param reticuleDistance? number
+---@param reticuleRadius? number
+---@return ReticuleID[]
+function TEUtils.UI_CreateReticuleCircle(pos, radius, reticule, reticuleDistance, reticuleRadius)
+	if not reticule then reticule = 'towing_detach_target_optional_direction' end
+	if not reticuleDistance then reticuleDistance = 1.0 end
+	if not reticuleRadius then reticuleRadius = 0.225 end
+
+	if scartype(reticule) == ST_STRING then
+		---@cast reticule string
+		reticule = BP_GetReticuleBlueprint(reticule)
+	end
+	---@cast reticule PBG
+
+	local circumference = two_pi * radius
+	local count = max(1, floor(circumference / reticuleDistance))
+
+	local ids = {}
+	for angle=0,two_pi,two_pi / count do
+		ids[#ids + 1] = UI_CreateReticule(VTowardsAngle(pos, angle, radius), reticuleRadius, reticule)
+	end
+
+	return ids
+end
+
+---@param squad Squad
+---@param upgrade UpgradePBG
+---@return boolean
+function TEUtils.Squad_HasOrProducingUpgrade(squad, upgrade)
+	if Squad_HasUpgrade(squad, upgrade) then return true end
+	local bpName = BP_GetName(upgrade)
+	if Squad_HasProductionQueue(squad) then
+		for i=0,Squad_GetProductionQueueSize(squad)-1 do
+			if Squad_GetProductionQueueItemType(squad, i) == PITEM_Upgrade and BP_GetName(Squad_GetProductionQueueItem(squad, i)) == bpName then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+---Get the point in the center of the screen that the camera is looking at.
+---@return Position
+function TEUtils.Camera_GetTargetPositionCenter()
+	-- Camera_GetCurrentTargetPos / Camera_GetTargetPos / Camera_GetCurrentPos are weird; not screen-centered like in CoH2
+	local pos = VOnTerrain(Camera_GetTargetPos())
+	local target = VOnTerrain(Camera_GetCurrentTargetPos())
+
+	return VOnTerrain(VTowards(pos, target, World_DistancePointToPoint(pos, target) * 0.5))
+end
+
+---@param player Player
+---@param squadPBG SquadPBG
+---@return boolean
+function TEUtils.VerifyPopulationRequirement(player, squadPBG)
+	return Player_GetMaxPopulation(player, CT_Personnel) - Player_GetCurrentPopulation(player, CT_Personnel) >= BP_GetSquadBlueprintTotalPopulation(BP_GetName(squadPBG), player)
+end
+
+---@param player Player
+---@param cost table<ResourceName, number>
+---@return boolean
+function TEUtils.VerifyCostRequirements(player, cost)
+	for resourceName,amount in pairs(cost) do
+		local resourceType = TEUtils.ResourceTypeFromName(resourceName)
+		if resourceType and Player_GetResource(player, resourceType) < amount then
+			return false
+		end
+	end
+	return true
+end
+
+---@param squad Squad
+---@param cost table<ResourceName, number>
+---@return boolean
+function TEUtils.VerifyCostRequirementsSquad(squad, cost)
+	for resourceName,amount in pairs(cost) do
+		local resourceType = TEUtils.ResourceTypeFromName(resourceName)
+		if resourceType and Squad_GetResource(squad, resourceType) < amount then
+			return false
+		end
+	end
+	return true
+end
+
+---@param resources table<ResourceName, number>
+---@param cost table<ResourceName, number>
+---@return boolean
+function TEUtils.VerifyCostRequirementsAlt(resources, cost)
+	for resourceName,amount in pairs(cost) do
+		if amount > 0.0 and resources[resourceName] < amount then
+			return false
+		end
+	end
+	return true
+end
+
+---@param pos Position
+---@param dist? number
+---@return Position
+function TEUtils.RandomOffset(pos, dist)
+	if dist == nil then dist = 10.0 end
+	return VTowardsAngle(pos, Rand(1, 360)*toRad, dist)
+end
+
+local autobuildSquadSG
+local autobuildSquad
+
+---@param player Player
+---@param pos Position
+---@param blueprint? EntityPBG
+---@param facing? Position
+---@return boolean
+function TEUtils.CanConstructOnPosition(player, pos, blueprint, facing)
+	if not blueprint then blueprint = EBP.AMERICAN.TANK_TRAP_US end
+	if not facing then facing = zeroPos end
+	return Player_CanPlaceStructureOnPosition(player, autobuildSquadSG, blueprint, pos, facing)
+end
+
+---@param player Player
+---@param pos Position
+---@param blueprint EntityPBG
+---@param maxDist number?
+---@param distStep number?
+---@param facing? Position | fun(pos: Position): Position
+---@param extraPosCheck? fun(pos: Position): boolean
+---@return Position?
+---@return Position?
+function TEUtils.FindConstructPosition(player, pos, blueprint, maxDist, distStep, facing, extraPosCheck)
+	if maxDist == nil then maxDist = 5.0+eps end
+	if distStep == nil then distStep = 2.5 end
+	if facing == nil then facing = TEUtils.RandomOffset end
+
+	local distStep2 = min(distStep-eps, 3.5)
+
+	local constructPos = Entity_FindConstructionLocation(player, blueprint, pos, distStep, distStep2)
+	if constructPos then
+		local facingResult
+		if type(facing) == 'function' then
+			facingResult = facing(constructPos)
+		else
+			facingResult = facing--[[@as Position]]
+		end
+		if Player_CanPlaceStructureOnPosition(player, autobuildSquadSG, blueprint, constructPos, facingResult) and (not extraPosCheck or extraPosCheck(constructPos)) then
+			--DText(World_GetPlayerIndex(player).."_"..BP_GetName(blueprint).."_FindConstructPosition", "X", constructPos, 15.0)
+			return constructPos, facingResult
+		end
+		--DText(World_GetPlayerIndex(player).."_"..BP_GetName(blueprint).."_FindConstructPosition_0", "v", constructPos, 15.0)
+	end
+
+	local dist = distStep
+	while dist < maxDist do
+		for angle=0.0,two_pi,distStep/dist do
+			local checkPos = VTowardsAngle(pos, angle, dist)
+			checkPos.y = World_GetHeightAt(checkPos.x, checkPos.z)
+			constructPos = Entity_FindConstructionLocation(player, blueprint, checkPos, distStep, distStep2)
+			if constructPos then
+				local facingResult
+				if type(facing) == 'function' then
+					facingResult = facing(constructPos)
+				else
+					facingResult = facing--[[@as Position]]
+				end
+				if Player_CanPlaceStructureOnPosition(player, autobuildSquadSG, blueprint, constructPos, facingResult) and (not extraPosCheck or extraPosCheck(constructPos)) then
+					--DText(World_GetPlayerIndex(player).."_"..BP_GetName(blueprint).."_FindConstructPosition", "X", constructPos, 15.0)
+					return constructPos, facingResult
+				end
+				--DText(World_GetPlayerIndex(player).."_"..BP_GetName(blueprint).."_FindConstructPosition_"..dist.."_"..angle, "v", constructPos, 15.0)
+			end
+		end
+		dist = dist + distStep
+	end
+
+	return nil, nil
+end
+
+---@param pos Position
+---@param player Player
+---@return boolean
+function TEUtils.IsPosInBaseSector(pos, player)
+	local baseSectorID = World_GetTerritorySectorID(Player_GetStartingPosition(player))
+	if World_GetTerritorySectorID(pos) ~= baseSectorID then return false end
+	local dist = 7.0+eps
+	local radialStep = dist*two_pi / 8.0
+	for angle=0.0,two_pi,radialStep/dist do
+		--DText(World_GetPlayerIndex(player).."_"..BP_GetName(entityPBG).."_FindAutobuildPosition_"..constructPos.x.."_"..constructPos.z.."_"..angle, "c", VTowardsAngle(constructPos, angle, dist), 15.0)
+		if World_GetTerritorySectorID(VTowardsAngle(pos, angle, dist)) ~= baseSectorID then
+			return false
+		end
+	end
+	return true
+end
+
+---@param player Player
+---@param pos Position
+---@param entityPBG EntityPBG
+---@return Position?, Position?
+function TEUtils.FindAutobuildPosition(player, pos, entityPBG)
+	local result, facing = TEUtils.FindConstructPosition(player, pos, entityPBG, 72.0+eps, 4.0, nil, function(constructPos)
+		return TEUtils.IsPosInBaseSector(constructPos, player)
+	end)
+	if not result then print('Error: Failed to find autobuild position for entity '..BP_GetName(entityPBG)..'!') end
+	return result, facing
+end
+
+---@param pos Position
+---@param direction Position
+---@param maxDist number
+---@param checkRadius number
+---@return boolean
+function TEUtils.CheckLOSLine(pos, direction, maxDist, checkRadius)
+	local eg = EGroup_CreateIfNotFound("teutil_checklosline")
+	local distStart = checkRadius
+	local distStep = checkRadius*1.65
+	for dist=distStart,maxDist,distStep do
+		local posAlongLine = VAddMult(pos, direction, dist)
+		World_GetNeutralEntitiesNearPoint(eg, posAlongLine, checkRadius)
+		for i=1,EGroup_CountSpawned(eg) do
+			if TE_BPLOS[BP_GetName(Entity_GetBlueprint(EGroup_GetSpawnedEntityAt(eg, i)))] then
+				return false
+			end
+		end
+	end
+	return true
+end
+
+---@param scmd SquadCommandType
+---@return string
+function TEUtils.SCMDToString(scmd)
+	for i,v in pairs(_G) do
+		if v == scmd then
+			return i
+		end
+	end
+	return ""
+end
+
+function TEUtils_OnAIDifficultyChanged(context)
+	local index = World_GetPlayerIndex(context.player)
+	print("[ai] Difficulty changed :: Player: "..index.." ("..tostring(context.player)..") => "..(context.difficultyLevel + 1))
+	if context.difficultyLevel < 4 then
+		AIDifficulty[index] = context.difficultyLevel + 1
+		AIDifficultyArrived[index] = true
+		-- The AI's cheats wait for it: in a network game it can land after the match has started.
+		if AAI_Manager and AAI_Manager.DifficultyArrived then AAI_Manager.DifficultyArrived(index) end
+	else
+		print("  ...ignored")
+	end
+end
+
+local function TEUtils_Startup()
+	autobuildSquad = Squad_CreateToward(SBP.AMERICAN.ENGINEER_AUTOBUILD_US, World_GetPlayerAt(1), 1, zeroPos, World_Pos(1.0, 0.0, 0.0))
+	autobuildSquadSG = SGroup_CreateIfNotFound("TEUtils autobuildSquad")
+	SGroup_Single(autobuildSquadSG, autobuildSquad)
+end
+
+function TEUtils_OnGameRestore()
+	TEUtils_Startup()
+end
+
+function TEUtils_OnInit()
+	AIDifficulty = TEUtils.PreallocateTable(8, 2)
+	-- Whether the lobby's difficulty has arrived; until it has, AIDifficulty holds the default.
+	AIDifficultyArrived = TEUtils.PreallocateTable(8, false)
+	EventRule_AddEvent(TEUtils_OnAIDifficultyChanged, GE_AIPlayer_DifficultyChanged)
+
+	TEUtils_Startup()
+end
+
+---@param coverType string
+function TEUtils.GetCoverValue(coverType)
+	if coverType == 'tp_defcover' then
+		return 0.5
+	elseif coverType == 'tp_light_cover' then
+		return 1.5
+	elseif coverType == 'tp_heavy_cover' then
+		return 2.5
+	elseif coverType == 'tp_road_light_cover' then
+		return 0.425
+	elseif coverType == 'tp_road_heavy_cover' then
+		return 0.5
+	elseif coverType == 'tp_garrison_cover' then
+		return 0.5
+	elseif coverType == 'tp_trench_cover' then
+		return 0.5
+	elseif coverType == 'tp_water_cover' then
+		return 0.15
+	--elseif coverType == 'tp_smoke_cover' then
+	--	return 0.0
+	--elseif coverType == 'tp_negative_cover' then
+	--	return 0.0
+	end
+	return 0.0
+end

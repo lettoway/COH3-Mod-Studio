@@ -1,0 +1,162 @@
+
+local VerifyCostRequirements = TEUtils.VerifyCostRequirements
+
+---@class AAI_ForwardHQAction : AAI_ConstructActionBase
+---@field activated boolean
+---@field timeout number
+AAI_ForwardHQAction = {
+	__skipsave = true,
+	__index = AAI_ConstructActionBase,
+
+	type = AAI_UnitActionType_ForwardHQ,
+
+	timeout = 120.0,
+}
+setmetatable(AAI_ForwardHQAction, AAI_ForwardHQAction)
+
+---@param pbg EntityPBG
+---@param target? Position|Squad|Entity
+---@param facing? Position
+---@param o? AAI_ForwardHQAction
+---@return AAI_ForwardHQAction
+function AAI_ForwardHQAction:newActive(pbg, target, facing, o)
+	o = AAI_ConstructActionBase:newActive(pbg, target, facing, o) --[[@as AAI_ForwardHQAction]]
+
+	o.activated = false
+	o.timeout = World_GetGameTime() + AAI_ForwardHQAction.timeout
+
+	o.__index = self
+	setmetatable(o, o)
+	return o
+end
+
+---@param squadInfo AAI_SquadInfo
+---@return boolean
+function AAI_ForwardHQAction:ValidateRequirement(squadInfo)
+	local player = Squad_GetPlayerOwner(squadInfo.squad)
+	return VerifyCostRequirements(player, Player_GetAbilityBPCost(player, self.pbg--[[@as AbilityPBG]]))
+		and AAI_ConstructActionBase.ValidateRequirement(self, squadInfo)
+end
+
+---@param squadInfo AAI_SquadInfo
+---@param taskAway? boolean
+---@return boolean
+function AAI_ForwardHQAction:Do(squadInfo, taskAway)
+	if self.target then
+		--print("[ai] Activating forwardhq action "..squadInfo.bpName.." -> "..self.bpName)
+
+		squadInfo:Lock(AAI_LockStatus.UnitAction, taskAway)
+		squadInfo.activeAction = self
+		self.targetID = Entity_GetID(self.target--[[@as Entity]])
+
+		QueuedMovement_ClearForSquadID(squadInfo.squadID)
+		self:Update(squadInfo)
+
+		return AAI_ConstructActionBase.Do(self, squadInfo, taskAway)
+	end
+	return false
+end
+
+---The squad gives the conversion up and is left to its own tasking for Economy_BuilderBackoutFor
+---before another builder job can take it, so the next buy does not send it straight back.
+---`charge` puts a back-out against the building (AAI_C.ConvertBackout); a squad's own fight is
+---not the building's fault.
+---@param squadInfo AAI_SquadInfo
+---@param charge boolean
+---@param why string
+function AAI_ForwardHQAction:BackOut(squadInfo, charge, why)
+	if charge and self.targetID then
+		AAI_C.ConvertBackout(self.targetID, squadInfo, why)
+	end
+	squadInfo.builderFreeAt = World_GetGameTime() + AAI_Personality.Economy_BuilderBackoutFor
+	QueuedMovement_ClearForSquadID(squadInfo.squadID)
+	self:Deactivate(squadInfo, false)
+end
+
+---@param squadInfo AAI_SquadInfo
+function AAI_ForwardHQAction:Update(squadInfo)
+	--print("[ai] Forwardhq action update "..squadInfo.bpName.." -> "..self.bpName)
+	local squad = squadInfo.squad
+	local id = self.targetID
+	if not id or not Entity_IsValid(id) then
+		self:Deactivate(squadInfo, false)
+		return
+	end
+	local entity = Entity_FromID(id)
+	local now = World_GetGameTime()
+
+	local doingAbility = Entity_IsDoingAbility(entity, self.pbg--[[@as AbilityPBG]])
+	if self.activated and not doingAbility then
+		if Entity_IsConvertedBuilding(entity) then
+			self:Deactivate(squadInfo, true)
+		else
+			self:BackOut(squadInfo, true, "cast")
+		end
+		return
+	elseif not self.activated and doingAbility then
+		-- Another squad's cast is converting it.
+		self:Deactivate(squadInfo, true)
+		return
+	end
+
+	-- The engine call adds to the group, so a group kept between calls kept every squad any
+	-- building had held.
+	local squadsHeld = SGroup_CreateIfNotFound("aai_forwardhqaction_squadsheld")
+	SGroup_Clear(squadsHeld)
+	Entity_GetSquadsHeld(entity, squadsHeld)
+	local anotherSquadDoingAction = false
+	local foundOurSquadInHeld
+	for i=1,SGroup_CountSpawned(squadsHeld) do
+		local heldSquad = SGroup_GetSpawnedSquadAt(squadsHeld, i)
+		local heldSquadID = Squad_GetID(heldSquad)
+		if heldSquadID == squadInfo.squadID then
+			foundOurSquadInHeld = true
+			break
+		else
+			local heldSquadInfo = AAI_C.GetSquadInfo(heldSquadID)
+			if heldSquadInfo and heldSquadInfo.activeAction and heldSquadInfo.activeAction.bpName == self.bpName then
+				anotherSquadDoingAction = true
+				break
+			end
+		end
+	end
+
+	if anotherSquadDoingAction then
+		--print("[ai]   -> another squad is doing the action, deactivated")
+		self:Deactivate(squadInfo, false)
+	elseif Entity_IsConvertedBuilding(entity) then
+		--print("[ai]   -> complete!")
+		self:Deactivate(squadInfo, true)
+	elseif Squad_IsInHoldEntity(squad) and Entity_GetID(Squad_GetHoldEntity(squad)) == id then
+		self.inHoldAt = self.inHoldAt or now
+		if now - self.inHoldAt > AAI_Personality.Economy_ConvertHoldTimeout then
+			-- Inside, and the cast never started or never finished: nothing else would end the wait.
+			self:BackOut(squadInfo, true, "hold")
+		elseif foundOurSquadInHeld and not self.activated then
+			--print("[ai]   -> ability triggered")
+			self.activated = true
+			-- Only while this is still the squad's job: a late callback from an action it has left
+			-- would otherwise end whatever the squad is doing now.
+			AbilityMonitor_DoAbility(entity, self.pbg--[[@as AbilityPBG]], entity, nil, false, false, nil,
+				function() if squadInfo.activeAction == self then self:BackOut(squadInfo, true, "cancel") end end,
+				function() if squadInfo.activeAction == self then self:Deactivate(squadInfo, true) end end)
+		end
+	elseif self.activated then
+		--print("[ai]   -> deactivated after being activated")
+		self:Deactivate(squadInfo, false)
+	elseif Squad_IsUnderAttack(squad, 6.0) then
+		self:BackOut(squadInfo, false, "attacked")
+	elseif not Entity_CanLoadSquad(entity, squad, true, true) then
+		-- The engine refuses the squad even with the building empty: it can never get in.
+		AAI_C.ConvertBan(id, squadInfo, "noload")
+		self:BackOut(squadInfo, false, "noload")
+	elseif now > self.timeout then
+		self:BackOut(squadInfo, true, "walk")
+	elseif not QueuedMovement_SquadIDHasWaypoints(squadInfo.squadID) then
+		--print("[ai]   -> moving")
+		QueuedMovement_ClearForSquadID(squadInfo.squadID)
+		QueuedMovement_Move(squad, entity, nil, false, nil, nil, true)
+	--else
+	--	print("[ai]   -> waiting")
+	end
+end

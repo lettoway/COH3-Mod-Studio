@@ -1,0 +1,26 @@
+-- 独立配置与兼容性覆盖层：将个人参数调整与原版 AAI 核心代码分离
+
+if not Player_GetMaxPopulationCap then
+        function Player_GetMaxPopulationCap(player, capType)
+                if Player_GetMaxPopulation then
+                        return Player_GetMaxPopulation(player, capType or CT_Personnel)
+                end
+                return 100
+        end
+end
+
+-- 动态修改 AAI_SetupDefs 中的个人上限与默认值，无需直接改动原版定义表
+if AAI_SetupDefs and AAI_SetupDefs.Settings then
+        for _, def in ipairs(AAI_SetupDefs.Settings) do
+                if def.key == "hc_popcap" then
+                        def.max = 300
+                        def.label = "个人人口上限加成"
+                elseif def.key == "g_custom_popcap" then
+                        def.label = "全局基础人口上限"
+                elseif def.key == "popcap" then
+                        def.label = "AI 额外人口上限"
+                elseif def.key == "vps" and not def.default then
+                        def.default = 500
+                end
+        end
+end

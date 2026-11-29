@@ -1,0 +1,131 @@
+-- Loading a blueprint's art before it is spawned, for a unit whose race is not in the match: nothing of
+-- it was loaded with the lobby. The method is the CCM cheat mod's: Squad_Precache / Entity_Precache into a
+-- resource cache, then wait for GE_SquadPrecached / GE_EntityPrecached. Precaching is per machine and
+-- finishes at a different moment on each, so each machine reports its own through the command stream
+-- (GE_BroadcastMessage), and the callbacks run once every human's machine has reported -- at the same
+-- point of the simulation on all of them. With nobody human in the match the local event is enough.
+
+TE_Precache = {
+	__skipsave = true,
+	cacheName = "te_precache",
+	cacheSize = 256,
+	-- The broadcast message type; AAI's own are 10001 and 10002.
+	messageType = 10101,
+}
+
+-- By id: { ready = boolean, reports = integer, calls = function[] }. Not saved: a load forgets what was
+-- loaded, and the next request precaches again.
+local te_precache_items = {}
+local te_precache_started = false
+
+---@return integer
+local function te_precache_humans()
+	local n = 0
+	for i = 1, World_GetPlayerCount() do
+		local p = World_GetPlayerAt(i)
+		if Player_IsHuman(p) and Player_IsAlive(p) then n = n + 1 end
+	end
+	return n
+end
+
+---@param item table
+local function te_precache_ready(item)
+	item.ready = true
+	local calls = item.calls
+	item.calls = {}
+	for i = 1, #calls do calls[i]() end
+end
+
+---A machine finished loading one: say so through the command stream, or with nobody human to wait for,
+---take it as ready at once.
+---@param ev table
+local function te_precache_loaded(ev)
+	if ev.source ~= TE_Precache.cacheName then return end
+	local item = te_precache_items[ev.id]
+	if not item or item.ready then return end
+	if te_precache_humans() == 0 then
+		te_precache_ready(item)
+	else
+		local me = Game_GetLocalPlayer()
+		Command_PlayerBroadcastMessage(me, me, TE_Precache.messageType, ev.id)
+	end
+end
+
+---@param m table
+local function te_precache_report(m)
+	if m.type ~= TE_Precache.messageType then return end
+	local item = te_precache_items[m.message]
+	if not item or item.ready then return end
+	item.reports = item.reports + 1
+	if item.reports >= te_precache_humans() then te_precache_ready(item) end
+end
+
+---@param ev table
+function TE_Precache_OnSquad(ev) te_precache_loaded(ev) end
+---@param ev table
+function TE_Precache_OnEntity(ev) te_precache_loaded(ev) end
+---@param m table
+function TE_Precache_OnMessage(m) te_precache_report(m) end
+
+local function te_precache_start()
+	if te_precache_started then return end
+	te_precache_started = true
+	ResourceContainer_CreateCache(TE_Precache.cacheName, TE_Precache.cacheSize)
+	-- Named globals: the engine refuses an unnamed function as a rule, and the refusal is a fatal error.
+	Rule_AddGlobalEvent(TE_Precache_OnSquad, GE_SquadPrecached)
+	Rule_AddGlobalEvent(TE_Precache_OnEntity, GE_EntityPrecached)
+	Rule_AddGlobalEvent(TE_Precache_OnMessage, GE_BroadcastMessage)
+end
+
+---@param id string
+---@param request fun(id: string)
+---@param callback fun()
+local function te_precache_request(id, request, callback)
+	te_precache_start()
+	local item = te_precache_items[id]
+	if item and item.ready then
+		callback()
+		return
+	end
+	if not item then
+		item = { ready = false, reports = 0, calls = {} }
+		te_precache_items[id] = item
+		request(id)
+	end
+	item.calls[#item.calls + 1] = callback
+end
+
+---Load a squad blueprint's art, then call `callback`; at once when it is loaded already.
+---@param sbp SquadPBG
+---@param callback fun()
+function TE_Precache.Squad(sbp, callback)
+	te_precache_request("s_" .. BP_GetName(sbp), function(id)
+		Squad_Precache(sbp, 0, Game_GetLocalPlayer(), TE_Precache.cacheName, TE_Precache.cacheName, id)
+	end, callback)
+end
+
+---Load an entity blueprint's art, then call `callback`; at once when it is loaded already.
+---@param ebp EntityPBG
+---@param callback fun()
+function TE_Precache.Entity(ebp, callback)
+	te_precache_request("e_" .. BP_GetName(ebp), function(id)
+		Entity_Precache(ebp, 0, Game_GetLocalPlayer(), TE_Precache.cacheName, TE_Precache.cacheName, id)
+	end, callback)
+end
+
+---Several squad blueprints, then one callback once all of them are loaded.
+---@param sbps SquadPBG[]
+---@param callback fun()
+function TE_Precache.Squads(sbps, callback)
+	local left = #sbps
+	if left == 0 then
+		callback()
+		return
+	end
+	for i = 1, #sbps do
+		TE_Precache.Squad(sbps[i], function()
+			left = left - 1
+			if left == 0 then callback() end
+		end)
+	end
+end

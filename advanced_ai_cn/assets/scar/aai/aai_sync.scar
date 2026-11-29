@@ -1,0 +1,291 @@
+-- Messages from the players' machines to the simulation, handed over in the order each machine sent
+-- them, once each.
+--
+-- A choice made in a menu reaches the match as Command_PlayerBroadcastMessage, which every machine
+-- applies at the same tick from GE_BroadcastMessage. Nothing promises that one sender's messages
+-- arrive in the order they were sent, and a load can hand one over twice, so a choice could be
+-- overwritten by the one it replaced. A channel numbers each machine's messages and gives them to
+-- its handler strictly in that order: one that arrives early waits for those before it, and one
+-- already given is dropped. The number travels inside the message, so every machine reads the same
+-- numbers from the command stream and delivers alike.
+--
+-- Use: register a channel at file load with the broadcast type it owns and its handler,
+-- `AAI_Sync.Channel(name, type, fn(sender, body))`; open it while it should listen and close it
+-- after; send from machine-local code (a UI click) with `AAI_Sync.Send(name, body)`. A screen that
+-- shows its own clicks before they land asks `AAI_Sync.Settled(name)` when to stop.
+
+local floor = math.floor
+local max = math.max
+local sformat = string.format
+local sfind = string.find
+local ssub = string.sub
+
+---@class AAI_SyncChannel
+---@field name string
+---@field type integer the GE_BroadcastMessage type the channel owns
+---@field handler fun(sender: integer, body: string)
+
+---@class AAI_SyncChannelState
+---@field open boolean
+---@field next table<integer, integer> the number each sender's next message carries, by player index
+---@field held table<integer, table<integer, string>> messages that arrived ahead of their turn, by sender, then number
+---@field top table<integer, integer> the highest number held for a sender
+---@field waited table<integer, integer> AAI_Sync_Tick calls a sender's gap has been waited out
+
+AAI_Sync = {
+	__skipsave = true,
+	-- A fault guard, not a rule: the command stream loses nothing, so a gap that outlasts this many
+	-- AAI_Sync_Tick calls is a fault, and the messages after it are handed over without the missing ones.
+	GapTicks = 16,
+	TickInterval = 0.125,
+}
+
+---@type table<string, AAI_SyncChannelState>
+AAI_SyncState = {}
+
+Core_RegisterModule("AAI_Sync")
+
+---@type AAI_SyncChannel[]
+local channels = {}
+---@type table<integer, AAI_SyncChannel>
+local byType = {}
+-- The number this machine last sent on each channel. Machine-local and never saved: it only travels
+-- inside a message, and after a load sending resumes from what the saved state says was delivered.
+---@type table<string, integer>
+local lastSent = {}
+
+---@param name string
+---@return AAI_SyncChannelState
+local function state(name)
+	local st = AAI_SyncState[name]
+	if not st then
+		st = { open = false, next = {}, held = {}, top = {}, waited = {} }
+		AAI_SyncState[name] = st
+	end
+	return st
+end
+
+---@return boolean
+local function anyOpen()
+	for i = 1, #channels do
+		local st = AAI_SyncState[channels[i].name]
+		if st and st.open then return true end
+	end
+	return false
+end
+
+---@return boolean
+local function anyHeld()
+	for i = 1, #channels do
+		local st = AAI_SyncState[channels[i].name]
+		if st and st.open then
+			for p = 1, World_GetPlayerCount() do
+				if st.held[p] then return true end
+			end
+		end
+	end
+	return false
+end
+
+-- The rule itself says whether the channels listen: a load brings it back with the save while the
+-- file starts over, and adding it twice is a fatal error.
+local function listen()
+	if not Rule_Exists(AAI_Sync_OnMessage) then Rule_AddGlobalEvent(AAI_Sync_OnMessage, GE_BroadcastMessage) end
+end
+
+local function stopListening()
+	if Rule_Exists(AAI_Sync_OnMessage) then Rule_RemoveGlobalEvent(AAI_Sync_OnMessage) end
+end
+
+local function watchGaps()
+	if anyHeld() then
+		if not Rule_Exists(AAI_Sync_Tick) then Rule_AddInterval(AAI_Sync_Tick, AAI_Sync.TickInterval) end
+	elseif Rule_Exists(AAI_Sync_Tick) then
+		Rule_Remove(AAI_Sync_Tick)
+	end
+end
+
+---Registers a channel: the broadcast type it owns and what receives its messages, sender first.
+---Called at file load, so a load registers it again before anything is restored.
+---@param name string
+---@param messageType integer
+---@param handler fun(sender: integer, body: string)
+function AAI_Sync.Channel(name, messageType, handler)
+	local ch = byType[messageType]
+	if ch and ch.name ~= name then
+		error(sformat('AAI_Sync: message type %d is already channel %s', messageType, ch.name))
+	end
+	if not ch then
+		ch = { name = name, type = messageType, handler = handler }
+		channels[#channels + 1] = ch
+		byType[messageType] = ch
+	else
+		ch.handler = handler
+	end
+end
+
+---Starts delivering the channel's messages. Safe to repeat.
+---@param name string
+function AAI_Sync.Open(name)
+	state(name).open = true
+	listen()
+end
+
+---Stops delivering the channel's messages, and drops any still waiting on a gap.
+---@param name string
+function AAI_Sync.Close(name)
+	local st = state(name)
+	st.open = false
+	st.held, st.top, st.waited = {}, {}, {}
+	if not anyOpen() then stopListening() end
+	watchGaps()
+end
+
+---@param name string
+---@return boolean
+function AAI_Sync.IsOpen(name)
+	local st = AAI_SyncState[name]
+	return st ~= nil and st.open
+end
+
+---The number the sender's next message on the channel carries.
+---@param name string
+---@param sender integer player index
+---@return integer
+function AAI_Sync.Expected(name, sender)
+	local st = AAI_SyncState[name]
+	return st and st.next[sender] or 1
+end
+
+---A message as it travels: its number, then the body.
+---@param seq integer
+---@param body string
+---@return string
+function AAI_Sync.Wrap(seq, body)
+	return sformat('%d:%s', seq, body)
+end
+
+---Sends a body on the channel as the local player, numbered after everything this machine sent on it
+---before. Nothing is sent while the channel is closed, which would only leave a gap in the numbers.
+---Machine-local: called from a click or a menu, never from the simulation.
+---@param name string
+---@param body string
+---@return integer? seq the number it carries, nil when nothing was sent
+function AAI_Sync.Send(name, body)
+	local ch
+	for i = 1, #channels do
+		if channels[i].name == name then ch = channels[i] break end
+	end
+	if not ch then error('AAI_Sync: no channel '..tostring(name)) end
+	if not AAI_Sync.IsOpen(name) then return nil end
+	local me = Game_GetLocalPlayer()
+	local seq = max(lastSent[name] or 0, AAI_Sync.Expected(name, World_GetPlayerIndex(me)) - 1) + 1
+	lastSent[name] = seq
+	Command_PlayerBroadcastMessage(me, me, ch.type, AAI_Sync.Wrap(seq, body))
+	return seq
+end
+
+---True once everything this machine sent on the channel has been handed over (or given up on).
+---@param name string
+---@return boolean
+function AAI_Sync.Settled(name)
+	return (lastSent[name] or 0) < AAI_Sync.Expected(name, World_GetPlayerIndex(Game_GetLocalPlayer()))
+end
+
+---Hands over a sender's messages from `seq` on for as long as they are here in order.
+---@param ch AAI_SyncChannel
+---@param st AAI_SyncChannelState
+---@param sender integer
+---@param seq integer
+---@param body string
+local function deliver(ch, st, sender, seq, body)
+	while true do
+		st.next[sender] = seq + 1
+		ch.handler(sender, body)
+		if not st.open then return end
+		local held = st.held[sender]
+		local nextBody = held and held[seq + 1]
+		if not nextBody then break end
+		held[seq + 1] = nil
+		seq = seq + 1
+		body = nextBody
+	end
+	local held = st.held[sender]
+	if held and (st.top[sender] or 0) < st.next[sender] then
+		st.held[sender], st.top[sender], st.waited[sender] = nil, nil, nil
+	elseif held then
+		st.waited[sender] = 0
+	end
+end
+
+---@param m GlobalMessage
+function AAI_Sync_OnMessage(m)
+	local ch = byType[m.type]
+	if not ch then return end
+	local st = AAI_SyncState[ch.name]
+	if not st or not st.open then return end
+	local sender = World_GetPlayerIndex(m.player)
+	local message = m.message or ''
+	local colon = sfind(message, ':', 1, true)
+	local seq = colon and tonumber(ssub(message, 1, colon - 1))
+	if not seq or seq < 1 or seq ~= floor(seq) then return end
+	seq = floor(seq)
+	local body = ssub(message, colon + 1)
+	local expected = st.next[sender] or 1
+	if seq < expected then return end
+	if seq > expected then
+		local held = st.held[sender]
+		if not held then
+			held = {}
+			st.held[sender] = held
+			st.waited[sender] = 0
+		end
+		held[seq] = body
+		if seq > (st.top[sender] or 0) then st.top[sender] = seq end
+		watchGaps()
+		return
+	end
+	deliver(ch, st, sender, seq, body)
+	watchGaps()
+end
+
+---The fault guard: a gap waited out for AAI_Sync.GapTicks calls is skipped, and what came after it
+---is handed over in order.
+function AAI_Sync_Tick()
+	for i = 1, #channels do
+		local ch = channels[i]
+		local st = AAI_SyncState[ch.name]
+		if st and st.open then
+			for p = 1, World_GetPlayerCount() do
+				local held = st.held[p]
+				if held then
+					local waited = (st.waited[p] or 0) + 1
+					st.waited[p] = waited
+					if waited >= AAI_Sync.GapTicks then
+						local from = st.next[p] or 1
+						local first
+						for s = from, st.top[p] or from do
+							if held[s] then first = s break end
+						end
+						if first then
+							print(sformat('[sync] %s: player %d messages %d..%d never arrived; going on without them',
+								ch.name, p, from, first - 1))
+							local body = held[first]
+							held[first] = nil
+							deliver(ch, st, p, first, body)
+						else
+							st.held[p], st.top[p], st.waited[p] = nil, nil, nil
+						end
+					end
+				end
+				if not st.open then break end
+			end
+		end
+	end
+	watchGaps()
+end
+
+function AAI_Sync_OnGameRestore()
+	if anyOpen() then listen() end
+	watchGaps()
+end

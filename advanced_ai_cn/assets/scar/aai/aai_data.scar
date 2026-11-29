@@ -1,0 +1,1717 @@
+
+local eps = 0.001
+
+local floor = math.floor
+local ceil = math.ceil
+local max = math.max
+local min = math.min
+local sqrt = math.sqrt
+local tremove = table.remove
+local sformat = string.format
+
+local TeamIndex = TEUtils.TeamIndex
+local IsSquadPlane = TEUtils.IsSquadPlane
+local IsSquadStatic = TEUtils.IsSquadStatic
+local IsSquadVehicle = TEUtils.IsSquadVehicle
+local Index = TEUtils.Index
+
+Core_RegisterModule("AAI_D")
+
+AAI_D = {
+	__skipsave = true,
+}
+
+---@class AAI_GridIndex: integer
+---@class AAI_GridCoord: integer
+
+local data_cur
+local data_old
+local sbpCount_cur
+local sbpCount_old
+local ebpCount_cur
+local ebpCount_old
+local totalWeights_cur
+local totalWeights_old
+local squadWeights_cur
+local squadWeights_old
+local entityWeights_cur
+local entityWeights_old
+local atFloor_cur
+local atFloor_old
+local hardAT_cur
+local hardAT_old
+
+local interactableWidth,     interactableHeight     = World_GetWidth(), World_GetLength()
+local interactableHalfWidth, interactableHalfHeight = interactableWidth * 0.5, interactableHeight * 0.5
+
+---Get team index from grid inex
+---@param gridIndex AAI_GridIndex
+---@return integer
+function AAI_D.TeamFromGridIndex(gridIndex)
+	return 2 - gridIndex % 2
+end
+
+---Get coordinates and team index from grid index
+---@param gridIndex AAI_GridIndex | integer
+---@return AAI_GridCoord
+---@return AAI_GridCoord
+---@return integer
+function AAI_D.GridIndexToXYTeam(gridIndex)
+	local gridIndex_zero = gridIndex - 1
+	local Y_zero = floor(gridIndex_zero / (AAI_D_Dimensions.X * 2))
+	local xCoord = floor((gridIndex_zero - Y_zero * AAI_D_Dimensions.X * 2) * 0.5) + 1
+	local yCoord = Y_zero + 1
+	---@cast xCoord AAI_GridCoord
+	---@cast yCoord AAI_GridCoord
+	return xCoord, yCoord, 2 - gridIndex % 2
+end
+local aai_d_gridIndexToXYTeam = AAI_D.GridIndexToXYTeam
+
+---Get grid coordinates from position
+---@param pos Position
+---@return AAI_GridCoord
+---@return AAI_GridCoord
+function AAI_D.GetXY(pos)
+	local xCoord = max(1, min(AAI_D_Dimensions.X, floor((pos.x+interactableHalfWidth )*AAI_D_Dimensions.CellXDiv) + 1))
+	local yCoord = max(1, min(AAI_D_Dimensions.Y, floor((pos.z+interactableHalfHeight)*AAI_D_Dimensions.CellYDiv) + 1))
+	---@cast xCoord AAI_GridCoord
+	---@cast yCoord AAI_GridCoord
+	return xCoord, yCoord
+end
+local aai_d_getXY = AAI_D.GetXY
+
+---Get x and y coordinates of a center of a grid cell
+---@return number
+---@return number
+function AAI_D.GetPosFromXY(x, y)
+	return
+		x*AAI_D_Dimensions.CellX-interactableHalfWidth -AAI_D_Dimensions.CellX*0.5,
+		y*AAI_D_Dimensions.CellY-interactableHalfHeight-AAI_D_Dimensions.CellY*0.5
+end
+local aai_d_getPosFromXY = AAI_D.GetPosFromXY
+
+---@param pos Position
+---@param teamIndex integer
+---@return AAI_GridIndex
+function AAI_D.GetGridIndexFromPos(pos, teamIndex)
+	local x_zero = max(0, min(AAI_D_Dimensions.X - 1, floor((pos.x+interactableHalfWidth )*AAI_D_Dimensions.CellXDiv)))
+	local y_zero = max(0, min(AAI_D_Dimensions.Y - 1, floor((pos.z+interactableHalfHeight)*AAI_D_Dimensions.CellYDiv)))
+	local result = AAI_D_Dimensions.X * 2 * y_zero + x_zero * 2 + teamIndex
+	---@cast result AAI_GridIndex
+	return result
+end
+
+---@param x AAI_GridCoord | integer
+---@param y AAI_GridCoord | integer
+---@param teamIndex integer
+---@return AAI_GridIndex
+function AAI_D.GetGridIndex(x, y, teamIndex)
+	local result = AAI_D_Dimensions.X * 2 * (y - 1) + (x - 1) * 2 + teamIndex
+	---@cast result AAI_GridIndex
+	return result
+end
+local aai_d_getGridIndex = AAI_D.GetGridIndex
+
+---From current grid index, get enemy team grid index
+---@param gridIndex AAI_GridIndex
+---@return AAI_GridIndex
+function AAI_D.GetEnemyTeamGridIndex(gridIndex)
+	local result = gridIndex - 1 + gridIndex % 2 * 2
+	---@cast result AAI_GridIndex
+	return result
+end
+local aai_d_getEnemyTeamGridIndex = AAI_D.GetEnemyTeamGridIndex
+
+function AAI_D.GetWeightDataGridIndex(gridIndex, weightType)
+	return 1 + (gridIndex - 1) * AAI_D_WeightType.Count + weightType
+end
+local aai_d_getWeightDataGridIndex = AAI_D.GetWeightDataGridIndex
+
+---Share of a remembered weight that still counts at this age.
+---@param age number seconds since the cell was last refreshed
+---@param weightType AAI_D_WeightType
+---@param exact number seconds of exact knowledge before the falloff starts
+---@return number 0..1
+local function aai_d_beliefFalloff(age, weightType, exact)
+	if age <= exact then return 1.0 end
+	local span = AAI_D_Settings.POI_BeliefFalloff[weightType]
+	if not span or span <= 0.0 then return 0.0 end
+	local f = 1.0 - (age - exact) / span
+	return f > 0.0 and f or 0.0
+end
+
+---What the AI still believes is at a cell, decayed from when it was last seen there.
+---@param gridIndex integer
+---@param weightType AAI_D_WeightType
+---@param exact? number defaults to the mobile window; pass the deployed one for a sync weapon
+---@return number
+function AAI_D.BeliefAt(gridIndex, weightType, exact)
+	local i = aai_d_getWeightDataGridIndex(gridIndex, weightType)
+	local v = AAI_D_Var.Belief[i]
+	if not v or v <= 0.0 then return 0.0 end
+	return v * aai_d_beliefFalloff(World_GetGameTime() - AAI_D_Var.BeliefSeen[i], weightType,
+		exact or AAI_D_Settings.POI_ExactWindow)
+end
+
+---@param playerIndex integer
+---@param pbgList (EntityPBG|SquadPBG)[]
+---@return integer
+function AAI_D.CalcPBGCount(playerIndex, pbgList)
+	local result = 0
+	local ebpCounts = ebpCount_cur[playerIndex]
+	local sbpCounts = sbpCount_cur[playerIndex]
+	for i=1,#pbgList do
+		local bp = pbgList[i]
+		local bpName = BP_GetName(bp)
+		if BP_GetType(bp) == PBGTYPE_Squad then
+			result = result + (sbpCounts[bpName] or 0)
+		else
+			result = result + (ebpCounts[bpName] or 0)
+		end
+	end
+	return result
+end
+
+function AAI_D.ResetUpdateStep()
+	AAI_D_Var.SplitUpdateStep = 0
+	AAI_D_Var.UpdateInitStage = 0
+end
+
+---Set new AI data grid AAI_D_Dimensions
+---@param x number
+---@param y number
+---@param auto? boolean
+function AAI_D.SetDimensions(x, y, auto)
+	if auto == nil then auto = AAI_D_Settings.AutoDimensionsEnable end
+	if auto then
+		AAI_D_Dimensions.X = ceil(interactableWidth/x)
+		AAI_D_Dimensions.Y = ceil(interactableHeight/y)
+	else
+		AAI_D_Dimensions.X = x
+		AAI_D_Dimensions.Y = y
+	end
+	AAI_D_Dimensions.CellX = interactableWidth/AAI_D_Dimensions.X
+	AAI_D_Dimensions.CellXDiv = 1/AAI_D_Dimensions.CellX
+	AAI_D_Dimensions.CellY = interactableHeight/AAI_D_Dimensions.Y
+	AAI_D_Dimensions.CellYDiv = 1/AAI_D_Dimensions.CellY
+	AAI_D_Dimensions.TotalCells = AAI_D_Dimensions.X * AAI_D_Dimensions.Y * 2
+	AAI_D_Dimensions.Radius = sqrt(AAI_D_Dimensions.CellX^2 + AAI_D_Dimensions.CellY^2)
+	--print(sformat("AI D Dimensions: %d:%d (Total: %d)", aai_d_dimensions.X, aai_d_dimensions.Y, aai_d_dimensions.TotalCells))
+end
+
+local function AAI_D_ResetupData()
+	for i=1,World_GetPlayerCount() do
+		AAI_D_Var.TotalWeights1[i] = {}
+		AAI_D_Var.TotalWeights2[i] = {}
+		for t=1,AAI_D_WeightType.Count do
+			AAI_D_Var.TotalWeights1[i][t] = 0.0
+			AAI_D_Var.TotalWeights2[i][t] = 0.0
+		end
+		AAI_D_Var.ATFloor1[i] = 0.0
+		AAI_D_Var.ATFloor2[i] = 0.0
+		AAI_D_Var.HardAT1[i] = 0.0
+		AAI_D_Var.HardAT2[i] = 0.0
+	end
+	for i=1,AAI_D_Dimensions.TotalCells*AAI_D_WeightType.Count,AAI_D_WeightType.Count do
+		for j=i,i+AAI_D_WeightType.Count do
+			AAI_D_Var.Data1[j] = 0.0
+			AAI_D_Var.Data2[j] = 0.0
+		end
+	end
+	for i=1,AAI_D_Dimensions.TotalCells do
+		AAI_D_Var.DataHistory[i] = 0.0
+		AAI_D_Var.DataATHistory[i] = 0.0
+		AAI_D_Var.AveragePosCache[i] = nil
+		AAI_D_Var.AveragePosCacheUpdateTime[i] = 0.0
+	end
+end
+
+---The squad's own team weapon entity, if it has one. Relic's SyncWeapon_GetFromSGroup recurses
+---through a local that is not yet in scope when the squad holds others, a fatal error on a towing
+---team weapon; this reads the squad's entities in the same order and never recurses.
+---@param squad Squad
+---@return Entity?
+function AAI_D_SyncWeaponEntity(squad)
+	for n = 0, Squad_Count(squad) - 1 do
+		local e = Squad_EntityAt(squad, n)
+		if Entity_IsSyncWeapon(e) == true then return e end
+	end
+	return nil
+end
+
+---A sync weapon that is not moving has to unpack before it can leave, which is worth the
+---extra seconds of memory. Only team weapons are asked, so the sgroup work stays rare.
+---@param squad Squad
+---@return boolean
+local function aai_d_squadDeployed(squad)
+	-- The type is spelt "teamweapon" in the squad data; asked as "team_weapon" this was false for
+	-- every squad, so no own gun was ever a deployed position and every gun counted as line.
+	if not Squad_IsOfType(squad, "teamweapon") then return false end
+	local syncWeapon = AAI_D_SyncWeaponEntity(squad)
+	if not syncWeapon then return false end
+	return not Entity_IsMoving(syncWeapon)
+end
+
+---@param x AAI_GridCoord
+---@param y AAI_GridCoord
+---@param teamIndex integer
+---@param weights table<AAI_D_WeightType, number>
+---@param weightMultiplier? number
+local function AAI_D_UpdateGridTData(x, y, teamIndex, weights, weightMultiplier)
+	if not weightMultiplier then weightMultiplier = 1.0 end
+
+	local gridIndex = aai_d_getGridIndex(x, y, teamIndex)
+
+	-- Remembered for the belief fold. Stamped so a cell many units write to is listed once.
+	local stampId = AAI_D_Var.BeliefStampId
+	if AAI_D_Var.BeliefStamp[gridIndex] ~= stampId then
+		AAI_D_Var.BeliefStamp[gridIndex] = stampId
+		local n = AAI_D_Var.BeliefTouchedCount + 1
+		AAI_D_Var.BeliefTouchedCount = n
+		AAI_D_Var.BeliefTouched[n] = gridIndex
+	end
+
+	for t=1,AAI_D_WeightType.Count do
+		local i = aai_d_getWeightDataGridIndex(gridIndex, t)
+		data_old[i] = data_old[i] + weights[t] * weightMultiplier
+	end
+
+	AAI_D_Var.DataHistory[gridIndex] = AAI_D_Var.DataHistory[gridIndex] + weights[AAI_D_WeightType.Base] * weightMultiplier
+	AAI_D_Var.DataATHistory[gridIndex] = AAI_D_Var.DataATHistory[gridIndex] + AAI_Snare.ATOf(weights) * weightMultiplier
+end
+
+---How long this player goes on treating a lost sighting as sight, as a multiplier on the
+---tuned linger: the fog-of-war insight option at the player's difficulty.
+---@param player Player
+---@return number
+function AAI_D.FogLinger(player)
+	return AAI_Personality.SightFogMult * AAI_FogInsightValue(
+		AAI_C.GetDifficulty(World_GetPlayerIndex(player)),
+		AAI_Personality.Sight_LingerBase, AAI_Personality.Sight_LingerTop)
+end
+
+---@param player Player
+---@param squad Squad
+---@param all? boolean
+---@return boolean
+function AAI_D.CanSeeSquad(player, squad, all)
+	if all == nil then all = false end
+	if Player_CanSeeSquad(player, squad, all) then return true end
+	local spottedTime = AAI_SpottedTime_Squad[Squad_GetID(squad)]
+	return spottedTime and (IsSquadStatic(squad) and spottedTime > eps
+		or World_GetGameTime() - spottedTime
+			< AAI_Personality.SightDurationLinger * AAI_D.FogLinger(player))
+end
+
+---Get closest squad or entity, optimized for big radius searches where many squads may be present
+---@param player Player
+---@param pos Position
+---@param radius number
+---@param ownerType? OwnerType
+---@param step? number
+---@param start? number
+---@return Squad|Entity|nil
+function AAI_D.GetClosestApprox(player, pos, radius, ownerType, step, start)
+	if ownerType == nil then ownerType = OT_Enemy end
+	if not step then step = 15.0 end
+	if not start then start = 0.0 end
+	local searchSG = SGroup_CreateIfNotFound("tmp")
+	local searchEG = EGroup_CreateIfNotFound("tmp")
+	for searchRadius = start, radius+eps, step do
+		World_GetSquadsNearPoint(player, searchSG, pos, searchRadius, ownerType)
+		for i=1,SGroup_CountSpawned(searchSG) do
+			local enemySquad = SGroup_GetSpawnedSquadAt(searchSG, i)
+			local enemySquadID = Squad_GetID(enemySquad)
+			local weights = AAI_D_Var.SquadWeightsCur[enemySquadID]
+			if weights and weights[AAI_D_WeightType.Base] > eps then
+				return enemySquad
+			end
+		end
+		World_GetEntitiesNearPoint(player, searchEG, pos, searchRadius, ownerType)
+		for i=1,EGroup_CountSpawned(searchEG) do
+			local enemyEntity = EGroup_GetSpawnedEntityAt(searchEG, i)
+			local enemyEntityID = Entity_GetID(enemyEntity)
+			local weights = AAI_D_Var.EntityWeightsCur[enemyEntityID]
+			if weights and weights[AAI_D_WeightType.Base] > eps then
+				return enemyEntity
+			end
+		end
+	end
+end
+
+---@param player Player
+---@param squad Squad
+---@return number
+function AAI_D.VisibilityMult(player, squad)
+	if AAI_D.CanSeeSquad(player, squad, false) then return 1.0 end
+	local spottedTime = AAI_SpottedTime_Squad[Squad_GetID(squad)]
+	if not spottedTime then return 0.0 end
+	local fog = AAI_D.FogLinger(player)
+	if fog <= eps then return 0.0 end
+	return max(0.0, min(1.0, 1.0 - (World_GetGameTime() - spottedTime
+		- AAI_Personality.SightDurationLinger * fog)
+		/ (AAI_Personality.SightDurationExtraLinger * fog)))
+end
+
+---@param player Player
+---@param entity Entity
+---@return boolean
+function AAI_D.CanSeeEntity(player, entity)
+	if Player_CanSeeEntity(player, entity) then return true end
+	local entityID = Entity_GetID(entity)
+	local spottedTime = AAI_SpottedTime_Entity[entityID]
+	return spottedTime and spottedTime > eps
+end
+
+---One barrage of a team's in AAI_D_Var.RecentBarrages, kept BarragePos_RecentFade past its end.
+---@class AAI_D_RecentBarrage
+---@field [1] number when its area stops falling
+---@field [2] number its radius
+---@field caster any the casting squad's id, or "p" and the player's index for a player's ability
+---@field p integer? the caster's player index: its enemies are what stood under it
+---@field v0 number what of the enemy stood inside it at the cast (AAI_D.BarrageStanding)
+---@field left number? what still stood there once it stopped, as a share of v0; nil until then
+
+---What of the enemy stands inside a barrage's area: each squad's health share, summed.
+---@param player Player
+---@param x number
+---@param z number
+---@param radius number
+---@return number
+function AAI_D.BarrageStanding(player, x, z, radius)
+	local sg = SGroup_CreateIfNotFound("aai_d_barragestanding")
+	World_GetSquadsNearPoint(player, sg, World_Pos(x, 0.0, z), radius, OT_Enemy)
+	AAI_C.FilterNearbySquads(sg)
+	local v = 0.0
+	for i=1,SGroup_CountSpawned(sg) do
+		v = v + Squad_GetHealthPercentage(SGroup_GetSpawnedSquadAt(sg, i), true)
+	end
+	return v
+end
+
+local registerCaster, registerTime, registerFound = nil, 0.0, nil
+---@param entry AAI_D_RecentBarrage
+local function registerSame(entry, _, _, distSq)
+	if entry.caster == registerCaster and entry[1] >= registerTime and distSq <= 9.0 then
+		registerFound = entry
+		return true
+	end
+end
+
+---A cast the engine reports twice is one barrage: a live one of the same caster's on the same spot only runs longer.
+---@param teamIndex integer
+---@param pos Position
+---@param radius number
+---@param stopTime number
+---@param caster any the casting squad's id, or "p" and the player's index
+---@param player Player? the caster's player
+function AAI_D.RegisterBarragePos(teamIndex, pos, radius, stopTime, caster, player)
+	local grid = AAI_D_Var.RecentBarrages[teamIndex]
+	registerCaster, registerTime, registerFound = caster, World_GetGameTime(), nil
+	if caster ~= nil then grid:Query_ForEach(registerSame, pos, 3.0) end
+	local same = registerFound
+	registerCaster, registerFound = nil, nil
+	if same then
+		same[1] = max(same[1], stopTime)
+		same[2] = max(same[2], radius)
+		return
+	end
+	grid:Insert(pos.x, pos.z, {stopTime, radius, caster = caster, p = player and World_GetPlayerIndex(player),
+		v0 = player and AAI_D.BarrageStanding(player, pos.x, pos.z, radius) or 0.0} --[[@as AAI_D_RecentBarrage]])
+end
+
+local spentTime, spentSum, spentNear, spentFade = 0.0, 0.0, 1.0, 1.0
+local spentAt = { x = 0.0, z = 0.0 }
+---@param entry AAI_D_RecentBarrage
+local function spentEntry(entry, _, _, distSq)
+	local over = 1.0
+	local r = entry[2]
+	if distSq > r * r then
+		over = 1.0 - (sqrt(distSq) - r) / spentNear
+		if over <= 0.0 then return end
+	end
+	local stop = entry[1]
+	if spentTime <= stop then
+		spentSum = spentSum + over
+	else
+		local age = 1.0 - (spentTime - stop) / spentFade
+		if age > 0.0 then
+			spentSum = spentSum + over * age * (1.0 - (entry.left or 0.0))
+		end
+	end
+end
+
+---How much of a spot the team's own barrages lately have already dealt with, in barrages: one over it counts in full
+---while it falls, fading out over BarragePos_NearbyRadius past its edge; once it stops, it counts for the share of
+---what stood under it that it took, fading to nothing over BarragePos_RecentFade.
+---@param teamIndex integer
+---@param x number
+---@param z number
+---@param time number
+---@return number
+function AAI_D.BarrageSpent(teamIndex, x, z, time)
+	local grid = AAI_D_Var.RecentBarrages[teamIndex]
+	if grid.totalCount == 0 then return 0.0 end
+	spentTime, spentSum = time, 0.0
+	spentNear = max(eps, AAI_Personality.BarragePos_NearbyRadius)
+	spentFade = max(eps, AAI_Personality.BarragePos_RecentFade)
+	spentAt.x, spentAt.z = x, z
+	grid:Query_ForEach(spentEntry, spentAt, AAI_Personality.BarragePos_NearbyBarragesSearchRadius)
+	return spentSum
+end
+
+---What still stands under a barrage that has stopped, as a share of what stood there at its cast.
+---@param entry AAI_D_RecentBarrage
+---@param x number
+---@param z number
+---@return number
+function AAI_D.BarrageLeft(entry, x, z)
+	if not entry.p then return 0.0 end
+	local v = AAI_D.BarrageStanding(World_GetPlayerAt(entry.p), x, z, entry[2])
+	if entry.v0 > eps then return min(1.0, v / entry.v0) end
+	return v > eps and 1.0 or 0.0
+end
+
+local ageTime, ageFade = 0.0, 0.0
+---@type SpatialGrid?
+local ageGrid = nil
+---@param entry AAI_D_RecentBarrage
+local function ageEntry(entry, x, z)
+	if entry[1] + ageFade < ageTime then
+		(ageGrid --[[@as SpatialGrid]]):Remove(entry)
+	elseif entry[1] < ageTime and entry.left == nil then
+		entry.left = AAI_D.BarrageLeft(entry, x, z)
+	end
+end
+
+---Drops the barrages BarragePos_RecentFade past their end, and reads what each left standing the first time it is
+---seen stopped.
+---@param time number
+function AAI_D.AgeRecentBarrages(time)
+	ageTime, ageFade = time, AAI_Personality.BarragePos_RecentFade
+	for teamIndex=1,2 do
+		ageGrid = AAI_D_Var.RecentBarrages[teamIndex]
+		ageGrid:ForEach(ageEntry)
+	end
+	ageGrid = nil
+end
+
+---Get grid cell average unit or entity position with basic caching
+---@param gridIndex AAI_GridIndex
+---@return Position
+function AAI_D.GetAveragePos(gridIndex)
+	local time = World_GetGameTime()
+	if AAI_D_Var.AveragePosCache[gridIndex] and AAI_D_Var.AveragePosCacheUpdateTime[gridIndex] - time < 0.3 then
+		return AAI_D_Var.AveragePosCache[gridIndex]
+	end
+
+	local averagePos = World_Pos(0.0, 0.0, 0.0)
+
+	local x, y, teamIndex = aai_d_gridIndexToXYTeam(gridIndex)
+	local xPos, yPos = aai_d_getPosFromXY(x, y)
+
+	local searchPos = World_Pos(xPos, 0.0, yPos)
+	local searchRadius = AAI_D_Dimensions.Radius
+
+	local sg = SGroup_CreateIfNotFound("aai_d_avgpos")
+	SGroup_Clear(sg)
+	World_GetSquadsNearPoint(AAI_FirstPlayers[teamIndex], sg, searchPos, searchRadius, OT_Ally)
+
+	local count = SGroup_CountSpawned(sg)
+	if count > 0 then
+		local countDiv = 1.0/count
+		for i=1,count do
+			local squad = SGroup_GetSpawnedSquadAt(sg, i)
+			local pos = Squad_GetPosition(squad)
+			averagePos.x = averagePos.x + pos.x
+			averagePos.z = averagePos.z + pos.z
+		end
+		averagePos.x = averagePos.x*countDiv
+		averagePos.z = averagePos.z*countDiv
+		averagePos.y = World_GetHeightAt(averagePos.x, averagePos.z)
+	else
+		local eg = EGroup_CreateIfNotFound("eg_avgpos")
+		EGroup_Clear(eg)
+		World_GetEntitiesNearPoint(AAI_FirstPlayers[teamIndex], eg, searchPos, searchRadius, OT_Ally)
+		count = EGroup_CountSpawned(eg)
+		if count > 0 then
+			local countDiv = 1.0/count
+			averagePos.x = 0.0
+			averagePos.z = 0.0
+			for i=1,count do
+				local entity = EGroup_GetSpawnedEntityAt(eg, i)
+				local pos = Entity_GetPosition(entity)
+				averagePos.x = averagePos.x + pos.x
+				averagePos.z = averagePos.z + pos.z
+			end
+			averagePos.x = averagePos.x*countDiv
+			averagePos.z = averagePos.z*countDiv
+		else
+			averagePos = searchPos
+		end
+	end
+	averagePos.y = World_GetHeightAt(averagePos.x, averagePos.z)
+	AAI_D_Var.AveragePosCache[gridIndex] = averagePos
+	AAI_D_Var.AveragePosCacheUpdateTime[gridIndex] = time
+	return averagePos
+end
+
+---A declared weight: a number; a table {base, pbg, isPlayerUpgrade, add, ...} adding each `add` whose
+---upgrade is had (the player's when isPlayerUpgrade, else the squad's own or in production); or a
+---function of the squad, for a condition neither can say.
+---@param squad Squad
+---@param setting number | any[] | fun(squad: Squad): number
+function AAI_D_CalcSquadWeight(squad, setting)
+	if type(setting) == "function" then return setting(squad) end
+	if type(setting) == "table" then
+		local result = setting[1]
+		local player = Squad_GetPlayerOwner(squad)
+		for i=2,#setting,3 do
+			if setting[i+1] then
+				if Player_HasUpgrade(player, setting[i]) then
+					result = result + setting[i+2]
+				end
+			elseif TEUtils.Squad_HasOrProducingUpgrade(squad, setting[i]) then
+				result = result + setting[i+2]
+			end
+		end
+		return result
+	end
+	return setting
+end
+
+---@param entity Entity
+---@param setting number | any[]
+function AAI_D_CalcEntityWeight(entity, setting)
+	if type(setting) == "table" then
+		local result = setting[1]
+		local player = Entity_GetPlayerOwner(entity)
+		for i=2,#setting,3 do
+			if setting[i+1] then
+				if Player_HasUpgrade(player, setting[i]) then
+					result = result + setting[i+2]
+				end
+			elseif Entity_HasUpgrade(entity, setting[i]) then
+				result = result + setting[i+2]
+			end
+		end
+		return result
+	end
+	return setting
+end
+
+function AAI_D_DrawQTDebug()
+	local qt = {
+		--'QT_AbandonedTeamWeapons',
+		--'QT_Bridges',
+		--'QT_Destructible',
+		--'QT_BarbedWire',
+		--'QT_Buildings',
+		'QT_Pickups',
+		--'QT_Wreck',
+	}
+	for i=1,#qt do
+		local qtField = qt[i]
+		local grid = AAI_D_Var[qtField] --[[@as SpatialGrid]]
+		grid:ForEach(function(entityID, x, z)
+			local dID = qtField.."_"..entityID
+			if Entity_IsValid(entityID) then
+				local e = Entity_FromID(entityID)
+				DText(dID, --[[qtField.."-"..]]BP_GetName(Entity_GetBlueprint(e)).." "..entityID, VAdd(VOnTerrain(V(x, z)), World_Pos(0.0, 3.0, 0.0)), 2.0)
+			else
+				DText(dID, "INVALID "..entityID, VAdd(V(x, z), World_Pos(0.0, 3.0, 0.0)), 15.0)
+				--DTextClear(dID)
+			end
+		end)
+	end
+end
+
+---@param entity Entity
+function AAI_D.OnEntityFirstSeen(entity)
+	if AAI_D_Settings.ForceAddPickups[BP_GetName(Entity_GetBlueprint(entity))] or Entity_IsOfType(entity, "supply_crate") or Entity_IsOfType(entity, "pick_up_weapon") then
+		local pos = Entity_GetPosition(entity)
+		AAI_D_Var.QT_Pickups:Insert(pos.x, pos.z, Entity_GetID(entity))
+	end
+end
+
+---@param e Entity
+function AAI_D.AddNeutralEntityIfNeeded(e)
+	if not Entity_IsAlive(e) or not World_OwnsEntity(e) then
+		return
+	end
+	local entityID = Entity_GetID(e)
+	if AAI_D_Var.SeenNeutralEntities[entityID] then
+		return
+	end
+	AAI_D_Var.SeenNeutralEntities[entityID] = true
+	local bpName = BP_GetName(Entity_GetBlueprint(e))
+	if Entity_GetInventoryOwnerSquad(e) or Entity_IsInBackground(e) or AAI_D_Settings.IgnoredNeutralEntities[bpName] then
+		return
+	end
+	local pos = Entity_GetPosition(e)
+	if AAI_D_Settings.ForceAddPickups[bpName] or Entity_IsOfType(e, "supply_crate") or Entity_IsOfType(e, "pick_up_weapon") then
+		AAI_D_Var.QT_Pickups:Insert(pos.x, pos.z, entityID)
+	elseif Entity_IsSyncWeapon(e) or Entity_IsOfType(e, 'team_weapon') then
+		AAI_D_Var.QT_AbandonedTeamWeapons:Insert(pos.x, pos.z, entityID)
+	elseif Entity_IsBuilding(e) and Entity_IsOfType(e, "bridge") then
+		AAI_D_Var.QT_Bridges:Insert(pos.x, pos.z, entityID)
+	elseif Entity_GetMaxHoldSquadSlots(e) > 0 then
+		-- No player can click a building past the playable edge, but a scripted order still reaches it.
+		if World_PosInBounds(pos) then
+			AAI_D_Var.QT_Buildings:Insert(pos.x, pos.z, entityID)
+		end
+	elseif Entity_GetTargetingType(e) ~= Targeting_None then
+		if Entity_IsOfType(e, "wreck") then
+			AAI_D_Var.QT_Wreck:Insert(pos.x, pos.z, entityID)
+		end
+		if Entity_IsOfType(e, "destructible_object") and TE_BPImpass.vaulting_infantry[bpName] then
+			AAI_D_Var.QT_Destructible:Insert(pos.x, pos.z, entityID)
+		end
+		if Entity_IsCuttable(e) and Entity_IsOfType(e, "barbed_wire") and not Entity_IsOfType(e, "reinforced_barbed_wire") then
+			AAI_D_Var.QT_BarbedWire:Insert(pos.x, pos.z, entityID)
+		end
+	end
+end
+---@param e Entity
+function AAI_D.RemoveEntityIfNeeded(e)
+	local entityID = Entity_GetID(e)
+	if AAI_D_Var.SeenNeutralEntities[entityID] then
+		AAI_D_Var.SeenNeutralEntities[entityID] = nil
+		AAI_D_Var.QT_Pickups             :Remove(entityID)
+		AAI_D_Var.QT_AbandonedTeamWeapons:Remove(entityID)
+		AAI_D_Var.QT_Wreck               :Remove(entityID)
+		AAI_D_Var.QT_Bridges             :Remove(entityID)
+		AAI_D_Var.QT_Destructible        :Remove(entityID)
+		AAI_D_Var.QT_BarbedWire          :Remove(entityID)
+		AAI_D_Var.QT_Buildings           :Remove(entityID)
+	end
+end
+
+---@param player Player
+---@param entityID EntityID
+---@return boolean
+function AAI_D.VerifyConvertedBuilding(player, entityID)
+	if not Entity_IsValid(entityID) then return false end
+	local entity = Entity_FromID(entityID)
+	return not World_OwnsEntity(entity) and Entity_IsConvertedBuilding(entity) and World_GetPlayerIndex(Entity_GetPlayerOwner(entity)) == World_GetPlayerIndex(player)
+end
+
+local function AAI_D_Update_SetDataSwitchVariables()
+	if AAI_D_Var.DataSwitch then
+		data_cur          = AAI_D_Var.Data2
+		data_old          = AAI_D_Var.Data1
+		entityWeights_cur = AAI_D_Var.EntityWeights2
+		entityWeights_old = AAI_D_Var.EntityWeights1
+		squadWeights_cur  = AAI_D_Var.SquadWeights2
+		squadWeights_old  = AAI_D_Var.SquadWeights1
+		ebpCount_cur      = AAI_D_Var.EBPCount2
+		ebpCount_old      = AAI_D_Var.EBPCount1
+		sbpCount_cur      = AAI_D_Var.SBPCount2
+		sbpCount_old      = AAI_D_Var.SBPCount1
+		totalWeights_cur  = AAI_D_Var.TotalWeights2
+		totalWeights_old  = AAI_D_Var.TotalWeights1
+		atFloor_cur       = AAI_D_Var.ATFloor2
+		atFloor_old       = AAI_D_Var.ATFloor1
+		hardAT_cur        = AAI_D_Var.HardAT2
+		hardAT_old        = AAI_D_Var.HardAT1
+	else
+		data_cur          = AAI_D_Var.Data1
+		data_old          = AAI_D_Var.Data2
+		entityWeights_cur = AAI_D_Var.EntityWeights1
+		entityWeights_old = AAI_D_Var.EntityWeights2
+		squadWeights_cur  = AAI_D_Var.SquadWeights1
+		squadWeights_old  = AAI_D_Var.SquadWeights2
+		ebpCount_cur      = AAI_D_Var.EBPCount1
+		ebpCount_old      = AAI_D_Var.EBPCount2
+		sbpCount_cur      = AAI_D_Var.SBPCount1
+		sbpCount_old      = AAI_D_Var.SBPCount2
+		totalWeights_cur  = AAI_D_Var.TotalWeights1
+		totalWeights_old  = AAI_D_Var.TotalWeights2
+		atFloor_cur       = AAI_D_Var.ATFloor1
+		atFloor_old       = AAI_D_Var.ATFloor2
+		hardAT_cur        = AAI_D_Var.HardAT1
+		hardAT_old        = AAI_D_Var.HardAT2
+	end
+	AAI_D_Var.DataCur          = data_cur
+	AAI_D_Var.EntityWeightsCur = entityWeights_cur
+	AAI_D_Var.SquadWeightsCur  = squadWeights_cur
+	AAI_D_Var.EBPCountCur      = ebpCount_cur
+	AAI_D_Var.SBPCountCur      = sbpCount_cur
+	AAI_D_Var.TotalWeightsCur  = totalWeights_cur
+end
+
+---How long a sighting should be believed, from what the unit was doing at the time.
+---
+---Multiplicative because the signals compound: a deployed gun in heavy cover that is not
+---moving is far more certainly still there than any one of those alone would suggest. Clamped
+---at both ends so no combination produces a memory that never fades or one that never forms.
+---@param squad Squad
+---@param deployed boolean
+---@return number
+function AAI_D_POIPersistence(squad, deployed)
+	local S = AAI_D_Settings
+	-- Leaving. Nothing else about it matters.
+	if Squad_IsRetreating(squad) then return S.POI_PersistRetreating end
+
+	local p = 1.0
+	local cover = Squad_GetCoverLevel(squad)
+	if cover >= 2 then p = p * S.POI_PersistHeavyCover
+	elseif cover >= 1 then p = p * S.POI_PersistLightCover
+	else p = p * S.POI_PersistNoCover end
+
+	if Squad_IsMoving(squad) then p = p * S.POI_PersistMoving
+	else p = p * S.POI_PersistStationary end
+
+	if deployed then p = p * S.POI_PersistDeployed end
+	if Squad_GetHealthPercentage(squad, true) < S.POI_PersistHurtBelow then
+		p = p * S.POI_PersistHurt
+	end
+
+	if p < S.POI_PersistMin then return S.POI_PersistMin end
+	if p > S.POI_PersistMax then return S.POI_PersistMax end
+	return p
+end
+
+function AAI_D_Update_DataSwitch()
+	AAI_D_Var.CountedSquads = {}
+	AAI_D_Var.DataSwitch = not AAI_D_Var.DataSwitch
+	AAI_D_Var.Swaps = (AAI_D_Var.Swaps or 0) + 1
+	AAI_D_Update_SetDataSwitchVariables()
+
+	-- A save from before the belief field restores without one.
+	if not AAI_D_Var.Belief then
+		AAI_D_Var.Belief, AAI_D_Var.BeliefSeen, AAI_D_Var.BeliefStamp = {}, {}, {}
+		AAI_D_Var.BeliefTouched, AAI_D_Var.BeliefTouchedCount, AAI_D_Var.BeliefStampId = {}, 0, 1
+		AAI_D_Var.BeliefLive, AAI_D_Var.BeliefLiveIn, AAI_D_Var.BeliefLiveCount = {}, {}, 0
+	end
+
+	-- Fold the frame that has just become current into the belief field. Only cells something
+	-- wrote to this cycle are visited, so nothing here scales with the size of the grid. A
+	-- weaker reading never refreshes the timestamp, or a stale strong belief would be held
+	-- alive forever by whatever wanders past it.
+	local now = World_GetGameTime()
+	local belief, seen = AAI_D_Var.Belief, AAI_D_Var.BeliefSeen
+	local touched = AAI_D_Var.BeliefTouched
+	local live, liveIn = AAI_D_Var.BeliefLive, AAI_D_Var.BeliefLiveIn
+	local liveCount = AAI_D_Var.BeliefLiveCount
+	local exact = AAI_D_Settings.POI_ExactWindow
+	local typeCount = AAI_D_WeightType.Count
+	for n=1,AAI_D_Var.BeliefTouchedCount do
+		local gridIndex = touched[n]
+		if not liveIn[gridIndex] then
+			liveIn[gridIndex] = true
+			liveCount = liveCount + 1
+			live[liveCount] = gridIndex
+		end
+		local base = 1 + (gridIndex - 1) * typeCount
+		for t=1,typeCount do
+			local i = base + t
+			local v = data_cur[i]
+			if v and v > 0.0 then
+				local prev = belief[i]
+				if prev and prev > 0.0 then
+					prev = prev * aai_d_beliefFalloff(now - seen[i], t, exact)
+				else
+					prev = 0.0
+				end
+				if v >= prev then
+					belief[i] = v
+					seen[i] = now
+				end
+			end
+		end
+	end
+	AAI_D_Var.BeliefLiveCount = liveCount
+	AAI_D_Var.BeliefTouchedCount = 0
+	AAI_D_Var.BeliefStampId = AAI_D_Var.BeliefStampId + 1
+
+	-- Indices run to TotalCells*Count+1: the weight index is 1-based on top of a 0-based cell.
+	for i=1,AAI_D_Dimensions.TotalCells*AAI_D_WeightType.Count+1 do
+		data_old[i] = 0.0
+	end
+
+	--[[for x=1,AAI_D_Dimensions.X do
+		for y=1,AAI_D_Dimensions.Y do
+			local xPos,yPos = aai_d_getPosFromXY(x, y)
+			local pos = Util_ScarPos(xPos, yPos)
+			local id = "data_"..x.."_"..y
+			local d1, d2 = AAI_D_Var.DataHistory[aai_d_getGridIndex(x, y, 1)] / max(0.125, World_GetGameTime()), AAI_D_Var.DataHistory[aai_d_getGridIndex(x, y, 2)] / max(0.125, World_GetGameTime())
+			--local d1, d2 = data_cur[aai_d_getWeightDataGridIndex(aai_d_getGridIndex(x, y, 1), AAI_D_WeightType.Base)], data_cur[aai_d_getWeightDataGridIndex(aai_d_getGridIndex(x, y, 2), AAI_D_WeightType.Base)]
+			if d1 >= 0.01 or d2 >= 0.01 then
+				DText(id, sformat("%.2f / %.2f", d1, d2), pos, 15.0)
+			else
+				DTextClear(id)
+			end
+		end
+	end]]
+
+	for t=1,AAI_D_WeightType.Count do
+		for _,data in pairs(entityWeights_old) do
+			data[t] = 0.0
+		end
+		for _,data in pairs(squadWeights_old) do
+			data[t] = 0.0
+		end
+		AAI_D_Var.TeamTotalWeights[1][t] = 0.0
+		AAI_D_Var.TeamTotalWeights[2][t] = 0.0
+	end
+	local teamFloor = AAI_D_Var.TeamATFloor
+	teamFloor[1], teamFloor[2] = 0.0, 0.0
+	local teamHard = AAI_D_Var.TeamHardAT
+	teamHard[1], teamHard[2] = 0.0, 0.0
+	for i=1,World_GetPlayerCount() do
+		local sbpCountPlayer = sbpCount_old[i]
+		for bpID,_ in pairs(sbpCountPlayer) do
+			sbpCountPlayer[bpID] = 0
+		end
+		local ebpCountPlayer = ebpCount_old[i]
+		for bpID,_ in pairs(ebpCountPlayer) do
+			ebpCountPlayer[bpID] = 0
+		end
+		local teamIndex = TeamIndex(World_GetPlayerAt(i))
+		local teamWeights = AAI_D_Var.TeamTotalWeights[teamIndex]
+		for t=1,AAI_D_WeightType.Count do
+			totalWeights_old[i][t] = 0.0
+			teamWeights[t] = teamWeights[t] + totalWeights_cur[i][t]
+		end
+		teamFloor[teamIndex] = teamFloor[teamIndex] + (atFloor_cur[i] or 0.0)
+		atFloor_old[i] = 0.0
+		teamHard[teamIndex] = teamHard[teamIndex] + (hardAT_cur[i] or 0.0)
+		hardAT_old[i] = 0.0
+	end
+
+	-- The economy snapshot, right after the totals are rolled up (AAI_CombatLog_Econ).
+	local every = AAI_D_Settings.EconLog_Interval
+	if every > 0.0 and AAI_CombatLog_Econ and World_GetGameTime() >= (AAI_D_Var.EconNext or 0.0) then
+		AAI_D_Var.EconNext = World_GetGameTime() + every
+		AAI_CombatLog_Econ()
+	end
+end
+function AAI_D_Update_NeutralEntity()
+	local qt = {
+		'QT_AbandonedTeamWeapons',
+		'QT_Bridges',
+		'QT_Destructible',
+		'QT_BarbedWire',
+		'QT_Pickups',
+		'QT_Wreck',
+	}
+	for i=1,#qt do
+		local qtField = qt[i]
+		local grid = AAI_D_Var[qtField] --[[@as SpatialGrid]]
+		grid:ForEach(function(entityID, _)
+			local remove = false
+			if Entity_IsValid(entityID) then
+				local e = Entity_FromID(entityID)
+				remove = Entity_IsPartOfSquad(e) or Entity_GetInventoryOwnerSquad(e) ~= nil
+			else
+				remove = true
+			end
+			if remove then
+				grid:Remove(entityID)
+			end
+		end)
+	end
+	local numEntities = World_GetNumEntities()
+	if AAI_D_Var.CurNeutralEntityIndex >= numEntities then
+		AAI_D_Var.CurNeutralEntityIndex = 0
+	end
+	local processLimit = min(numEntities, 650)
+	for _=1,processLimit do
+		local e = World_GetEntity(AAI_D_Var.CurNeutralEntityIndex)
+		AAI_D.AddNeutralEntityIfNeeded(e)
+		AAI_D_Var.CurNeutralEntityIndex = AAI_D_Var.CurNeutralEntityIndex + 1
+		if AAI_D_Var.CurNeutralEntityIndex == numEntities then
+			AAI_D_Var.CurNeutralEntityIndex = 0
+		end
+	end
+end
+---@param entityID EntityID
+function AAI_D_Update_Building(entityID)
+	if Entity_IsValid(entityID) then
+		local entity = Entity_FromID(entityID)
+		if Entity_IsConvertedBuilding(entity) and not World_OwnsEntity(entity) then
+			local playerIndex = World_GetPlayerIndex(Entity_GetPlayerOwner(entity))
+			local convertedBuildings = AAI_D_Var.ConvertedBuildings[playerIndex]
+			if not Index(convertedBuildings, entityID) then
+				convertedBuildings[#convertedBuildings+1] = entityID
+			end
+		end
+	end
+end
+-- Stage 3 of the AAI_D update cycle, split across ticks with a per-entity budget so a whole-army
+-- weight recompute spreads over AAI_D_Settings.EntityStageMaxTicks instead of landing on one tick
+---@return boolean true once every player's entities have been processed
+function AAI_D_Update_EntityStep()
+	if AAI_D_Var.EntityStagePlayer == 0 then
+		AAI_D_Var.EntityStagePlayer = 1
+		AAI_D_Var.EntityStageIndex = 1
+		AAI_D_Var.EntityStageIDs = nil
+		local entityCount = 0
+		for p=1,World_GetPlayerCount() do
+			entityCount = entityCount + EGroup_CountSpawned(Player_GetEntities(World_GetPlayerAt(p)))
+		end
+		AAI_D_Var.EntityStageBudget = max(AAI_D_Settings.EntityStageMinEntitiesPerTick, ceil(entityCount / AAI_D_Settings.EntityStageMaxTicks))
+	end
+
+	local budget = AAI_D_Var.EntityStageBudget
+	while budget > 0 and AAI_D_Var.EntityStagePlayer <= World_GetPlayerCount() do
+		local p = AAI_D_Var.EntityStagePlayer
+		local player = World_GetPlayerAt(p)
+		local teamIndex  = TeamIndex(player)
+		-- Per player, as the squads are: the roll-up adds each player's totals to that player's team.
+		local totalWeights = totalWeights_old[p]
+		local ids = AAI_D_Var.EntityStageIDs
+		if not ids then
+			local entities = Player_GetEntities(player)
+			ids = {}
+			for j=1,EGroup_CountSpawned(entities) do
+				ids[j] = Entity_GetID(EGroup_GetSpawnedEntityAt(entities, j))
+			end
+			AAI_D_Var.EntityStageIDs = ids
+		end
+		local count = #ids
+		local i = AAI_D_Var.EntityStageIndex
+		while i <= count and budget > 0 do
+			local entityID = ids[i]
+			local entity = Entity_IsValid(entityID) and Entity_FromID(entityID) or nil
+			if entity and not World_OwnsEntity(entity) and Entity_GetPlayerOwner(entity) == player then
+				local bpName = BP_GetName(Entity_GetBlueprint(entity))
+
+				if Entity_IsPartOfSquad(entity) then
+					AAI_D_UpdateSquad(Entity_GetSquad(entity))
+				elseif not AAI_D_Settings.ExcludedEBP[bpName] and Entity_IsAlive(entity) and not Entity_IsInvulnerable(entity) then
+					AAI_Snare.SeeEntity(entity, bpName, player)
+					local entityID = Entity_GetID(entity)
+					local pos = Entity_GetPosition(entity)
+
+					if not AAI_D_Var.SeenNeutralEntities[entityID] and Entity_GetMaxHoldSquadSlots(entity) > 0 and not AAI_D_Var.QT_Buildings:Contains(entityID)
+							and World_PosInBounds(pos) then
+						AAI_D_Var.QT_Buildings:Insert(pos.x, pos.z, entityID)
+					end
+
+					local x,y = aai_d_getXY(pos)
+
+					if not entityWeights_old[entityID] then entityWeights_old[entityID] = {} end
+					local weights = entityWeights_old[entityID]
+					local setting = AAI_D_Settings.EntitySettings[bpName]
+					for t=1,AAI_D_WeightType.Count do
+						local settingWeight = nil
+						if setting then
+							local classSetting = setting[t]
+							if classSetting then
+								settingWeight = AAI_D_CalcEntityWeight(entity, classSetting)
+							end
+						end
+						local w = AAI_D_Settings.EntityClassTypes[t](entity, settingWeight)
+						weights[t] = w
+						totalWeights[t] = totalWeights[t] + w
+					end
+					local floorPart = AAI_D_Settings.ATFloorPart
+					if floorPart then
+						atFloor_old[p] = (atFloor_old[p] or 0.0) + floorPart(weights[AAI_D_WeightType.AntiTank])
+					end
+					if weights[AAI_D_WeightType.AntiTank] >= AAI_D_Settings.HardATWeight then
+						hardAT_old[p] = (hardAT_old[p] or 0.0) + weights[AAI_D_WeightType.AntiTank]
+					end
+					--[[DText("entityWeights_"..entityID, sformat("[%s] b: %.1f r: %.1f s: %.1f a: %.1f at: %.1f c: %.1f",
+						bpName,
+						weights[AAI_D_WeightType.Base],
+						weights[AAI_D_WeightType.Rushable],
+						weights[AAI_D_WeightType.Stationary],
+						weights[AAI_D_WeightType.Armor],
+						weights[AAI_D_WeightType.AntiTank],
+						weights[AAI_D_WeightType.Clump]
+					), pos)]]
+					--[[DText("entityWeights_"..entityID, sformat("%.1f / %.1f (E)",
+						weights[AAI_D_WeightType.Clump],
+						weights[AAI_D_WeightType.ClumpFOW]
+					), pos, 3.0)]]
+
+					AAI_D_UpdateGridTData(x, y, teamIndex, weights)
+				end
+
+				ebpCount_old[p][bpName] = (ebpCount_old[p][bpName] or 0) + 1
+
+				if Entity_HasProductionQueue(entity) then
+					local productionQueueSize = Entity_GetProductionQueueSize(entity)
+					for j=0,productionQueueSize-1 do
+						if Entity_GetProductionQueueItemType(entity, j) == PITEM_Spawn then
+							local item = Entity_GetProductionQueueItem(entity, j)
+							local pbgType = BP_GetType(item)
+							local productionBPName = BP_GetName(item)
+							if pbgType == PBGTYPE_Squad then
+								sbpCount_old[p][productionBPName] = (sbpCount_old[p][productionBPName] or 0) + 1
+							elseif pbgType == PBGTYPE_Entity then
+								ebpCount_old[p][productionBPName] = (ebpCount_old[p][productionBPName] or 0) + 1
+							end
+						end
+					end
+				end
+			end
+			i = i + 1
+			budget = budget - 1
+		end
+		AAI_D_Var.EntityStageIndex = i
+		if i > count then
+			local convertedBuildings = AAI_D_Var.ConvertedBuildings[p]
+			for j=#convertedBuildings,1,-1 do
+				if not AAI_D.VerifyConvertedBuilding(player, convertedBuildings[j]) then
+					tremove(convertedBuildings, j)
+				end
+			end
+			AAI_D_Var.EntityStagePlayer = p + 1
+			AAI_D_Var.EntityStageIndex = 1
+			AAI_D_Var.EntityStageIDs = nil
+		else
+			return false
+		end
+	end
+	if AAI_D_Var.EntityStagePlayer <= World_GetPlayerCount() then
+		return false
+	end
+	AAI_D_Var.QT_Buildings:ForEach(AAI_D_Update_Building)
+	AAI_D_Var.EntityStagePlayer = 0
+	return true
+end
+function AAI_D_Update_InitStep()
+	local allSquads = SGroup_CreateIfNotFound("aai_d_allsquads")
+	SGroup_Clear(allSquads)
+
+	AAI_D_Var.TeamPlayerCount[1] = 0
+	AAI_D_Var.TeamPlayerCount[2] = 0
+	for i=1,World_GetPlayerCount() do
+		local player = World_GetPlayerAt(i)
+		local teamIndex = TeamIndex(player)
+
+		local hqFound = false
+		local entities = Player_GetEntities(player)
+		for j=1,EGroup_CountSpawned(entities) do
+			local entity = EGroup_GetSpawnedEntityAt(entities, j)
+			if Entity_IsOfType(entity, "hq") then
+				AAI_D_Var.HQs[i] = entity
+				AAI_D_Var.HQPositions[i] = Entity_GetPosition(entity)
+				hqFound = true
+				break
+			end
+		end
+		if not hqFound then
+			AAI_D_Var.HQs[i] = nil
+			AAI_D_Var.HQPositions[i] = Player_GetStartingPosition(player)
+		end
+
+		AAI_D_Var.TeamPlayerCount[teamIndex] = AAI_D_Var.TeamPlayerCount[teamIndex] + 1
+
+		local playerSquads = Player_GetSquads(player)
+		for j=1,SGroup_CountSpawned(playerSquads) do
+			local squad = SGroup_GetSpawnedSquadAt(playerSquads, j)
+			local bpName = BP_GetName(Squad_GetBlueprint(squad))
+			if not AAI_D_Settings.ExcludedSBP[bpName] and not IsSquadPlane(squad) then
+				SGroup_Add(allSquads, squad)
+			end
+		end
+	end
+
+	AAI_D.AgeRecentBarrages(World_GetGameTime())
+
+	local allSquadCount = SGroup_CountSpawned(allSquads)
+
+	AAI_D_Var.SplitUpdateCount = max(AAI_D_Settings.SplitUpdateMinCount, ceil(allSquadCount / AAI_D_Settings.SplitUpdateIncreasePerSquadCount))
+
+	for i=1,AAI_D_Var.SplitUpdateCount do
+		if not AAI_D_Var.SplitUpdateSquads[i] then
+			AAI_D_Var.SplitUpdateSquads[i] = SGroup_CreateIfNotFound("sg_aai_splitupdatesquads_"..i)
+		end
+		SGroup_Clear(AAI_D_Var.SplitUpdateSquads[i])
+	end
+
+	local curUpdateIndex = 1
+	for i=1,allSquadCount do
+		SGroup_Add(AAI_D_Var.SplitUpdateSquads[curUpdateIndex], SGroup_GetSpawnedSquadAt(allSquads, i))
+		curUpdateIndex = curUpdateIndex + 1
+		if curUpdateIndex > AAI_D_Var.SplitUpdateCount then
+			curUpdateIndex = 1
+		end
+	end
+end
+
+---@param entity Entity
+---@param weightType AAI_D_WeightType
+function AAI_D_GetEntityWeight(entity, weightType)
+	local bpName = BP_GetName(Entity_GetBlueprint(entity))
+	local setting = AAI_D_Settings.EntitySettings[bpName]
+	local settingWeight = nil
+	if setting then
+		local classSetting = setting[weightType]
+		if classSetting then
+			settingWeight = AAI_D_CalcEntityWeight(entity, classSetting)
+		end
+	end
+	return AAI_D_Settings.EntityClassTypes[weightType](entity, settingWeight)
+end
+
+---@param squad Squad
+---@param weightType AAI_D_WeightType
+function AAI_D_GetSquadWeight(squad, weightType)
+	local bpName = BP_GetName(Squad_GetBlueprint(squad))
+	local setting = AAI_D_Settings.SquadSettings[bpName]
+	local settingWeight = nil
+	if setting then
+		local classSetting = setting[weightType]
+		if classSetting then
+			settingWeight = AAI_D_CalcSquadWeight(squad, classSetting)
+		end
+	end
+	return AAI_D_Settings.SquadClassTypes[weightType](squad, settingWeight)
+end
+
+---@param squad Squad
+function AAI_D_UpdateSquad(squad)
+	local bpName = BP_GetName(Squad_GetBlueprint(squad))
+
+	local squadID = Squad_GetID(squad)
+	-- Held/towed crews can also appear in Player_GetEntities, once per member.
+	-- Account for the squad only once across both walks of this data cycle.
+	local counted = AAI_D_Var.CountedSquads
+	if not counted then counted = {}; AAI_D_Var.CountedSquads = counted end
+	if counted[squadID] then return end
+	counted[squadID] = true
+	local player = Squad_GetPlayerOwner(squad)
+	local playerIndex = World_GetPlayerIndex(player)
+	local teamIndex = TeamIndex(player)
+	local pos = Squad_GetPosition(squad)
+	local x, y = aai_d_getXY(pos)
+
+	local totalWeights = totalWeights_old[playerIndex]
+
+	sbpCount_old[playerIndex][bpName] = (sbpCount_old[playerIndex][bpName] or 0) + 1
+
+	if not squadWeights_old[squadID] then squadWeights_old[squadID] = {} end
+	local weights = squadWeights_old[squadID]
+	local setting = AAI_D_Settings.SquadSettings[bpName]
+	for t=1,AAI_D_WeightType.Count do
+		local settingWeight = nil
+		if setting then
+			local classSetting = setting[t]
+			if classSetting then
+				settingWeight = AAI_D_CalcSquadWeight(squad, classSetting)
+			end
+		end
+		local w = AAI_D_Settings.SquadClassTypes[t](squad, settingWeight)
+		weights[t] = w
+		totalWeights[t] = totalWeights[t] + w
+	end
+	local floorPart = AAI_D_Settings.ATFloorPart
+	if floorPart then
+		atFloor_old[playerIndex] = (atFloor_old[playerIndex] or 0.0) + floorPart(weights[AAI_D_WeightType.AntiTank])
+	end
+	if weights[AAI_D_WeightType.AntiTank] >= AAI_D_Settings.HardATWeight then
+		hardAT_old[playerIndex] = (hardAT_old[playerIndex] or 0.0) + weights[AAI_D_WeightType.AntiTank]
+	end
+
+	--[[DText("squadWeights_"..Squad_GetID(squad), sformat("[%s] b: %.1f r: %.1f s: %.1f a: %.1f at: %.1f c: %.1f",
+		BP_GetName(Squad_GetBlueprint(squad)),
+		weights[AAI_D_WeightType.Base],
+		weights[AAI_D_WeightType.Rushable],
+		weights[AAI_D_WeightType.Stationary],
+		weights[AAI_D_WeightType.Armor],
+		weights[AAI_D_WeightType.AntiTank],
+		weights[AAI_D_WeightType.Clump]
+	), Squad_GetPosition(squad))]]
+
+	--[[DSText(squad, "squadWeights", sformat("%.1f / %.1f (S)",
+		weights[AAI_D_WeightType.Clump],
+		weights[AAI_D_WeightType.ClumpFOW]
+	), 0, 3.0)]]
+
+	-- Both POI stores take the same observation, so everything either needs is read once.
+	local deployed = aai_d_squadDeployed(squad)
+	local mobile = not IsSquadStatic(squad)
+	local speed = AAI_POI.SquadSpeed(squad)
+	local persist = AAI_D_POIPersistence(squad, deployed)
+	local cost = AAI_POI.SquadCost(squad)
+	local aoe = AAI_D_Settings.SquadAoeWeights[bpName] or 0.0
+	-- A heavy tank's fear, from the table; a Sturmtiger that has fired is a slow box until it
+	-- reloads, which the same upgrade unit control reads says.
+	local heavySetting = AAI_D_Settings.HeavyTanks[bpName]
+	local heavy, heavyInf = 0.0, false
+	if heavySetting then
+		heavy, heavyInf = heavySetting.fear, heavySetting.infantryOnly == true
+		if heavySetting.unfiredOnly and Squad_HasUpgrade(squad, BP_GetUpgradeBlueprint('sturmtiger_reload_needed_ger')) then
+			heavy = 0.0
+		end
+	end
+
+	-- Its own side always knows where it is, so this store has no sighting gate and no decay.
+	-- Read as `Concentrations[ownTeamIndex]`: another team's is perfect information.
+	-- The line a team weapon is measured against must not contain team weapons, or a gun
+	-- sent too far forward moves the limit it broke. Vehicles sit at both extremes all game.
+	local inLine = not IsSquadVehicle(squad) and not Squad_IsOfType(squad, "teamweapon")
+	AAI_POI.Observe(squadID, teamIndex, pos.x, pos.z, weights, mobile, deployed, speed,
+		persist, cost, true, inLine, aoe)
+
+	-- Remembered for the POI list, but only while it can actually be seen: a group then keeps
+	-- the place it was last observed instead of being tracked through fog. Asked of every
+	-- player on the watching team, not just the first: a squad one ally can see is seen by
+	-- the team, and asking only the first halves what a two-player side remembers.
+	local watchTeam = TEUtils.EnemyTeamIndex(teamIndex)
+	local seenByTeam = false
+	for i=1,World_GetPlayerCount() do
+		if AAI_Players[i] and AAI_EnabledPlayers[i] then
+			local watcher = World_GetPlayerAt(i)
+			if TEUtils.TeamIndex(watcher) == watchTeam and AAI_D.CanSeeSquad(watcher, squad) then
+				seenByTeam = true
+				break
+			end
+		end
+	end
+	if seenByTeam then
+		AAI_Snare.SeeSquad(bpName, playerIndex)
+		-- Its snare's reach goes with the record: a vehicle reads a remembered snare through it.
+		local snareRange = weights[AAI_D_WeightType.Snare] > 0.0 and AAI_Snare.RangeOf(squad, bpName) or nil
+		-- So is the range it fires at: a vehicle reads remembered anti-tank on foot only as far as it can reach.
+		local fireRange = weights[AAI_D_WeightType.AntiTank] > 0.0 and Squad_GetEffectiveMaxWeaponRange(squad) or nil
+		AAI_POI.Observe(squadID, teamIndex, pos.x, pos.z, weights, mobile, deployed, speed,
+			persist, cost, nil, nil, aoe, heavy, heavyInf, snareRange, fireRange)
+		-- Seen leaving: where it left is open ground for a while (Tasking_Window*).
+		if Squad_IsRetreating(squad) then AAI_Tasking.RetreatSeen(watchTeam, squadID, pos.x, pos.z, cost) end
+	else
+		-- Not visible: its true position steers the belief's prediction (AAI_POI.Predict),
+		-- bounded by how far it could have moved. A player's guess, made right on purpose.
+		AAI_POI.Track(squadID, teamIndex, pos.x, pos.z)
+	end
+	if not Squad_IsRetreating(squad) then AAI_Tasking.RetreatOver(squadID) end
+
+	if Squad_IsMoving(squad) and Squad_HasDestination(squad) then
+		AAI_D_UpdateGridTData(x, y, teamIndex, weights, 1.0 - AAI_D_Settings.MovingWeight)
+
+		local destination = Squad_GetDestination(squad)
+		---@type AAI_GridCoord
+		local moving_x, moving_y
+		local destinationVector = VNormalizeInPlaceSafe(World_Pos(destination.x - pos.x, 0.0, destination.z - pos.z))
+
+		if x < AAI_D_Dimensions.X and destinationVector.x > 0.35 then
+			moving_x = x + 1
+		elseif x > 1 and destinationVector.x < -0.35 then
+			moving_x = x - 1
+		else
+			moving_x = x
+		end
+		if y < AAI_D_Dimensions.Y and destinationVector.z > 0.35 then
+			moving_y = y + 1
+		elseif y > 1 and destinationVector.z < -0.35 then
+			moving_y = y - 1
+		else
+			moving_y = y
+		end
+
+		AAI_D_UpdateGridTData(moving_x, moving_y, teamIndex, weights, AAI_D_Settings.MovingWeight)
+	else
+		AAI_D_UpdateGridTData(x, y, teamIndex, weights, 1.0)
+	end
+end
+
+---@return number cost Approximate performance cost
+function AAI_D_Update()
+	--AAI_D_DrawQTDebug()
+
+	if AAI_D_Var.SplitUpdateStep == 0 then
+		AAI_D_Var.UpdateInitStage = AAI_D_Var.UpdateInitStage + 1
+		if AAI_D_Var.UpdateInitStage == 1 then
+			AAI_D_Update_DataSwitch()
+			return 0.55
+		elseif AAI_D_Var.UpdateInitStage == 2 then
+			-- The frame that just became current is complete, so the blobs read a settled field.
+			return AAI_POI.Update()
+		elseif AAI_D_Var.UpdateInitStage == 3 then
+			AAI_D_Update_NeutralEntity()
+			return 1.15
+		elseif AAI_D_Var.UpdateInitStage == 4 then
+			if not AAI_D_Update_EntityStep() then
+				AAI_D_Var.UpdateInitStage = 3 -- stay on stage 4 until the entity walk finishes
+			end
+			return 0.35
+		elseif AAI_D_Var.UpdateInitStage == 5 then
+			AAI_D_Update_InitStep()
+			AAI_D_Var.UpdateInitStage = 0
+			AAI_D_Var.SplitUpdateStep = 1
+			return 0.35
+		end
+	end
+
+	local squads = AAI_D_Var.SplitUpdateSquads[AAI_D_Var.SplitUpdateStep]
+	local count = SGroup_CountSpawned(squads)
+	for i=1,count do
+		AAI_D_UpdateSquad(SGroup_GetSpawnedSquadAt(squads, i))
+	end
+
+	AAI_D_Var.SplitUpdateStep = AAI_D_Var.SplitUpdateStep + 1
+	if AAI_D_Var.SplitUpdateStep > AAI_D_Var.SplitUpdateCount then
+		AAI_D_Var.SplitUpdateStep = 0
+	end
+	return count / AAI_D_Settings.SplitUpdateIncreasePerSquadCount * 0.037
+end
+
+function AAI_D_RefreshPosNeutralEntities(_, data)
+	local eg = EGroup_CreateIfNotFound("aai_d_refreshPosNeutralEntities")
+	World_GetNeutralEntitiesNearPoint(eg, data.pos, data.radius or 25.0)
+	for i=1,EGroup_CountSpawned(eg) do
+		AAI_D.AddNeutralEntityIfNeeded(EGroup_GetSpawnedEntityAt(eg, i))
+	end
+end
+
+function AAI_D_OnAbilityExecuted(context)
+	local abilityName = BP_GetName(context.ability)
+	if AAI_D_Settings.EntitySpawningAbilities[abilityName] then
+		Rule_AddOneShot(AAI_D_RefreshPosNeutralEntities, 0.25, {pos=context.target})
+	end
+	if AAI_CombatLog and AAI_Snare.isAbility[abilityName] and scartype(context.executer) == ST_SQUAD then
+		AAI_CombatLog_Cast(context.executer, abilityName)
+	end
+	if scartype(context.executer) == ST_SQUAD then
+		AAI_Snare.Cast(context.executer, abilityName)
+		AAI_Gun.NadeCast(context.executer, context.ability)
+	end
+	if scartype(context.executer) == ST_SQUAD and context.target then
+		AAI_Towing.AbilityAimed(context.executer, context.target)
+	end
+end
+function AAI_D_OnEntityParadropComplete(context)
+	AAI_D.AddNeutralEntityIfNeeded(context.entity)
+end
+function AAI_D_OnSquadItemPickup(context)
+	if AAI_D_Settings.PickupsThatSpawnEntities[BP_GetName(context.item)] then
+		Rule_AddOneShot(AAI_D_RefreshPosNeutralEntities, 0.25, {pos=Entity_GetPosition(context.entity)})
+	end
+	AAI_D.RemoveEntityIfNeeded(context.entity)
+end
+---What each player has lost and killed, per model or vehicle as it dies, weighed as a squad's cost is
+---weighed (`AAI_POI.WeighCost`), and each resource of it apart (`lmp`/`lmu`/`lfu` lost, `kmp`/`kmu`/`kfu`
+---killed). Read by the economy snapshot; the same for every AI kind.
+---@param context table
+local function aai_d_ledger(context)
+	local victim = context.victim
+	local owner = context.victimOwner
+	local squad = context.victimSquad
+	if not (victim and owner and squad) or Squad_IsOfType(squad, "airplane") then return end
+	local cost = Player_GetEntityBPCost(owner, Entity_GetBlueprint(victim))
+	local value = AAI_POI.WeighCost(cost)
+	if value <= 0.0 then return end
+	local ledger = AAI_D_Var.Ledger
+	if not ledger then
+		ledger = {}
+		AAI_D_Var.Ledger = ledger
+	end
+	local vi = World_GetPlayerIndex(owner)
+	ledger[vi] = ledger[vi] or { lost = 0.0, killed = 0.0 }
+	local vr = ledger[vi]
+	vr.lost = vr.lost + value
+	vr.lmp, vr.lmu, vr.lfu = (vr.lmp or 0.0) + cost.manpower, (vr.lmu or 0.0) + cost.munition, (vr.lfu or 0.0) + cost.fuel
+	local killer = context.killer
+	local killerOwner
+	if killer then
+		local st = scartype(killer)
+		if st == ST_ENTITY and not World_OwnsEntity(killer--[[@as Entity]]) then
+			killerOwner = Entity_GetPlayerOwner(killer--[[@as Entity]])
+		elseif st == ST_SQUAD and not World_OwnsSquad(killer--[[@as Squad]]) then
+			killerOwner = Squad_GetPlayerOwner(killer--[[@as Squad]])
+		end
+	end
+	if killerOwner then
+		local ki = World_GetPlayerIndex(killerOwner)
+		ledger[ki] = ledger[ki] or { lost = 0.0, killed = 0.0 }
+		local kr = ledger[ki]
+		kr.killed = kr.killed + value
+		kr.kmp, kr.kmu, kr.kfu = (kr.kmp or 0.0) + cost.manpower, (kr.kmu or 0.0) + cost.munition, (kr.kfu or 0.0) + cost.fuel
+	end
+end
+
+function AAI_D_OnEntityKilled(context)
+	aai_d_ledger(context)
+	if context.numRemainingEntities == 0 then
+		AAI_D.RemoveEntityIfNeeded(context.victim)
+	end
+end
+function AAI_D_OnEntityRecrewed(context)
+	AAI_D.RemoveEntityIfNeeded(context.entity)
+end
+function AAI_D_OnEntityAbandoned(context)
+	AAI_D.AddNeutralEntityIfNeeded(context.entity)
+end
+
+local function AAI_D_UpdateInteractableAreaInfo()
+	local minX, minZ, maxX, maxZ = TEUtils.GetWorldInteractableCoordBounds()
+	interactableHalfWidth     = math.max(math.abs(minX), math.abs(maxX))
+	interactableHalfHeight    = math.max(math.abs(minZ), math.abs(maxZ))
+	interactableWidth         = interactableHalfWidth  * 2.0
+	interactableHeight        = interactableHalfHeight * 2.0
+end
+
+local function AAI_D_Startup()
+	AAI_D_Update_SetDataSwitchVariables()
+end
+
+function AAI_D_PreInit()
+
+	AAI_D_UpdateInteractableAreaInfo()
+
+	---@class AAI_D_Dimensions
+	---@field X integer
+	---@field Y integer
+	---@field TotalCells integer
+	---@field CellX number
+	---@field CellY number
+	---@field CellXDiv number
+	---@field CellYDiv number
+	---@field Radius number
+	AAI_D_Dimensions = {}
+
+	---@type integer
+	AAI_D_Dimensions.X = 1
+	---@type integer
+	AAI_D_Dimensions.Y = 1
+	---@type integer
+	AAI_D_Dimensions.TotalCells = 1
+	---@type number
+	AAI_D_Dimensions.CellX = 1.0
+	---@type number
+	AAI_D_Dimensions.CellY = 1.0
+	---@type number
+	AAI_D_Dimensions.CellXDiv = 1.0
+	---@type number
+	AAI_D_Dimensions.CellYDiv = 1.0
+	---@type number
+	AAI_D_Dimensions.Radius = 1.0
+
+	AAI_D_Var = {
+
+		UpdateInitStage = 1,
+		EntityStagePlayer = 0,
+		EntityStageIndex = 1,
+		EntityStageBudget = 0,
+
+		SplitUpdateCount = 1,
+		SplitUpdateStep = 1,
+		SplitUpdateSquads = {},
+
+		---@type table<integer, Entity?>
+		HQs = {},
+		---@type table<integer, Position>
+		HQPositions = {},
+		TeamPlayerCount = {0, 0},
+
+		---@type table<EntityID, true>
+		SeenNeutralEntities = {},
+		CurNeutralEntityIndex = 0,
+
+		---@type table<AAI_GridIndex, number>
+		DataHistory = {},
+
+		---@type table<AAI_GridIndex, number>
+		DataATHistory = {},
+
+		DataSwitch = false,
+
+		-- The weight types the grids and per-type tables were laid out for; a save from a build with
+		-- another count is migrated on restore.
+		WeightTypeCount = AAI_D_WeightType.Count,
+
+		---@type table<AAI_GridIndex, number>
+		Data1 = {},
+		---@type table<AAI_GridIndex, number>
+		Data2 = {},
+
+		---@type table<integer, table<BPName, integer>>
+		SBPCount1 = {},
+		---@type table<integer, table<BPName, integer>>
+		SBPCount2 = {},
+
+		---@type table<integer, table<BPName, integer>>
+		EBPCount1 = {},
+		---@type table<integer, table<BPName, integer>>
+		EBPCount2 = {},
+
+		---@type table<integer, table<AAI_D_WeightType, number>>
+		TotalWeights1 = {{}, {}},
+		---@type table<integer, table<AAI_D_WeightType, number>>
+		TotalWeights2 = {{}, {}},
+
+		---@type table<integer, table<AAI_D_WeightType, number>>
+		TeamTotalWeights = {{}, {}},
+
+		---@type number[] per player, the floor part of its AntiTank total (AAI_D_Settings.ATFloorPart)
+		ATFloor1 = {},
+		---@type number[]
+		ATFloor2 = {},
+		---@type number[] per team, the same as TeamTotalWeights holds its totals
+		TeamATFloor = { 0.0, 0.0 },
+		---@type number[] per player, its AntiTank from units of AAI_D_Settings.HardATWeight and up
+		HardAT1 = {},
+		---@type number[]
+		HardAT2 = {},
+		---@type number[] per team
+		TeamHardAT = { 0.0, 0.0 },
+
+		---@type table<SquadID, table<AAI_D_WeightType, number>>
+		SquadWeights1 = {},
+		---@type table<SquadID, table<AAI_D_WeightType, number>>
+		SquadWeights2 = {},
+
+		---@type table<EntityID, table<AAI_D_WeightType, number>>
+		EntityWeights1 = {},
+		---@type table<EntityID, table<AAI_D_WeightType, number>>
+		EntityWeights2 = {},
+
+		---@type table<integer, EntityID[]>
+		ConvertedBuildings = {},
+
+		---@type number[] strongest weight a cell has held, undecayed
+		Belief = {},
+		---@type number[] game time each belief was last refreshed; age is read against it
+		BeliefSeen = {},
+		---@type integer[] gridIndex -> cycle it was last listed in
+		BeliefStamp = {},
+		---@type integer[] cells written this cycle, the only ones the fold visits
+		BeliefTouched = {},
+		BeliefTouchedCount = 0,
+		BeliefStampId = 1,
+		---@type integer[] every cell still holding belief, observed or only remembered
+		BeliefLive = {},
+		---@type table<integer, true>
+		BeliefLiveIn = {},
+		BeliefLiveCount = 0,
+
+		AveragePosCache = {},
+		AveragePosCacheUpdateTime = {},
+
+		---@type SpatialGrid
+		QT_Buildings            = SpatialGrid:new(0.0, 0.0, interactableWidth, interactableHeight),
+		---@type SpatialGrid
+		QT_Pickups              = SpatialGrid:new(0.0, 0.0, interactableWidth, interactableHeight),
+		---@type SpatialGrid
+		QT_AbandonedTeamWeapons = SpatialGrid:new(0.0, 0.0, interactableWidth, interactableHeight),
+		---@type SpatialGrid
+		QT_Wreck                = SpatialGrid:new(0.0, 0.0, interactableWidth, interactableHeight),
+		---@type SpatialGrid
+		QT_Bridges              = SpatialGrid:new(0.0, 0.0, interactableWidth, interactableHeight),
+		---@type SpatialGrid
+		QT_Destructible         = SpatialGrid:new(0.0, 0.0, interactableWidth, interactableHeight),
+		---@type SpatialGrid
+		QT_BarbedWire           = SpatialGrid:new(0.0, 0.0, interactableWidth, interactableHeight),
+
+		---@type SpatialGrid[]
+		RecentBarrages = {
+			SpatialGrid:new(0.0, 0.0, interactableWidth, interactableHeight),
+			SpatialGrid:new(0.0, 0.0, interactableWidth, interactableHeight),
+		},
+	}
+
+	AAI_D_Var.DataCur          = AAI_D_Var.Data1
+	AAI_D_Var.SBPCountCur      = AAI_D_Var.SBPCount1
+	AAI_D_Var.EBPCountCur      = AAI_D_Var.EBPCount1
+	AAI_D_Var.TotalWeightsCur  = AAI_D_Var.TotalWeights1
+	AAI_D_Var.SquadWeightsCur  = AAI_D_Var.SquadWeights1
+	AAI_D_Var.EntityWeightsCur = AAI_D_Var.EntityWeights1
+
+	for i=1,World_GetPlayerCount() do
+		AAI_D_Var.SBPCount1[i] = {}
+		AAI_D_Var.SBPCount2[i] = {}
+		AAI_D_Var.EBPCount1[i] = {}
+		AAI_D_Var.EBPCount2[i] = {}
+		AAI_D_Var.ConvertedBuildings[i] = {}
+	end
+end
+
+function AAI_D_OnInit()
+	for i=0,World_GetNumEntities()-1 do
+		AAI_D.AddNeutralEntityIfNeeded(World_GetEntity(i))
+	end
+
+	AAI_D_Startup()
+
+	--print(string.format("[ai] Interactable area: %.1f %.1f", interactableWidth, interactableHeight))
+	--print("[ai] Grid cells: "..AAI_D_Dimensions.TotalCells)
+
+	AAI_D.SetDimensions(AAI_D_Settings.Init_Dimensions_X, AAI_D_Settings.Init_Dimensions_Y)
+	AAI_D_ResetupData()
+
+	AAI_D_Update_DataSwitch()
+	AAI_D_Update_NeutralEntity()
+	while not AAI_D_Update_EntityStep() do end
+	AAI_D_Update_InitStep()
+
+	Rule_AddGlobalEvent(AAI_D_OnAbilityExecuted       , GE_AbilityExecuted)
+	Rule_AddGlobalEvent(AAI_D_OnEntityParadropComplete, GE_EntityParadropComplete)
+	Rule_AddGlobalEvent(AAI_D_OnSquadItemPickup       , GE_SquadItemPickup)
+	Rule_AddGlobalEvent(AAI_D_OnEntityKilled          , GE_EntityKilled)
+	Rule_AddGlobalEvent(AAI_D_OnEntityRecrewed        , GE_EntityRecrewed)
+	Rule_AddGlobalEvent(AAI_D_OnEntityAbandoned       , GE_EntityAbandoned)
+end
+
+---A per-type table resized to `count`: missing types read 0, types past it are dropped.
+---@param w table<AAI_D_WeightType, number>?
+---@param was integer
+---@param count integer
+local function aai_d_resizeWeights(w, was, count)
+	if not w then return end
+	for t = 1, count do
+		if w[t] == nil then w[t] = 0.0 end
+	end
+	for t = count + 1, was do w[t] = nil end
+end
+
+---A save laid out for another number of weight types (one from before Snare has 9). The grids are
+---indexed cell x Count, so both are re-zeroed in place and the AI reads an empty map for a data
+---cycle; the belief field, indexed the same way, starts over; every per-type table is resized.
+---Without this the first read past the old layout is arithmetic on nil.
+local function aai_d_migrateWeightTypes()
+	local was = AAI_D_Var.WeightTypeCount or 9
+	local count = AAI_D_WeightType.Count
+	if was == count then return end
+	local cells = AAI_D_Dimensions.TotalCells
+	local last = cells * count + 1
+	local d1, d2 = AAI_D_Var.Data1, AAI_D_Var.Data2
+	for i = 1, last do
+		d1[i] = 0.0
+		d2[i] = 0.0
+	end
+	for i = last + 1, cells * was + 1 do
+		d1[i] = nil
+		d2[i] = nil
+	end
+	for i = 1, World_GetPlayerCount() do
+		aai_d_resizeWeights(AAI_D_Var.TotalWeights1[i], was, count)
+		aai_d_resizeWeights(AAI_D_Var.TotalWeights2[i], was, count)
+	end
+	aai_d_resizeWeights(AAI_D_Var.TeamTotalWeights[1], was, count)
+	aai_d_resizeWeights(AAI_D_Var.TeamTotalWeights[2], was, count)
+	-- Keyed by id, and each entry is resized on its own, so the order the walk takes is immaterial.
+	for _, store in ipairs({ AAI_D_Var.SquadWeights1, AAI_D_Var.SquadWeights2,
+			AAI_D_Var.EntityWeights1, AAI_D_Var.EntityWeights2 }) do
+		for _, w in pairs(store) do aai_d_resizeWeights(w, was, count) end
+	end
+	local poi = AAI_POI_Var
+	if poi then
+		for _, store in ipairs({ poi.Units or {}, poi.OwnUnits or {} }) do
+			for _, unit in pairs(store) do aai_d_resizeWeights(unit.weights, was, count) end
+		end
+	end
+	AAI_D_Var.Belief, AAI_D_Var.BeliefSeen, AAI_D_Var.BeliefStamp = {}, {}, {}
+	AAI_D_Var.BeliefTouched, AAI_D_Var.BeliefTouchedCount = {}, 0
+	AAI_D_Var.BeliefLive, AAI_D_Var.BeliefLiveIn, AAI_D_Var.BeliefLiveCount = {}, {}, 0
+	AAI_D_Var.WeightTypeCount = count
+	print(sformat("[ai] weight types %d -> %d: data grids and belief field restarted", was, count))
+end
+
+function AAI_D_OnGameRestore()
+	AAI_D_UpdateInteractableAreaInfo()
+	aai_d_migrateWeightTypes()
+	-- A save from before the floor totals: they fill from the next data cycle.
+	if not AAI_D_Var.ATFloor1 then
+		AAI_D_Var.ATFloor1, AAI_D_Var.ATFloor2, AAI_D_Var.TeamATFloor = {}, {}, { 0.0, 0.0 }
+	end
+	if not AAI_D_Var.HardAT1 then
+		AAI_D_Var.HardAT1, AAI_D_Var.HardAT2, AAI_D_Var.TeamHardAT = {}, {}, { 0.0, 0.0 }
+	end
+	AAI_D_Startup()
+end

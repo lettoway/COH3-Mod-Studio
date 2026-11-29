@@ -1,0 +1,974 @@
+local max = math.max
+
+local TeamIndex = TEUtils.TeamIndex
+local IsSquadVehicle = TEUtils.IsSquadVehicle
+local sqrt = math.sqrt
+local sformat = string.format
+
+local eps = 0.001
+local aai_si_watch = {} -- scratch for the set-up gun's watch query, reused per call
+
+---@param lockStatus AAI_LockStatus
+---@return string
+function AAI_LockStatusToString(lockStatus)
+	for i,v in pairs(AAI_LockStatus) do
+		if v == lockStatus then return i end
+	end
+	return "None"
+end
+
+---@class AAI_C_PullbackCounterInfo : class
+---@field count integer
+---@field decreaseTimer number
+---@field increaseTimer number
+AAI_C_PullbackCounterInfo = {
+	__skipsave = true,
+}
+
+---@return AAI_C_PullbackCounterInfo
+function AAI_C_PullbackCounterInfo:new()
+	local o = {
+		count = 0,
+		decreaseTimer = 0.0,
+		increaseTimer = 0.0,
+	}
+	o.__index = self
+	setmetatable(o, o)
+	return o
+end
+
+function AAI_C_PullbackCounterInfo:TryIncrease()
+	local gameTime = World_GetGameTime()
+	if self.increaseTimer < gameTime then
+		self.count = self.count + 1
+		self.decreaseTimer = gameTime + AAI_Personality.Pullback_RecentPullbackCounterDecreasePeriod
+		self.increaseTimer = gameTime + AAI_Personality.Pullback_RecentPullbackCounterIncreasePeriod
+	end
+end
+
+function AAI_C_PullbackCounterInfo:TryDecrease()
+	local gameTime = World_GetGameTime()
+	if self.decreaseTimer < gameTime then
+		self.count = max(0, self.count - 1)
+		self.decreaseTimer = gameTime + AAI_Personality.Pullback_RecentPullbackCounterDecreasePeriod
+		self.increaseTimer = gameTime + AAI_Personality.Pullback_RecentPullbackCounterIncreasePeriod
+	end
+end
+
+function AAI_C_PullbackCounterInfo:Reset()
+	self.count = 0
+	self.decreaseTimer = 0.0
+	self.increaseTimer = 0.0
+end
+
+---@class AAI_C_UnitControlTargetInfo : class
+---@field active boolean
+---@field setupPos Position
+---@field headingPos Position
+---@field resetupTime number
+---@field activatedAt number game time the setup was chosen, so its age can be judged
+AAI_C_UnitControlTargetInfo = {}
+
+---@param o AAI_C_UnitControlTargetInfo?
+---@return AAI_C_UnitControlTargetInfo
+function AAI_C_UnitControlTargetInfo:new(o)
+	o = o or {}
+
+	o.active = false
+	o.setupPos = World_Pos(0.0, 0.0, 0.0)
+	o.headingPos = World_Pos(0.0, 0.0, 0.0)
+	o.activatedAt = 0.0
+
+	o.__index = self
+	setmetatable(o, o)
+	return o
+end
+
+---@param setupPos any
+---@param headingPos any
+function AAI_C_UnitControlTargetInfo:Activate(setupPos, headingPos)
+	self.active = true
+	self.setupPos = setupPos
+	self.headingPos = headingPos
+	local now = World_GetGameTime()
+	self.resetupTime = now + 7.5
+	self.activatedAt = now
+end
+
+---@class AAI_SquadInfo : AAI_UnitInfo
+---@field bunkerFireAt number? the next game time its anti-tank gun reads the team's remembered bunkers (AAI_C.BunkerFire)
+---@field squad Squad
+---@field squadID SquadID
+---@field retreatType AAI_RetreatType
+---@field taskingType AAI_C_MilitaryTargetType
+---@field roleName string? the blueprint name its role is read under (AAI_SquadInfo:UpgradeRole)
+---@field pullBackThreshold number
+---@field pullBackThresholdInCombat number
+---@field task AAI_C_MilitaryPoint?
+---@field fightAt number? game time it was last in a fight, not retreating (Tasking_FightFollow*)
+---@field fightSince number? game time its present fight began, after PullBack_FightGap out of one
+---@field ldOwn number? health it has lost in that fight, from the fight list's reads (AAI_Help.LedgerAdd)
+---@field ldFoe number? health its foes have lost in it
+---@field ldSince number? the fightSince the two belong to
+---@field coverFace number? its last cover read's side where it stood (GetCoverFacingAt), for the pullback's cover hold
+---@field coverFaceAt number? game time of that read
+---@field coverFaceX number? where it stood then
+---@field coverFaceZ number?
+---@field gunShotAt number? game time a set-up machine gun was last among its attackers
+---@field fightCapID EntityID? the point it was sent to take from a fight (AAI_C.FightCaptureSend); its cover is in the circle
+---@field fightCapAt number? game time it was sent there
+---@field fightCapStand Position? its stand in that circle (AAI_C.FightCaptureCover), kept while the threat holds its side
+---@field fightCapTX number? the threat's direction from the flag when the stand was chosen
+---@field fightCapTZ number?
+---@field fightCapWalk number? the fightCapAt whose walk the combat release has dropped (AAI_SquadInfo:Update)
+---@field holderFightAt number? when the fight the combat release weighed it in began (AAI_C.CombatKeep); nil out of one
+---@field holderFightKeep boolean? what AAI_C.CombatKeep decided for that fight
+---@field taskWalkLost boolean? a fight or cover move took its walk while it kept its task: the task update walks it on
+---@field lineCapAt number? game time a line sent it to take its point (AAI_C.LinePointCapture); the fight capture of that time is the line's
+---@field stallCutID integer? the lone enemy squad it was sent across the way home of (Stall_CutRatio, AAI_Help.StallCutSend)
+---@field stallCutAt number? game time it was sent
+---@field stallShedAt number? game time a line facing a lone enemy squad shed it for the ground (AAI_C.LineStallShed)
+---@field taskMovePos Position?
+---@field taskArrivalLockTime number
+---@field entityToPickUp EntityID
+---@field movePos Position
+---@field coverDest Position? the last cover order's destination; movePos is this table while that order stands
+---@field coverDestValue number? that destination's score when it was ordered
+---@field coverDestT number? its terrain cover as the search that chose it read it (GetCoverRawAt)
+---@field coverDestO number? its object cover, likewise
+---@field coverDestDX number? the direction that cover faces, likewise
+---@field coverDestDZ number?
+---@field fastIn boolean? on the fast stop's list (AAI_C.FastEnrol)
+---@field fastKind AAI_C_FastKind? why it is on it
+---@field fastLevel number? the cover grade its walk is going to
+---@field fastMove Position? the order it was enrolled against; another order takes it off
+---@field fastUntil number? when it comes off the list regardless
+---@field fastFromX number? where the walk began
+---@field fastFromZ number?
+---@field fastSeenD number? the nearest enemy's distance when last measured
+---@field fastSeenAt number? and when
+---@field fastThreatX number? what its cover is taken against
+---@field fastThreatZ number?
+---@field fastFightAt number? the fight distance its walk may stop at (AAI_C.FastFightAt)
+---@field fastDestCover number? the cover value where its walk goes, for AAI_C.FastFightHere and AAI_C.FastWalkOn
+---@field fastWalked boolean? this walk has already been priced walking on past a stop (logged once)
+---@field assaultCommitUntil number? until when its last assault stops only on a clear turn
+---@field companyGoUntil number? until when it goes in with the company a squad's assault was taken with (AAI_C.CompanyGo)
+---@field companyTarget integer? the enemy squad that company is going at
+---@field sniperGoUntil number? until when it goes at an enemy sniper with the team's company (AAI_C.SniperGo)
+---@field sniperGoID integer? that sniper
+---@field sniperGoX number? where that sniper was last seen
+---@field sniperGoZ number?
+---@field fastHoldUntil number? stopped inside point-blank range or at the fight distance: no walk is ordered before this
+---@field defendTime number
+---@field assaultTime number
+---@field assaultLockTimer number
+---@field formationLockTimer number
+---@field pullbackLockTimer number
+---@field trackUntil number? until when a steered strike's marker is not answered again (AAI_C.TrackStep)
+---@field engineerControlLockTimer number
+---@field unblobTimer number
+---@field attackers integer how many enemies the engine named as shooting at it, last update
+---@field stopFire { name: string, carrier: EntityID, at: boolean }[]? the weapons it has to stand still to fire, off its members' hardpoints
+---@field stopFireAt number? when that was last read
+---@field stopFireCount integer? the member count it was read at
+---@field stopFireReadyAt number? game time that weapon can fire again, kept across a replan
+---@field stopFireReadyFor EntityID? the carrier that cooldown belongs to
+---@field assaultTargetID SquadID | EntityID the target the assault bearing was laid out from
+---@field assaultTargetType ScarType ST_SQUAD or ST_ENTITY, what that id names
+---@field assaultPointBlank boolean whether this episode closes to point-blank range
+---@field assaultBearingX number unit vector from the target to the assault destination
+---@field assaultBearingZ number
+---@field assaultBearingUntil number game time the bearing is kept to, refreshed by each assault
+---@field gunGoUntil number? game time its push's storm on a machine gun is carried to (AAI_C.Storming)
+---@field stormGoAt number? game time its push's storm on a machine gun goes in (aai_c_formationPush)
+---@field pushAimX number? its own place on its push's front (aai_c_formationPush)
+---@field pushAimZ number?
+---@field pushCoverAt number? game time a push member may next look for cover (AAI_C.PushMemberCover)
+---@field pushRetask boolean? its push has ended: out of combat it takes a new task from where it stands
+---@field groundRelease number? when it was released for the ground: the capture dispatcher's next pass has it
+---@field frontAt {x: number, z: number, fx: number?, fz: number?, untilT: number?, fid: integer?, fs: number?, help: boolean?}? a machine gun's front spot it was sent to, the way it faces from there, until when it is kept, the fight it went for (its squad id and the fight's start, AAI_C.GunFightLost), and whether it is a help walk unit control carried on (AAI_C.GunFrontControl, unit control)
+---@field pushHold integer? the push (AAI_C_Var.breakthroughSerial) it holds its green cover in, going on when it no longer holds it
+---@field captureHandover number? game time until which it holds a point for the squad taking it over (AAI_C.CaptureDispatch)
+---@field handoverTo integer? the squad taking its point over
+---@field captureRetask boolean? its point was handed over: out of combat it takes a new task from where it stands
+---@field slotAt number? game time it last took a point's capturer slot, for the recorder's `cap ev=drop` rows
+---@field slotSrc string? how it took that slot: `cap` or `fcap` from the dispatcher (AAI_C.CaptureGive), `back`, `task`
+---@field stormX number? that gun's position
+---@field stormZ number?
+---@field stormHX number? its heading
+---@field stormHZ number?
+---@field stormRange number? its range
+---@field stormSide integer? the flank this squad goes round, 1 the gun's left, -1 its right
+---@field localFightUntil number? game time its line's local fight marks it to (AAI_C.FormationLocalFight)
+---@field localBackUntil number? game time before which that fight does not step it back again
+---@field exAt number? game time of its last exchange read (AAI_Exchange.Evaluate)
+---@field exStall number? that read's stall: its best in-fight option's E less its best way out's
+---@field exAssault number? that read's assault E less its best cover option's
+---@field exNu number? that read's square-law weight
+---@field exV number? that read's share of the enemy's fire from squads none of ours can hurt
+---@field exBestX number? the best cover spot that read found, nil for staying
+---@field exBestZ number?
+---@field exBestE number? its E
+---@field exBestT integer? its terrain cover grade
+---@field exBestO integer? its object cover grade
+---@field lineKey integer? the line read it is part of (AAI_Exchange.LineRead)
+---@field lineUntil number? until when that read's verdict stands
+---@field lineGain number? that read's body move, a gain in HP over staying
+---@field lineAt number? when it was read, or when this squad last priced its spot
+---@field lineE number? this squad's own E for its line spot, since the read
+---@field lineSpot Position? where a body verdict steps this squad back to
+---@field lineClaims table<SquadID, Position>? the line's spots, for the crowd read
+---@field lineIds integer[]? the squads of that read
+---@field groundSortie integer? the ground sortie it is out on (AAI_Tasking.SortieOf)
+---@field groundGone integer? the sortie it left for another errand (AAI_C.ErrandTake), which that sortie reads as `errand`
+---@field groundStayFrom number? game time its sortie took the ground
+---@field groundStayUntil number? until when its plan carries the ground it took (AAI_Tasking.GroundPlan)
+---@field groundAvoidUntil number? until when its task draws read where sorties were beaten back
+---@field boVid integer? the vehicle it last backed off from, while remembered (AAI_Backoff.Recall)
+---@field boX number? where that vehicle is believed to be: where it is seen, else where it was last seen
+---@field boY number?
+---@field boZ number?
+---@field boR number? that vehicle's reach: its range and Backoff_Margin
+---@field boArm boolean? backed off from as armour, which a weapon picked up since answers
+---@field boT number? game time the team last saw that vehicle
+---@field boUntil number? game time its reach stops being banned (Backoff_Remember)
+---@field boRetreat boolean? stamped by a retreat: the ban starts when the squad is back in action
+---@field boCoverX number? the green cover it is walking to against a vehicle, instead of leaving
+---@field boCoverZ number?
+---@field boCoverUntil number? game time that walk and its hold end
+---@field taskFire number? the share of its health the straight walk to its task cost in the team's remembered guns'
+---fire when the task was given (AAI_C.WalkFire); the keep chain weighs the task again once it costs Danger_FireRepick more
+---@field fireNow number? that walk's fire at the last keep read
+---@field arcHoldUntil number? game time its hold in a gun's arc is read again (AAI_C.ArcHold)
+---@field arcHoldGun string? that gun's danger key
+---@field hmgExitUntil number? game time an assault's queued way out of a gun's arc is kept to
+---@field hmgExitSide integer? the flank side that way out was laid for
+---@field assaultHMGSide integer? which side of a set-up machine gun target the episode closes from, -1 or 1
+---@field rtLean boolean? its assault bearing was turned toward the target's way home (AAI_Retreat.Lean)
+---@field rtID integer? the nearest retreating enemy squad it saw at its last update (AAI_Retreat.Split)
+---@field rtD number? how far off that squad was
+---@field chaseID integer? the retreating squad it last chased (AAI_Retreat.Chase)
+---@field chaseAt number? game time of that chase's last order
+---@field chaseX number? where that chase began
+---@field chaseZ number?
+---@field chaseDest Position? that chase's last order, while it may still be walking it
+---@field breakthrough boolean
+---@field jointAssaultTimer number While this stands, the squad went in alongside others
+---@field ridingID SquadID|integer the transport this squad was told to board or rides in; 0 on foot
+---@field ridingSince number when it was told to board
+---@field boardingUntil number a transport waits for its riders until this
+---@field boardExpect integer how many riders it waits for
+---@field unloadUntil number an unload order stands until this before the check may repeat it
+---@field unloadWhy string? why a carrier last let its riders off (AAI_C.TransportUnload)
+---@field manNext number when an empty transport next looks for a rider
+---@field tpN integer squads a carrier holds, towed guns left out (AAI_C.TransportRead)
+---@field tpFire integer of those, riders that fire from it
+---@field tpDrop integer of those, riders whose disembark bonus is ready
+---@field tpKeep integer of those, riders that fire from it or wait for their drop
+---@field tpSeats integer the carrier's squad seats
+---@field tpReadAt number when the carrier was last read
+---@field tripHomeUntil number a carrier leaving the field for repairs stays leaving until this
+---@field lastCarrierID SquadID|integer the carrier a rider last left; 0 for none
+---@field leftCarrierAt number? when a rider was last let off a carrier
+---@field dropBonusAt number? when a drop rider was last seen with its disembark bonus up
+---@field ridingUntil number? a rider walking to its carrier is the boarding order's until this
+---@field carryX number? where a carrier takes the riders it picked up on their way (AAI_C.TransportDuty)
+---@field carryZ number?
+---@field carryUntil number? a carry that has not arrived by this is a fault: its riders get off where it stands
+---@field twApproach number a team weapon's approach read this update, 0..1
+---@field homeTrip { hp: number, at: number?, crew: number?, dest: AAI_RefitPick? }? a trip home for health under way (AAI_C.FHomeTrip); `dest` the place it walks to, the HQ for none
+---@field refitTrip AAI_RefitTrip? a walk to a place that reinforces or heals it, under a Retreat lock (AAI_Refit.TripStep)
+---@field refitPick AAI_RefitPick? the place the hurt read priced this update, for AAI_Refit.Send
+---@field refitPickAt number? when refitPick was priced
+---@field refitHold { crew: number, since: number }? a finished retreat's wait for men away from the HQ (AAI_C.RetreatHoldEnds)
+---@field refitStation true? a vehicle that reinforces is standing for a forward retreat point (AAI_Refit.Station)
+---@field refitRetreated true? an engineer whose retreat ended under EngineerControl, held for men as any squad (AAI_C.FEngineerControl)
+---@field lastClosestSeenEnemyDistance number? the closest enemy the team saw at the last update (99999 for none)
+---@field hunt { vid: integer, x: number, z: number, vx: number, vz: number, t: number, emp: boolean?, atkAt: number? }? an anti-tank gun's hunt under way (AAI_C.ATHunt); `emp` on an emplacement, `atkAt` its last fire order
+---@field huntEvalAt number? when the hunt is read again
+---@field huntUntil number? a line's fill leaves the gun alone until then
+---@field homeNoGain integer? the crew a trip home was let go at because nothing at home healed it
+---@field healLook { hp: number?, at: number?, crew: number? }? the running look (AAI_C.HealLook) of a squad a finished retreat holds
+---@field teamWeapon boolean? carries a team weapon and is not a vehicle, read at its last task search
+---@field taskVehicle boolean? is a vehicle, read at its last task search
+---@field leanScale number? its last task search's centre lean times that search's spread (0: none)
+---@field flankSplitUntil number? game time its half of a split swing (AAI_Flank) still runs until
+---@field isoGoalX number? a fixture's goal for it (AAI_Isolate.tasking, AAI_C.IsolatedGoal)
+---@field isoGoalZ number?
+---@field isoGoalAt number? game time it starts for the goal
+---@field isoGoalR number? how near the goal counts as there, 6 m when nil
+---@field isoGoalAttack boolean? attack-move there rather than walk
+---@field isoFree boolean? a fixture's gun given no goal: out of combat it keeps up with its front (AAI_C.GunFrontControl)
+---@field helpState string? "walk" | "hold" while it helps a friend's fight (aai_help.scar), nil otherwise
+---@field helpID integer? the friend's squad id
+---@field helpSince number? when the friend's fight began, which tells that fight from a later one
+---@field helpT number? when this walk began
+---@field helpUntil number? a walk is given up, or a hold ends, after this
+---@field helpX number? the spot it walks to
+---@field helpZ number?
+---@field helpFX number? where the friend stood when the spot was chosen
+---@field helpFZ number?
+---@field helpEX number? the friend's foe it faces
+---@field helpEZ number?
+---@field helpLast integer? the friend it last helped, not gone back to while that fight lasts
+---@field helpLastSince number?
+---@field walkInUntil number? helping's own: until then an enemy merely near does not count as contact
+---@field diveTimer number While this stands, the theatre read licensed spending this unit
+---and holds to it -- half a joint assault turning back leaves the other half in the open.
+---@field slotKeepOut number? metres a vehicle's line slot was pulled back out of enemy armour's reach (AAI_C.ArmorKeepOut)
+---@field committedPush boolean In a push the team committed to: a large army going at
+---something it is not outmatched by. Set on every member for the push's duration and cleared
+---with `breakthrough`. Read it to make any behaviour bolder while it stands.
+---@field breakthroughTimer number
+---@field pushPinnedUntil number? A stopped push left it fighting too close to break off: its fight asks for
+---help first until then (Help_PushPinned).
+---@field vehicleRetreatTimer number
+---@field rootHoldUntil number? no rooting toggle is switched on before this (AAI_C.BeforeMove)
+---@field rootCastAt number? game time a rooting toggle was last switched on (AAI_C.FRootingToggle)
+---@field vehicleFacingTimer number
+---@field vehicleEngineerRequestTime number
+---@field pullbackCounterInfo AAI_C_PullbackCounterInfo
+---@field unitControlTargetInfo AAI_C_UnitControlTargetInfo
+---@field cucSetting AAI_CombatUnitControlSetting
+---@field repairActions AAI_Ability[]?
+---@field ecSetting table?
+---@field vcSetting AAI_C_VehicleSetting
+---@field vcRetreatSetting AAI_C_VehicleRetreatSetting
+---@field isIdle boolean Set by the priority pass; read by the cohort sweep.
+---@field pqIndex integer Its slot in the priority queue this pass.
+---@field dpsLose number? the losing side of its last exchange read, health a second
+---@field dpsTtd number? seconds that exchange gives it to live
+---@field giveGroundUntil number? a team weapon gives ground at most once until this
+---@field holdUntil number? holding its spot until this
+---@field idleSince number? out of orders since this
+---@field aloneSince number? without company since this
+---@field taskSince number? when its current task was given
+---@field capturedID EntityID? the point it just took and is guarding
+---@field screenID EntityID? the point it stands ahead of as a screen (Tasking_CaptorScreen)
+---@field keepNeed number? its point's defence need without it, at its last keep read (AAI_C.KeepDefence)
+---@field keepID EntityID? the point that read was of
+---@field defendID EntityID? the held point the capture dispatcher sent it to stand on (Capture_DefendShare)
+---@field defendWalkAt number? game time it may next be walked back into that point's circle
+---@field defendFlowUntil number? walking on through a defended point until this at most (AAI_C.DefendFlowing)
+---@field taskPassedID EntityID? a point the front has passed, weighed down for a while
+---@field taskPassedUntil number? until when
+---@field pullbackHoldUntil number? no assault before this after a pullback
+---@field gunAvoidUntil number? a gun plan's avoid holds this long
+---@field gunNerve number? a team weapon's drawn tolerance for the danger it holds in
+---@field gunNade number? grenades coming at a team weapon at its last danger read, 0..1 (AAI_Gun.NadeThreat)
+---@field drawInUntil number? a gun deployed for a draw-in (AAI_C.DrawIn) is held where it stands until then
+---@field gunClosing number? how fast its closest enemy closes on a team weapon, averaged (AAI_C.GunClosingUpdate)
+---@field gunScreen number? the share of the infantry on a team weapon its friends could screen, this update (AAI_C.GunScreen)
+---@field setupSeenAt number? when its set-up spot was last seen by the enemy
+---@field sn AAI_Sniper_State? a sniper's own control state (AAI_Sniper.Control)
+---@field sightlineOpen number? how open the ground before its set-up is
+---@field sightlineSetup boolean? whether it set up by the sightline read
+---@field gunOrderAt number? when its control last turned it or set it up (AAI_Gun.Ordered)
+---@field gunOrderUp boolean? whether it stood set up then
+---@field gunAutoAt number? since when its shooter has held a target while packed, or an attack-move set it up
+---@field gunArcAt number? when something it sees last stood in its arc and reach
+---@field gunArcSince number? since when something has stood there without a break
+---@field gunWalkUntil number? its own control's walk is kept until this
+---@field gunWalkKind string? what that walk is for: "sight", "up"
+---@field gunUpAt number? no move-up read before this
+---@field lineGun {c: number, front: number, shift: number}? a line machine gun's last concentration read (AAI_C.LineGunAnchor)
+---@field escortUntil number? its gun escort stands until this
+---@field scootUntil number? moving off a shelled spot until this
+---@field markUntil number? it marks where it was exposed at most once until this
+---@field lastPushable boolean? its last read could push in
+---@field rushDominant boolean? the fight in front reads as one to rush together
+---@field standoffTerm number? the Standoff back-out term AssessDanger added (AAI_C.CloseInWant), left out of the assault read
+---@field assaultRoute { id: integer, at: number, walk: number }? the last target walk read through the node graph
+---@field rushCompany integer? the company it would rush with
+---@field rushDest Position? a vehicle's last rush destination
+---@field diveAllIn boolean? a dive committed past its abort read
+---@field diveCooldownUntil number? no dive before this
+---@field diveSeenATOk boolean? the anti-tank in sight allowed the dive
+---@field diveHp0 number? health when the dive under way began (AAI_C.DiveBegin)
+---@field diveTargetID SquadID? the enemy vehicle the dive under way was taken against
+---@field diveOpenUntil number? the dive under way drives in until then, unless answered (AAI_C.DiveWindow)
+---@field pounceUntil number? a member its team's pounce drives until then (AAI_PounceAction): its retreat demand is held
+---@field pounceCooldown number? no pounce takes it before then (AAI_Pounce.Free)
+---@field pounceTid SquadID? the target of the pounce it joins by its fire until pounceFireUntil (AAI_Pounce.Target)
+---@field pounceFireUntil number?
+---@field lockNext AAI_LockStatus? while its action is ended for another lock (Lock, Unlock): that lock
+---@field raidBar number? the bar its raid had to clear
+---@field raidMode string? how the raid goes in
+---@field raidSide number? which side it goes round
+---@field raidFlank number? the flank chosen
+---@field raidDest Position? where the raid drives
+---@field raidGunID SquadID? the gun the raid is on
+---@field raidOrderAt number? when the raid order was last given
+---@field raidUntil number? the raid lasts until this
+---@field pinGunID SquadID? the gun it pins
+---@field pinDest Position? where it pins from
+---@field pinUntil number? the pin lasts until this
+---@field pinRaider SquadID? the raider its pin covers
+---@field repairNerve number? a hurt vehicle's drawn nerve before it goes for repairs
+---@field repairPointUntil number? until when it keeps the spot it waits on for repairs (AAI_C.RepairPoint)
+---@field repairPointX number? that spot
+---@field repairPointY number?
+---@field repairPointZ number?
+---@field repairPointNext number? when a refused repair point is read again
+---@field repairTargetID integer? the unit an engineer is sent to repair
+---@field builderFreeAt number? no builder job before this, after it backed out of one
+---@field pdWall integer? walls it has asked for, which step its PointDefence_Share sequence
+---@field pdWire integer? the same for its wire
+---@field pdWallPoint EntityID? the held point whose wall it has been ordered to build
+---@field pdChainPoint EntityID? the held point whose wall it has just built, and wires next (PointDefence_ChainTime)
+---@field pdChainUntil number? until when
+---@field pdChainFrom number? the game time its wall stood: the chain reads from the next update
+---@field pdChainLine Position[]? its wall's order line, the two ends chainWaiting reads the wall on
+---@field pdChainLeft number? while it fights: the chain's time left when the fight began (AAI_C.PauseChain)
+---@field pdWirePoint EntityID? the held point whose wall's wire it has been ordered to lay
+---@field pdWireUntil number? the chain's end, when that order came from the chain (AAI_C.ChainedWire)
+---@field pdChainOnly boolean? set while AAI_C.ChainedWire runs: a wire read orders the chained wall's wire or nothing
+---@field shiftUntil number? a standing vehicle shifts off its spot at most once until this
+---@field spot { pos: Position, till: number, tx: number, tz: number }? a standing vehicle's chosen spot
+---@field dwell number? how long a vehicle has stood exposed, weighted
+---@field dwellX number? where that started
+---@field dwellZ number?
+---@field dwellT number? and when
+---@field holdFaceNext number? the next hold turn is not before this
+---@field holdFaceUntil number? the hold turn runs until this
+---@field atVehicleSince number? an anti-tank squad has had a vehicle in reach since this
+---@field hmgReachSince number? a set-up machine gun has had its closest enemy in reach since this
+---@field arcDir Position? the direction a turned emplacement last pointed
+---@field arcFaceAt number? its next arc turn is not before this
+---@field arcLeaveUntil number? leaving a gun arc until this
+---@field mineStamp integer? the team's mine stamp when its queued walk was last stepped round the known mines (AAI_Tasking.StepRoundQueued)
+---@field mineRetask boolean? its walk to its task met mines with no way round and was dropped: out of combat it picks its task again
+---@field garrisonDest Position? the building it is walking into
+---@field garrisonKind string? why
+---@field garrisonUntil number? the garrison decision holds until this
+---@field garrLeaveAt number? a squad in a building reads whether to leave it (AAI_C.GarrisonLeave) no sooner than this
+---@field cedSeen number? the closest seen enemy's distance, last read
+---@field cedSeenAt number? and when
+---@field hpSeen number? its health, last read
+---@field hpSeenAt number? and when
+---@field hpLossRate number? health lost a second, recently
+---@field coverAt { x: number, z: number }? an anti-tank gun's covering spot
+---@field coverLane string? the lane it covers
+---@field coverRank integer? its rank on that lane
+---@field vgroup integer? the vehicle group it drives with
+---@field hmgPickAt number? a machine gun's next target read
+---@field towJob AAI_Towing_Job? a tractor's job
+---@field towStandby AAI_Towing_Job? a tractor waiting behind its gun
+---@field towSupport SquadID? the gun a tractor is kept for
+---@field towPairAt number? a free tractor looks for a gun to pair with at most once until this
+---@field towTractor SquadID? a gun's own tractor
+---@field towCarrier SquadID? the tractor holding this gun
+---@field towRequest AAI_Towing_Request? a gun's request to be moved
+---@field towFace Position? where a towed gun points
+---@field towNext number? its next towing read
+---@field towSince number? when it was last set down
+---@field towCue number? when the artillery cue last woke it
+---@field towThreats { x: number, z: number }[]? who attacked it, at its last plan
+---@field sweepQuietFrom number? the last time it fought or switched its minesweeper on
+AAI_SquadInfo = {
+	__skipsave = true,
+	__index = AAI_UnitInfo,
+}
+setmetatable(AAI_SquadInfo, AAI_SquadInfo)
+
+function AAI_SquadInfo:__tostring()
+	local squadName
+	if self.squadID and Squad_IsValid(self.squadID) then
+		squadName = BP_GetName(Squad_GetBlueprint(self.squad))
+	else
+		squadName = "INVALID"
+	end
+	return "SqInfo (name: "..squadName.." lock: "..AAI_LockStatusToString(self.lockStatus)..")"
+end
+
+---@param squad Squad
+---@return AAI_SquadInfo
+function AAI_SquadInfo:new(squad)
+	local o = AAI_UnitInfo:new(squad)--[[@as AAI_SquadInfo]]
+	o.squad = squad
+	o.squadID = Squad_GetID(squad)
+	o.taskingType = AAI_C_MilitaryTarget_Default
+	o.pullBackThreshold = 0.0
+	o.pullBackThresholdInCombat = 0.0
+	o.task = nil
+	o.taskMovePos = nil
+	o.taskArrivalLockTime = 0.0
+	o.entityToPickUp = 0
+	o.movePos = nil
+	o.defendTime = 0.0
+	o.assaultTime = -AAI_Personality.Assault_NoActionTime
+	o.assaultLockTimer = 0.0
+	o.formationLockTimer = 0.0
+	o.pullbackLockTimer = 0.0
+	o.engineerControlLockTimer = 0.0
+	o.unblobTimer = 0.0
+	o.attackers = 0
+	o.assaultTargetID = 0
+	o.assaultTargetType = ST_SQUAD
+	o.assaultPointBlank = false
+	o.assaultBearingX = 0.0
+	o.assaultBearingZ = 0.0
+	o.assaultBearingUntil = 0.0
+	o.breakthrough = false
+	o.committedPush = false
+	o.jointAssaultTimer = 0.0
+	o.diveTimer = 0.0
+	o.ridingID = 0
+	o.ridingSince = 0.0
+	o.boardingUntil = 0.0
+	o.boardExpect = 0
+	o.unloadUntil = 0.0
+	o.manNext = 0.0
+	o.tpN = 0
+	o.tpFire = 0
+	o.tpDrop = 0
+	o.tpKeep = 0
+	o.tpSeats = 0
+	o.tpReadAt = -1.0
+	o.tripHomeUntil = 0.0
+	o.lastCarrierID = 0
+	o.twApproach = 0.0
+	o.breakthroughTimer = 0.0
+	o.vehicleRetreatTimer = 0.0
+	o.vehicleFacingTimer = 0.0
+	o.vehicleEngineerRequestTime = 0.0
+	o.unitControlTargetInfo = AAI_C_UnitControlTargetInfo:new()
+	o.pullbackCounterInfo = AAI_C_PullbackCounterInfo:new()
+
+	---@diagnostic disable-next-line: inject-field
+	o.__index = self
+	setmetatable(o, o)
+	return o
+end
+
+---@param force? boolean
+function AAI_SquadInfo:UpdateBPNameReferences(force)
+	local bpName = BP_GetName(Squad_GetBlueprint(self.squad))
+	if force or self.bpName ~= bpName then
+		self.bpName = bpName
+		local isVehicle = TEUtils.IsSquadVehicle(self.squad)
+		self.bpName = bpName
+		if AAI_Personality.PriorityQueue_Settings[bpName] then
+			self.pqSetting = AAI_Personality.PriorityQueue_Settings[bpName]
+		elseif isVehicle then
+			self.pqSetting = AAI_Personality.PriorityQueue_VehicleDefaultSetting
+		else
+			self.pqSetting = AAI_PriorityQueueSetting
+		end
+		self.retreatType = AAI_Personality.RetreatType[bpName] or AAI_RetreatType_Normal
+		self.cucSetting = AAI_Personality.CombatUnitControl_UnitSettings[bpName] or AAI_CombatUnitControlSetting
+		self.ucSetting = AAI_Personality.UnitControl_UnitSettings[bpName]
+		self.repairActions = AAI_Personality.RepairControl_Actions[bpName]
+		self.oocActions = AAI_Personality.OutOfCombatControl_Actions[bpName]
+		self.guActions = AAI_Personality.GeneralUseActions[bpName]
+		self.ecSetting = AAI_Personality.EngineerControl[bpName]
+		self.vcSetting = AAI_Personality.VehicleControl_CustomVehicles[bpName]
+			or isVehicle and self.ucSetting and self.ucSetting.indirect and AAI_Personality.VehicleControl_IndirectVehicle
+			or AAI_C_VehicleSetting
+		self.vcRetreatSetting = AAI_Personality.VehicleControl_VehicleRetreatSettings[bpName] or AAI_C_VehicleRetreatSetting
+		self.bcSetting = AAI_Personality.BarrageControl[bpName]
+		self.priorityQueueValue_Base = self:GetBasePriorityQueueValue()
+		self.roleName = self:UpgradeRole()
+		self.taskingType = AAI_Personality.MilitaryPoint_SquadTargetTypes[self.roleName]
+		if not self.taskingType then
+			if isVehicle then
+				self.taskingType = AAI_C_MilitaryTarget_Vehicle
+			else
+				self.taskingType = AAI_C_MilitaryTarget_Default
+			end
+		end
+
+		self.nearbyRadius = AAI_Personality.NearbyRadius
+		if self.ucSetting then
+			if self.ucSetting.nearbySearchRadius then
+				self.nearbyRadius = self.ucSetting.nearbySearchRadius--[[@as number]]
+			end
+			-- Out to where its danger ramp starts (AAI_C.IndirectThreatStart), or what walks in past the radius is unseen.
+			if self.ucSetting.indirect then
+				self.nearbyRadius = math.max(self.nearbyRadius, AAI_C.IndirectThreatStart(self.ucSetting, self.bcSetting))
+			end
+		elseif self.vcSetting and (isVehicle or not AAI_Personality.Infantry_OwnRadii) then
+			self.nearbyRadius = self.vcSetting.nearbySearchRadius
+		end
+		self.nearbyInCombatRadius = AAI_Personality.NearbyInCombatRadius
+		if self.ucSetting then
+			if self.ucSetting.nearbyInCombatRadius then
+				self.nearbyInCombatRadius = self.ucSetting.nearbyInCombatRadius--[[@as number]]
+			end
+		elseif self.vcSetting and (isVehicle or not AAI_Personality.Infantry_OwnRadii) then
+			self.nearbyInCombatRadius = self.vcSetting.nearbyInCombatRadius
+		end
+	end
+end
+
+---The blueprint name the squad's role is read under: the one an upgrade it holds makes it
+---(AAI_C_Settings.UpgradeRoles), else its own.
+---@return string
+function AAI_SquadInfo:UpgradeRole()
+	local r = AAI_Personality.UpgradeRoles[self.bpName]
+	if r and Squad_HasUpgrade(self.squad, BP_GetUpgradeBlueprint(r.upgrade)) then return r.as end
+	return self.bpName
+end
+
+function AAI_SquadInfo:StopEntityPickup()
+	local teamIndex = TeamIndex(Squad_GetPlayerOwner(self.squad))
+	if AAI_C_EntityPickUpInfo[teamIndex][self.entityToPickUp] and AAI_C_EntityPickUpInfo[teamIndex][self.entityToPickUp][1] > 0 then
+		AAI_C_EntityPickUpInfo[teamIndex][self.entityToPickUp] = nil
+	end
+	self.entityToPickUp = 0
+end
+
+function AAI_SquadInfo:GetBasePriorityQueueValue()
+	local result = self.pqSetting.basePriority
+
+	if self.ucSetting then
+		result = result + self.pqSetting.unitControlValue
+		if not self.ucSetting.canAttackMove then
+			result = result + self.pqSetting.noAttackMove
+		end
+	elseif self.vcSetting and not self.vcSetting.canAttackMove then
+		result = result + self.pqSetting.noAttackMove
+	end
+
+	local squadType = AAI_Personality.MilitaryPoint_SquadTargetTypes[self.bpName]
+	if not squadType then
+		if IsSquadVehicle(self.squad) then
+			squadType = AAI_C_MilitaryTarget_Vehicle
+		else
+			squadType = AAI_C_MilitaryTarget_Default
+		end
+	end
+	result = result + (AAI_Personality.PriorityQueue_SquadTargetTypeValue[squadType] or 0.0)
+
+	return result
+end
+
+---@return number
+function AAI_SquadInfo:GetExtraPriorityQueueValue()
+	local squad = self.squad
+	local player = Squad_GetPlayerOwner(squad)
+
+	local isVehicle = IsSquadVehicle(squad)
+	local healthPercent = Squad_GetHealthPercentage(squad, true)
+
+	local result = (1.0 - healthPercent) * self.pqSetting.healthPercent
+	-- How fast it is losing health, smoothed over PriorityQueue_HealthLossWindow: a squad bleeding
+	-- out is looked at next rather than after the gap its calm neighbours earn it -- the squads that
+	-- died lost 0.30-0.50 of their health between two looks up to 10 s apart.
+	local now = World_GetGameTime()
+	if self.pqHpAt and now > self.pqHpAt then
+		local dt = now - self.pqHpAt
+		local k = math.min(1.0, dt / AAI_Personality.PriorityQueue_HealthLossWindow)
+		local observed = (self.pqHp - healthPercent) / dt
+		local rate = self.pqHpRate or 0.0
+		if observed > 0.0 then rate = rate + (observed - rate) * k else rate = rate * (1.0 - k) end
+		self.pqHpRate = rate
+	end
+	self.pqHp, self.pqHpAt = healthPercent, now
+	result = result + math.min(AAI_Personality.PriorityQueue_HealthLossMax,
+		(self.pqHpRate or 0.0) * AAI_Personality.PriorityQueue_HealthLossValue)
+
+	local isLowHPVehicleNearHQ = false
+	if isVehicle and healthPercent < 0.95
+			and World_DistanceSquaredPointToPoint(Squad_GetPosition(squad), AAI_C.GetVehicleHQRetreatPos(player)) < AAI_Personality.VehicleControl_AcceptableHQMoveRadius ^ 2 then
+		isLowHPVehicleNearHQ = true
+		result = result + self.pqSetting.lowHealthNearHQVehicleValue
+	end
+
+	local isInCombat = Squad_IsUnderAttack(squad, AAI_Personality.InCombatDuration)
+		or Squad_IsAttacking(squad, AAI_Personality.InCombatDuration)
+	local isAssaulting = self.assaultLockTimer > eps or self.breakthrough
+	-- A set-up gun watches: with an enemy body believed within Stress_TeamWeaponWatchRadius it
+	-- moves up the queue like a squad in combat, so the squad that walks in from outside its
+	-- search radius is met by a decision and not by a 13-s gap. Queue value only: counting it as
+	-- in-combat stress demand would stretch everyone else's interval.
+	local watching = false
+	-- A team weapon with an enemy its team sees inside its search radius is in the fight before the
+	-- first shot: a packed gun is caught in the seconds a calm gap leaves between two looks. Queue
+	-- value only, like watching.
+	local contact = not isInCombat and AAI_Personality.Stress_TeamWeaponContactValue > 0.0
+		and self.ucSetting ~= nil and not self.ucSetting.indirect
+		and (self.lastClosestSeenEnemyDistance or 99999.0) < self.nearbyRadius and Squad_HasTeamWeapon(squad)
+	if not isInCombat and not contact and self.ucSetting and not self.ucSetting.indirect
+			and AAI_Personality.Stress_TeamWeaponWatchRadius > 0.0 and Squad_HasTeamWeapon(squad) then
+		local team = TEUtils.TeamIndex(player)
+		AAI_POI.Near(aai_si_watch, Squad_GetPosition(squad), AAI_Personality.Stress_TeamWeaponWatchRadius,
+			AAI_POI_Kind_Concentration, TEUtils.EnemyTeamIndex(team), false)
+		watching = #aai_si_watch > 0
+	end
+
+	-- lastSafetyEval starts at 0, already above the threshold, so without the proximity test
+	-- every squad counts as about to be forced back until its first update.
+	if self.lastClosestEnemyDistance < self.nearbyRadius
+			and self.lastSafetyEval > AAI_Personality.Stress_NearRetreatSafetyEval then
+		self.stressActivity = AAI_Personality.Stress_ActivityNearRetreat
+	elseif isAssaulting then
+		self.stressActivity = AAI_Personality.Stress_ActivityAssaulting
+	elseif isInCombat then
+		self.stressActivity = AAI_Personality.Stress_ActivityInCombat
+	else
+		self.stressActivity = AAI_Personality.Stress_ActivityCalm
+	end
+
+	self.isIdle = false
+	if isInCombat then
+		result = result + self.pqSetting.inCombatValue
+	elseif contact then
+		result = result + self.pqSetting.inCombatValue * AAI_Personality.Stress_TeamWeaponContactValue
+	elseif watching then
+		result = result + self.pqSetting.inCombatValue * AAI_Personality.Stress_TeamWeaponWatchValue
+	elseif not isLowHPVehicleNearHQ
+			and World_GetGameTime() > self.vehicleRetreatTimer
+			and not Squad_IsMoving(squad)
+			and not AAI_C.IsSquadCapturing(squad)
+			and (isVehicle or (
+				not Squad_IsConstructing(squad)
+				and not (Squad_CanInstantReinforceNow(squad) or Squad_IsReinforcing(squad))
+			)) then
+		self.isIdle = true
+		result = result + self.pqSetting.idle * AAI_C.IdleAttentionMult(AAI_C_Settings_CurPlayer)
+	elseif isAssaulting then
+		result = result + self.pqSetting.assaultingValue
+	elseif self.oocActions then
+		result = result + self.pqSetting.hasOOCActions
+	end
+
+	if self.assaultLockTimer > eps then
+		result = result + self.pqSetting.recentlyAssaultingValue
+	end
+
+	if self.pullbackLockTimer > eps then
+		result = result + self.pqSetting.recentlyPulledBackValue
+	end
+
+	-- A towed anti-tank gun re-reads the lane plan and its set-up often.
+	if AAI_Personality.Cover_Lanes and self.ucSetting and self.ucSetting.targetsArmor
+			and self.taskingType == AAI_C_MilitaryTarget_ATGun then
+		result = result + AAI_Personality.Cover_QueueValue
+	end
+
+	if self.lockStatus == AAI_LockStatus.EngineerControl then
+		result = result + AAI_Personality.PriorityQueue_EngineerControlValue
+	elseif self.lockStatus == AAI_LockStatus.Retreat then
+		result = result + self.pqSetting.retreated
+	end
+
+	if self.lastClosestEnemyDistance < self.pqSetting.enemyProximity_Max*self.nearbyRadius then
+		result = result + self.pqSetting.enemyProximityValueBase
+			+ (1.0 - max(0.0, self.lastClosestEnemyDistance - self.pqSetting.enemyProximity_Start*self.nearbyRadius)
+				/ max(1.0, self.pqSetting.enemyProximity_Max*self.nearbyRadius - self.pqSetting.enemyProximity_Start*self.nearbyRadius))
+					^ self.pqSetting.enemyProximity_Exp
+				* self.pqSetting.enemyProximityValueExtra
+	end
+
+	if Squad_HasDestination(squad) then
+		local sg = SGroup_CreateIfNotFound("aai.squadInfo.priorityqueue_destination_prox")
+		local destPos = Squad_GetDestination(squad)
+		World_GetSquadsNearPoint(player, sg, destPos, AAI_Personality.NearbyRadius, OT_Enemy)
+		local destinationClosest = AAI_Personality.NearbyRadius^2
+		for i=1,SGroup_CountSpawned(sg) do
+			local enemySquad = SGroup_GetSpawnedSquadAt(sg, i)
+			local distSq = World_DistanceSquaredPointToPoint(destPos, Squad_GetPosition(enemySquad))
+			if distSq < destinationClosest then
+				destinationClosest = distSq
+			end
+		end
+		destinationClosest = sqrt(destinationClosest)
+		if destinationClosest < self.pqSetting.destinationEnemyProximity_Max*self.nearbyRadius then
+			result = result + self.pqSetting.destinationEnemyProximityValueBase
+				+ (1.0 - max(0.0, destinationClosest - self.pqSetting.destinationEnemyProximity_Start*self.nearbyRadius)
+					/ max(1.0, self.pqSetting.destinationEnemyProximity_Max*self.nearbyRadius - self.pqSetting.destinationEnemyProximity_Start*self.nearbyRadius))
+						^ self.pqSetting.destinationEnemyProximity_Exp
+					* self.pqSetting.destinationEnemyProximityValueExtra
+		end
+	end
+
+	return result
+end
+
+---@return AbilityPBG?
+function AAI_SquadInfo:GetRepairAbility()
+	local repairVehiclesSetting = self.ecSetting.repair_vehicles
+	if scartype(repairVehiclesSetting) == ST_TABLE then
+		for i=1,#repairVehiclesSetting do
+			local v = repairVehiclesSetting[i]
+			if not v[2] or v[2](self) then
+				return v[1]
+			end
+		end
+	end
+	return repairVehiclesSetting
+end
+
+---@param newLockStatus AAI_LockStatus
+---@param taskAway? boolean
+function AAI_SquadInfo:Lock(newLockStatus, taskAway)
+	--DSText(self.squad, self.squadID.."_lock", sformat("Locked %s => %s", AAI_LockStatusToString(self.lockStatus), AAI_LockStatusToString(newLockStatus)))
+	local lockStatus = self.lockStatus
+	if newLockStatus == AAI_LockStatus.Towing then
+		self.pullbackLockTimer, self.assaultLockTimer, self.formationLockTimer = 0.0, 0.0, 0.0
+		self.taskArrivalLockTime, self.engineerControlLockTimer, self.vehicleRetreatTimer = 0.0, 0.0, 0.0
+	end
+	if newLockStatus ~= AAI_LockStatus.Pullback and lockStatus == AAI_LockStatus.Pullback then
+		self.pullbackLockTimer = 0.0
+	end
+	-- A retreat is not updated on the way home, so a cover, assault or dodge timer set before it
+	-- would run out on the first update at base and end the retreat before the hold there ran.
+	if newLockStatus == AAI_LockStatus.Retreat then
+		self.assaultLockTimer = 0.0
+		self.pullbackLockTimer = 0.0
+	end
+
+	if self.activeAction then
+		self.lockNext = newLockStatus
+		self.activeAction:Deactivate(self, false)
+		self.activeAction, self.lockNext = nil, nil
+	end
+
+	if self.entityToPickUp > 0 then
+		self:StopEntityPickup()
+	end
+
+	if (taskAway or taskAway == nil) and self.task then
+		--print("Locking squad "..self.bpName.." with task "..tostring(self.task)..": "..AAI_LockStatusToString(newLockStatus))
+		-- A vehicle whose task an avoidance or a pullback takes away was turned back short of
+		-- its point: the approach memory keeps the next pick off it for a while. Engaging
+		-- locks are not a repulse; the fight decides that.
+		if AAI_Tasking and self.task.entity
+				and (newLockStatus == AAI_LockStatus.AvoidDanger or newLockStatus == AAI_LockStatus.Pullback)
+				and TEUtils.IsSquadVehicle(self.squad) then
+			local at = Entity_GetPosition(self.task.entity)
+			local here = Squad_GetPosition(self.squad)
+			AAI_Tasking.Repulsed(TEUtils.TeamIndex(Squad_GetPlayerOwner(self.squad)), at.x, at.z,
+				here.x, here.z, false)
+		end
+		AAI_MilitaryPoint_TaskAway(self.task, self, AAI_CombatLog and "lock:" .. AAI_LockStatusToString(newLockStatus) or "lock")
+	end
+
+	if newLockStatus ~= lockStatus then
+		self:DismissRepairSquads(false, false)
+
+		self.lockStatus = newLockStatus
+	end
+end
+
+function AAI_SquadInfo:Unlock()
+	--DSText(self.squad, self.squadID.."_lock", sformat("Unlcked %s", AAI_LockStatusToString(self.lockStatus)))
+	local lockStatus = self.lockStatus
+	if lockStatus == AAI_LockStatus.Pullback or lockStatus == AAI_LockStatus.AvoidDanger then
+		self.pullbackLockTimer = 0.0
+	end
+	if lockStatus == AAI_LockStatus.Formation then
+		self.formationLockTimer = 0.0
+	end
+
+	self.taskArrivalLockTime = 0.0
+	self.vehicleRetreatTimer = 0.0
+
+	if self.entityToPickUp > 0 then
+		self:StopEntityPickup()
+	end
+
+	if self.activeAction then
+		self.lockNext = AAI_LockStatus.None
+		self.activeAction:Deactivate(self, false)
+		self.activeAction, self.lockNext = nil, nil
+	end
+
+	self.lockStatus = AAI_LockStatus.None
+end
+
+function AAI_SquadInfo:Update()
+	self:UpdateBPNameReferences()
+	if AAI_Personality.UpgradeRoles[self.bpName] and self:UpgradeRole() ~= self.roleName then
+		self:UpdateBPNameReferences(true)
+	end
+
+	local squad = self.squad
+	local retreated = Squad_IsRetreating(squad)
+	if retreated then
+		if self.task then
+			AAI_MilitaryPoint_TaskAway(self.task, self, "retreat")
+		end
+
+		self.pullbackCounterInfo:Reset()
+		self.pullbackLockTimer = 0.0
+		self.assaultLockTimer = 0.0
+
+		if self.activeAction then
+			self.lockNext = AAI_LockStatus.Retreat
+			self.activeAction:Deactivate(self, false)
+			self.activeAction, self.lockNext = nil, nil
+		end
+
+		self:Unlock()
+
+		self.engineerControlLockTimer = 0.0
+		if self.ecSetting then
+			self:Lock(AAI_LockStatus.EngineerControl)
+		end
+	else
+		if self.task and (Squad_IsUnderAttack(squad, 6.0) or Squad_IsAttacking(squad, 6.0)) then
+			if self.fightCapID and AAI_C.FightCapturePoint(self) == self.task then
+				-- Sent to take its point from this fight (AAI_C.FightCaptureSend weighed that): it keeps the task and
+				-- the slot. Its walk is dropped once, as any squad's is; its stand is AAI_C.FightCaptureCover's.
+				if self.fightCapWalk ~= self.fightCapAt then
+					self.fightCapWalk = self.fightCapAt
+					QueuedMovement_ClearForSquadID(self.squadID)
+				end
+			elseif AAI_C.CombatKeep(self) then
+				-- Walking to take its point: it keeps task and slot, its claim weighed with the fight; at its point only
+				-- as the fight's capturer (AAI_C.CombatKeep).
+			else
+				-- A vehicle whose task combat took away was turned back short of its point: the
+				-- approach memory keeps the next pick off it for a while.
+				if AAI_Tasking and TEUtils.IsSquadVehicle(squad) and self.task.entity then
+					local at = Entity_GetPosition(self.task.entity)
+					local here = Squad_GetPosition(squad)
+					AAI_Tasking.Repulsed(TEUtils.TeamIndex(Squad_GetPlayerOwner(squad)), at.x, at.z,
+						here.x, here.z, false)
+				end
+				AAI_MilitaryPoint_TaskAway(self.task, self, "combat")
+				QueuedMovement_ClearForSquadID(self.squadID)
+			end
+		elseif self.holderFightAt and not (Squad_IsUnderAttack(squad, 6.0) or Squad_IsAttacking(squad, 6.0)) then
+			-- Out of the fight: the next one is weighed afresh.
+			self.holderFightAt, self.holderFightKeep = nil, nil
+		end
+
+		self.pullbackCounterInfo:TryDecrease()
+
+		local time = World_GetGameTime()
+
+		if self.lockStatus == AAI_LockStatus.Towing then
+			-- Towing releases ownership after detachment or an abandoned job, never on a stale timer.
+		elseif self.pullbackLockTimer > eps then
+			if time > self.pullbackLockTimer then
+				self:Unlock()
+				self.pullbackLockTimer = 0.0
+			end
+		elseif self.lockStatus == AAI_LockStatus.Formation then
+			-- Held only while the formation keeps saying so. Nothing else refreshes this, so a
+			-- member of a formation that stopped updating releases itself.
+			if time > self.formationLockTimer then
+				self.formationLockTimer = 0.0
+				self:Unlock()
+			end
+		elseif self.lockStatus == AAI_LockStatus.OOCCustomPositioning then
+			if time > self.taskArrivalLockTime then
+				self.taskArrivalLockTime = 0.0
+				self:Unlock()
+			end
+		elseif self.assaultLockTimer > eps then
+			if time > self.assaultLockTimer then
+				self.assaultLockTimer = 0.0
+				self:Unlock()
+			end
+		end
+
+		if self.activeAction then
+			self.activeAction:Update(self)
+		end
+	end
+end

@@ -1,0 +1,1541 @@
+local max = math.max
+local floor = math.floor
+local abs = math.abs
+local ssub = string.sub
+local sformat = string.format
+
+local TeamIndex = TEUtils.TeamIndex
+local EnemyTeamIndex = TEUtils.EnemyTeamIndex
+local IsSquadPlane = TEUtils.IsSquadPlane
+
+local eps = 0.001
+local zeroPos = World_Pos(0.0, 0.0, 0.0)
+
+-- dev capture: prints map layout and unit counts to the game log (grep [TEWC]); comment out once capturing is done
+--TEImport("te/te_worldcapture.scar")
+
+-- AAI_Scheduler runs on Rule_Add, so one wait step is one sim tick.
+AAI_SimTickTime = 0.125
+
+---Wait count for an update function that should become ready again every `seconds`. A floor:
+---only two ready entries run per tick and the budget can end one early.
+---@param seconds number
+---@return integer
+local function ticks(seconds)
+	return max(0, floor(seconds / AAI_SimTickTime + 0.5) - 1)
+end
+
+local dataStoreID = "AAI"
+
+import("ai/ai_utils.scar")
+
+-- Base func overrides
+function AI_SetDifficultyModifiers(player, difficultyLevel) end -- Remove default AI bonuses
+
+TEImport("aai/aai_manager.scar")
+TEImport("aai/aai_sync.scar")
+TEImport("aai/aai_setup_defs.scar")
+TEImport("aai/aai_setupstore.scar")
+TEImport("aai/aai_setupccm.scar")
+TEImport("aai/aai_setup.scar")
+TEImport("aai/aai_setuphelp.scar")
+TEImport("aai/aai_setupui.scar")
+TEImport("aai/aai_timer.scar")
+TEImport("aai/aai_camera.scar")
+
+AAI_Manager.Register(AAI_Kind.Current, {
+	OnSquadFirstSeen = function(squad)
+		AAI_C.OnSquadFirstSeen(squad)
+	end,
+	OnEntityFirstSeen = function(entity)
+		AAI_D.OnEntityFirstSeen(entity)
+		AAI_C.OnEntityFirstSeen(entity)
+	end,
+	OnAIEnable = function()
+		AAI_C.Update_PriorityQueue()
+	end,
+	OnAIEnableAll = function()
+		AAI_C.Update_PriorityQueue()
+	end,
+})
+
+Core_RegisterModule("AAI")
+
+---core.scar's delegate when the game hands a person's seat to its AI, a drop; on every machine.
+---@param context { player: Player }
+function AAI_OnPlayerAITakeover(context)
+	AAI_Manager.NoteTakeovers(context and context.player)
+end
+
+AAI_Debug = false -- Takes control of and makes cheats apply to the human player
+-- Draws for the formation and POI systems. Separate from AAI_Debug, which is about who
+-- controls the human player and is a reasonable thing to want without a map full of lines.
+AAI_DebugDraw = false
+-- The master switches everything off; these two choose what draws when it is on.
+AAI_DebugDraw_Breakthrough = true
+AAI_DebugDraw_POI = true
+-- Each cover search's chosen spot, its lines to the shooters it was read against, and the cover move's destination.
+AAI_DebugDraw_Cover = true
+AAI_Debug_ForceDifficulty = 4 -- -1 to disable, otherwise if AAI_Debug is true, set all difficulties to value (1..4 allowed)
+-- Per team, over the value above: e.g. { 4, 3 } is Expert against Hard. nil leaves it alone.
+AAI_Debug_ForceDifficultyByTeam = nil
+-- The dev store's forced AI kinds (AAI_ForceKinds, one machine on -dev), by player index or `team1` /
+-- `team2`: what a skipped setup applies and what a held one starts each slot on.
+---@type table?
+AAI_DevForcedKinds = nil
+
+---@type false | table<string>
+AAI_ForcedBGs = false -- Can either be a table of upgrade names or false
+
+-- Isolation for fight fixtures, all off in play. `tasking`: a squad out of combat only walks to its
+-- fixture goal (AAI_C.IsolatedGoal) -- no task, no help call, no builder job. `lines`: nothing new is
+-- opened -- no line, group, hold or sortie, and nobody is sent to help -- while the team's reads (gun
+-- plans, posture) and any line a fixture opened itself (AAI_Tasking.OpenWith) still run. `transport`,
+-- under `tasking`: the walk to a fixture goal is offered a ride (AAI_C.RideOffer), and a carrier out of
+-- combat does its job -- stands for riders, carries them, fetches a free squad -- before its own goal. `fights`,
+-- under `lines`: the team's list of fights (AAI_Help.Refresh) is still read, for what reads it -- a machine gun's
+-- move up and its stand -- while nobody is sent to one. `puppets`: the squads (by id) a fixture drives itself, which
+-- the AI leaves alone as it does a squad its player controls.
+---@type { tasking: boolean, lines: boolean, transport: boolean, fights: boolean, puppets: table<integer, boolean>|false }
+AAI_Isolate = { tasking = false, lines = false, transport = false, fights = false, puppets = false }
+
+AAI_LeaveBuildings = true
+
+---@class AAI_GeneralMode: integer
+
+---@type AAI_GeneralMode
+AAI_GeneralMode_Disabled = 0
+---@type AAI_GeneralMode
+AAI_GeneralMode_Enabled = 1
+---@type AAI_GeneralMode
+AAI_GeneralMode_EnabledWithControl = 2
+
+TEImport('common-scripts/random.scar')
+
+TEImport("aai/aai_data_settings.scar")
+TEImport("aai/aai_data.scar")
+TEImport("aai/aai_snare.scar")
+TEImport("aai/aai_snare_vanilla.scar")
+TEImport("aai/aai_dps_vanilla.scar")
+TEImport("aai/aai_squadvalue_vanilla.scar")
+TEImport("aai/aai_dps.scar")
+
+TEImport("aai/aai_classes/aai_priorityqueuesetting.scar")
+TEImport("aai/aai_classes/aai_coversearchparams.scar")
+TEImport("aai/aai_classes/unitinfo/aai_unitinfo.scar")
+TEImport("aai/aai_classes/unitinfo/aai_squadinfo.scar")
+TEImport("aai/aai_classes/unitaction/aai_unitaction.scar")
+TEImport("aai/aai_classes/unitaction/aai_ability.scar")
+TEImport("aai/aai_classes/unitaction/aai_forceattack.scar")
+TEImport("aai/aai_classes/unitaction/aai_siegeaction.scar")
+TEImport("aai/aai_classes/unitaction/aai_pounceaction.scar")
+--TEImport("aai/aai_classes/unitaction/aai_demolitionaction.scar")
+TEImport("aai/aai_classes/unitaction/construct/aai_constructactionbase.scar")
+TEImport("aai/aai_classes/unitaction/construct/aai_constructaction.scar")
+TEImport("aai/aai_classes/unitaction/construct/aai_forwardhqaction.scar")
+TEImport("aai/aai_classes/aai_barragecontrolsetting.scar")
+TEImport("aai/aai_classes/aai_unitcontrolsetting.scar")
+TEImport("aai/aai_classes/aai_combatunitcontrolsetting.scar")
+TEImport("aai/aai_classes/aai_avoidancesetting.scar")
+TEImport("aai/aai_classes/aai_vehiclesetting.scar")
+TEImport("aai/aai_classes/aai_vehicleretreatsetting.scar")
+TEImport("aai/aai_classes/aai_militarypoint.scar")
+TEImport("aai/aai_classes/aai_purchasesetting.scar")
+
+TEImport('common-scripts/te_objcover.scar')
+TEImport('common-scripts/te_objimpass.scar')
+TEImport('common-scripts/te_objlos.scar')
+TEImport('common-scripts/te_objshot.scar')
+TEImport('common-scripts/te_objbox.scar')
+TEImport('common-scripts/te_mapbox.scar')
+TEImport('common-scripts/te_objgarrison.scar')
+TEImport('common-scripts/te_objgarrslot.scar')
+TEImport('common-scripts/te_pathfinding.scar')
+TEImport('common-scripts/te_raycast.scar')
+TEImport("aai/aai_control.scar")
+TEImport("aai/aai_poi.scar")
+TEImport("aai/aai_pos.scar")
+TEImport("aai/aai_tasking.scar")
+TEImport("aai/aai_director.scar")
+TEImport("aai/aai_help.scar")
+TEImport("aai/aai_backoff.scar")
+TEImport("aai/aai_retreat.scar")
+TEImport("aai/aai_refit.scar")
+TEImport("aai/aai_flanking.scar")
+TEImport("aai/aai_covermap.scar")
+TEImport("aai/aai_exchange.scar")
+TEImport("aai/aai_atpos.scar")
+TEImport("aai/aai_sniper.scar")
+TEImport("aai/aai_gun.scar")
+TEImport("aai/aai_fire.scar")
+TEImport("aai/aai_trade.scar")
+TEImport("aai/aai_pounce.scar")
+TEImport("aai/aai_dive.scar")
+TEImport("aai/aai_volley.scar")
+TEImport("aai/aai_towing.scar")
+TEImport("aai/aai_bgplan.scar")
+TEImport("aai/aai_telemetry.scar")
+TEImport("aai/aai_coversearch.scar")
+TEImport("aai/aai_settingsui.scar")
+TEImport("aai/aai_combatlog.scar")
+
+AAI_ApplyCheats = true
+
+---@class AAI_Cheats
+---@field manpower number[]
+---@field munitions number[]
+---@field fuel number[]
+---@field command number[]
+---@field xp number[]
+---@field starting_mp number[]
+---@field production_rate number[]
+---@field upkeep number[]
+---@field popcap integer[]
+---@field infantry_received_acc number[]
+AAI_Cheats = {
+	__skipsave = true,
+
+	manpower              = TEUtils.AIDiffMult(1.55),
+	munitions             = TEUtils.AIDiffMult(1.65),
+	fuel                  = TEUtils.AIDiffMult(1.25),
+	command               = TEUtils.AIDiffMult(1.25),
+	xp                    = TEUtils.AIDiffMult(1.6),
+	starting_mp           = TEUtils.AIDiff(100),
+	production_rate       = TEUtils.AIDiffMult(1.6),
+	upkeep                = TEUtils.AIDiffMult(0.9),
+	popcap                = TEUtils.AIDiff(60),
+	infantry_received_acc = TEUtils.AIDiffMult(1.0),
+}
+
+-- Cheats given as a flat amount rather than a multiplier.
+local flatCheats = { starting_mp = true, popcap = true }
+
+-- The last custom table made for each cheat, rebuilt only when its value moves: read every tick.
+---@type table<string, {v: number, tbl: number[]}>
+local customCheats = {}
+
+---True when the AI bonuses are the match's custom values rather than each difficulty's own.
+---@param valueOf (fun(id: string): AAI_SetupValue?)? where settings are read, the decided values by default
+---@return boolean
+function AAI_CustomBonuses(valueOf)
+	return (valueOf or AAI_Setup.Effective)('ai_bonus_mode') == 'custom'
+end
+
+---One cheat's per-difficulty values: the custom value at every difficulty when the bonuses are
+---custom (the Extra Settings lobby's, or the setup's), else the difficulty preset's.
+---@param key string
+---@param valueOf (fun(id: string): AAI_SetupValue?)? where settings are read, the decided values by default
+---@return number[]?
+function AAI_CheatTable(key, valueOf)
+	if AAI_SetupDefs.ByKey[key] and AAI_CustomBonuses(valueOf) then
+		local v = tonumber((valueOf or AAI_Setup.Effective)(key)) or 0
+		if not flatCheats[key] then v = v / 100 end
+		local made = customCheats[key]
+		if not made or made.v ~= v then
+			made = { v = v, tbl = TEUtils.AIDiffExact(v, v) }
+			customCheats[key] = made
+		end
+		return made.tbl
+	end
+	return AAI_Cheats[key]
+end
+
+---One cheat for a player at a difficulty, scaled by its team's bonus strength: a multiplier, or a
+---flat amount for starting_mp and popcap.
+---@param tbl number[] the cheat's per-difficulty values
+---@param key string
+---@param difficulty integer
+---@param scale number
+---@return number
+function AAI_CheatValue(tbl, key, difficulty, scale)
+	if flatCheats[key] then return floor(tbl[difficulty] * scale) end
+	return 1.0 + (tbl[difficulty] - 1.0) * scale
+end
+
+---@class AAI_Options_Integer: table
+---@field value integer
+
+---@class AAI_Options_Boolean: table
+---@field value boolean
+
+---@class EnumValue
+---@field enum_items table
+---@field enum_value integer
+
+---@class AAI_PersonalityIndex : integer
+---@class AAI_PersonalityIndexTable
+AAI_PersonalityIndex = {
+	__skipsave = true,
+
+	---@type AAI_PersonalityIndex
+	NoOverride = 1,
+
+	---@type AAI_PersonalityIndex
+	Aggressive = 2,
+	---@type AAI_PersonalityIndex
+	Defensive = 3,
+	---@type AAI_PersonalityIndex
+	Passive = 4,
+	---@type AAI_PersonalityIndex
+	ExtraMainlines = 5,
+	---@type AAI_PersonalityIndex
+	TankRush = 6,
+	---@type AAI_PersonalityIndex
+	Mobile = 7,
+
+	Count = 7,
+}
+
+---@type table<AAI_PersonalityIndex, AAI_C_Settings>
+AAI_PersonalitySettings = {
+	__skipsave = true,
+}
+---@diagnostic disable-next-line: missing-fields
+AAI_PersonalitySettings[AAI_PersonalityIndex.NoOverride] = {}
+
+---Each personality's settings, computed from `AAI_C_Settings` as it stands when `AAI_BuildPersonalities` runs.
+---@type table<AAI_PersonalityIndex, fun(): AAI_C_Settings>
+AAI_PersonalityBuilders = {
+	__skipsave = true,
+}
+
+---Builds every personality's settings from the defaults as they stand now. Run at OnInit and on
+---restore rather than at import, so a mod's own defaults, set at its import, are what each scales.
+function AAI_BuildPersonalities()
+	for index = 1, AAI_PersonalityIndex.Count do
+		local build = AAI_PersonalityBuilders[index]
+		if build then
+			AAI_PersonalitySettings[index] = build()
+		end
+	end
+end
+
+---@class AAI_Options_EnumValue
+---@field enum_value integer
+---@field enum_items table<string, integer>
+
+---@class AAI_Options_Enum
+---@field value AAI_Options_EnumValue
+
+---A lobby checkbox.
+---@class AAI_Options_Bool
+---@field value boolean
+
+---@class AAI_Options : StackVarTable
+---@field cheats any
+---@field setup_screen AAI_Options_Enum
+---@field setup_overrides AAI_Options_Enum
+---@field vps AAI_Options_Integer
+---@field g_resources AAI_Options_Enum
+---@field general_mode AAI_Options_Enum
+---@field general_mode_diff AAI_Options_Enum
+---@field g_income_manpower AAI_Options_Integer
+---@field g_income_munitions AAI_Options_Integer
+---@field g_income_fuel AAI_Options_Integer
+---@field g_custom_popcap AAI_Options_Integer
+---@field g_upkeep AAI_Options_Integer
+---@field g_cps AAI_Options_Integer
+---@field g_received_acc AAI_Options_Integer
+---@field camera_zoom AAI_Options_Enum
+---@field camera_face AAI_Options_Bool
+---@field update_budget AAI_Options_Integer
+---@field attention_capacity AAI_Options_Integer
+---@field fog_insight AAI_Options_Integer
+---@field idle_attention AAI_Options_Integer
+---@field dodge_delay AAI_Options_Integer
+---@field dodge_miss AAI_Options_Integer
+---@field hmg_mult AAI_Options_Integer
+---@field atg_mult AAI_Options_Integer
+---@field indirect_mult AAI_Options_Integer
+---@field custom_economy AAI_Options_Enum
+---@field team_str_mod AAI_Options_Integer
+---@field personality_override AAI_Options_Enum
+---@field personality_1 AAI_Options_Enum
+---@field personality_2 AAI_Options_Enum
+---@field personality_3 AAI_Options_Enum
+---@field personality_4 AAI_Options_Enum
+---@field personality_5 AAI_Options_Enum
+---@field personality_6 AAI_Options_Enum
+---@field personality_7 AAI_Options_Enum
+---@field personality_8 AAI_Options_Enum
+---@field ai_version_override AAI_Options_Enum
+---@field ai_version_1 AAI_Options_Enum
+---@field ai_version_2 AAI_Options_Enum
+---@field ai_version_3 AAI_Options_Enum
+---@field ai_version_4 AAI_Options_Enum
+---@field ai_version_5 AAI_Options_Enum
+---@field ai_version_6 AAI_Options_Enum
+---@field ai_version_7 AAI_Options_Enum
+---@field ai_version_8 AAI_Options_Enum
+---@field manpower AAI_Options_Integer
+---@field munitions AAI_Options_Integer
+---@field fuel AAI_Options_Integer
+---@field command AAI_Options_Integer
+---@field xp AAI_Options_Integer
+---@field starting_mp AAI_Options_Integer
+---@field production_rate AAI_Options_Integer
+---@field upkeep AAI_Options_Integer
+---@field popcap AAI_Options_Integer
+---@field infantry_received_acc AAI_Options_Integer
+
+---@type AAI_Options
+---@diagnostic disable-next-line: missing-fields
+AAI_Options = {}
+Setup_GetWinConditionOptions(AAI_Options)
+
+AAI_CCMActive = false
+-- Set at file scope so a restored game has it too: why this machine could not load CCM although
+-- the lobby turned cheats on. Shown to the local player only.
+---@type string?
+local aai_ccmMissing = nil
+if AAI_Options.cheats and AAI_Options.cheats.cheats and AAI_Options.cheats.cheats.enum_items
+		and AAI_Options.cheats.cheats.enum_value and AAI_Options.cheats.cheats.enum_value ~= AAI_Options.cheats.cheats.enum_items.disabled then
+	local ccmIdentifierLocString = Loc_ToAnsi(Loc_GetString('$385d981096ba4ece90408281db65174e:25290000'))
+	local ccmVersionLocString = Loc_ToAnsi(Loc_GetString('$385d981096ba4ece90408281db65174e:25290016'))
+	if ccmIdentifierLocString == 'CCM' then
+		print(string.format('CCM Is available locally, version: %s', tostring(ccmVersionLocString)))
+		for i=0,100 do
+			local importPrefix = string.format('data+%s:scar/', i)
+			local ccmExternalEntrypointFilepath = importPrefix..'winconditions/ccm_external.scar'
+			if pcall(function()
+				import(ccmExternalEntrypointFilepath)
+			end) then
+				---@diagnostic disable-next-line: undefined-global
+				CCM_InitializeExternally(importPrefix)
+
+				function CCM_SyncAIPlayerEnablements()
+					-- Skip; Local changes have been applied and a change is in progress
+					---@diagnostic disable-next-line: undefined-global
+					if CCM_GlobalState.Players.IsAIEnablementChangeInProgress then
+						return
+					end
+					local sender = Game_GetLocalPlayer()
+					for j=1,World_GetPlayerCount() do
+						local player = World_GetPlayerAt(j)
+						local playerId = Player_GetID(player)
+						local isAIEnabled = AAI_EnabledPlayers[j]
+						---@diagnostic disable-next-line: undefined-global
+						if CCM_GlobalState.Players.IsAIEnabled[playerId] ~= isAIEnabled then
+							local payload = {
+								playerId = playerId,
+								isAIEnabled = isAIEnabled,
+							}
+							---@diagnostic disable-next-line: undefined-global
+							CCM_GlobalState.Players.IsAIEnabled[playerId] = isAIEnabled
+							---@diagnostic disable-next-line: undefined-global
+							Command_PlayerBroadcastMessage(sender, sender, PlayerBroadcastMessageType.CCM.aiEnablementSync, sjson.encode(payload))
+						end
+					end
+					---@diagnostic disable-next-line: undefined-global
+					CCM_UpdateAIStatuesLocal()
+				end
+
+				AAI_CCMActive = true
+
+				break
+			--else
+			--	print(string.format('Failed to import CCM from "%s"', ccmExternalEntrypointFilepath))
+			end
+		end
+		if not AAI_CCMActive then
+			aai_ccmMissing = string.format('CCM %s was found but its script could not be imported.', tostring(ccmVersionLocString))
+			print(aai_ccmMissing)
+		end
+	else
+		aai_ccmMissing = 'CCM is not installed, or its version is not compatible.'
+		print(string.format('CCM is not available or the locally available version is not compatible (identifier LocString "%s" <> "CCM", Version: %s)', tostring(ccmIdentifierLocString), tostring(ccmVersionLocString)))
+	end
+end
+
+---Tells the local player that the lobby turned cheats on but this machine has no CCM to run them.
+---An event cue only: nothing here may reach a command, a random draw or sim state, since the
+---condition differs between machines.
+local function AAI_ReportCCMMissing()
+	if not aai_ccmMissing then return end
+	UI_CreateEventCue(TEUtils.AnsiToLoc('Cheats are enabled for this game, but CCM is not loaded on this machine'),
+		TEUtils.AnsiToLoc(aai_ccmMissing), 'high_priority', 'icons/objectives/threat_group', '', ECV_Queue, 60.0)
+end
+
+---@param player Player
+---@return number
+local function AAI_ProcessFoundPlayerEntities(player)
+	local tmpEG = EGroup_CreateIfNotFound("aai_processFoundPlayerEntities")
+	local playerIndex = World_GetPlayerIndex(player)
+	AAI_C_Settings_CurPlayer = playerIndex
+	local entities = Player_GetEntities(player)
+	local count = EGroup_CountSpawned(entities)
+	local cost = count * 0.0015
+	for i=1,count do
+		local entity = EGroup_GetSpawnedEntityAt(entities, i)
+		local entityID = Entity_GetID(entity)
+		local bpName = BP_GetName(Entity_GetBlueprint(entity))
+		if AAI_Manager.EntitySeen(entityID) then
+			if not AAI_C_ExcludedEntities[bpName] then
+				AAI_C.AddEntity(entity)
+				cost = cost + 0.001
+			end
+			if AAI_Personality.ProductionStructures[bpName] then
+				local productionStructures = AAI_C.GetProductionStructures(playerIndex)
+				productionStructures[#productionStructures+1] = entityID
+				EGroup_Single(tmpEG, entity)
+				LocalCommand_EntityPos(player, tmpEG, CMD_RallyPoint, zeroPos) -- Rally point to prevent idle
+				cost = cost + 0.00015
+			end
+		end
+	end
+	return cost
+end
+---@param player Player
+---@return number
+local function AAI_ProcessFoundPlayerSquads(player)
+	local playerIndex = World_GetPlayerIndex(player)
+	AAI_C_Settings_CurPlayer = playerIndex -- Enable personality
+	local tmpSg = SGroup_CreateIfNotFound("AAI_ProcessFoundPlayerSquads")
+	local squads = Player_GetSquads(player)
+	local count = SGroup_CountSpawned(squads)
+	local cost = count * 0.0015
+	for i=1,count do
+		local squad = SGroup_GetSpawnedSquadAt(squads, i)
+
+		local squadID = Squad_GetID(squad)
+		local bpName = BP_GetName(Squad_GetBlueprint(squad))
+		if AAI_Manager.SquadSeen(squadID) and not AAI_C_ExcludedSquads[bpName] then
+			AAI_C.AddSquad(squad)
+			local engineerControl = AAI_Personality.EngineerControl[bpName]
+			if engineerControl and engineerControl.repair_vehicles then
+				AAI_C.AddEngineerUnit(playerIndex, squadID)
+			end
+			cost = cost + 0.0015
+		end
+
+		if AI_IsEnabled(player) then
+			AI_LockSquad(player, squad)
+		end
+		SGroup_Single(tmpSg, squad)
+		Cmd_Stop(tmpSg)
+	end
+	return cost
+end
+
+---The fog-of-war insight option applied to a per-difficulty value. `base` is the tuned
+---Easy..Expert table, what 100% means; `top` the table at 200%, where Expert is better but
+---not perfect and Easy has been raised to Expert's tuned value; 0% is nothing at all. Linear
+---on either side of 100.
+---@param difficulty integer 1..4
+---@param base number[] four values, Easy..Expert, at 100%
+---@param top number[] four values at 200%
+---@param insight number? the option as a share, the match's own by default
+---@return number
+function AAI_FogInsightValue(difficulty, base, top, insight)
+	local s = insight or AAI_FogInsight or 1.0
+	local d = difficulty or 4
+	if d < 1 then d = 1 elseif d > 4 then d = 4 end
+	if s <= 1.0 then return base[d] * s end
+	local up = s - 1.0
+	if up > 1.0 then up = 1.0 end
+	return base[d] + (top[d] - base[d]) * up
+end
+
+---The difficulty a team's shared belief runs at: the highest among its AI players, Expert
+---when it has none.
+---@param teamIndex integer
+---@return integer
+function AAI_TeamDifficulty(teamIndex)
+	local best
+	for i = 1, World_GetPlayerCount() do
+		if AAI_Players[i] and AAI_EnabledPlayers[i]
+				and TEUtils.TeamIndex(World_GetPlayerAt(i)) == teamIndex then
+			local d = AAI_C.GetDifficulty(i) or 4
+			if not best or d > best then best = d end
+		end
+	end
+	return best or 4
+end
+
+---@param difficulty? integer 1..4 allowed, nil for default
+---@param applyModifiers? boolean
+function AAI_ControlPlayer(index, difficulty, applyModifiers)
+	if applyModifiers == nil then applyModifiers = true end
+	if difficulty then
+		assert(difficulty >=1 and difficulty <= 4)
+		print("[ai] Difficulty set :: Player: "..index.." ("..tostring(World_GetPlayerAt(index))..") => "..difficulty)
+		AIDifficulty[index] = difficulty
+		AIDifficultyArrived[index] = true
+	end
+
+	if AAI_Players[index] then return end
+
+	local player = World_GetPlayerAt(index)
+
+	-- The seen tables are filled only by the scheduler's UpdateSeen pass, which does not run before
+	-- the first AI player exists, so a player adopted mid-match would find none of its own units.
+	-- AAI_C_Var is nil only during AAI_OnInit, where AAI_C is not up yet and the field is empty.
+	if AAI_C_Var and AAI_PlayerCount == 0 then
+		AAI_Manager.UpdateSeen()
+	end
+
+	AAI_ProcessFoundPlayerSquads(player)
+	AAI_ProcessFoundPlayerEntities(player)
+	if applyModifiers then
+		AAI_C.ApplyModifiers(player)
+	end
+
+	AAI_PlayerCount = AAI_PlayerCount + 1
+	AAI_Players[index] = true
+	local teamIndex = TeamIndex(player)
+	AAI_Teams[teamIndex] = true
+	local teamFullyAI = true
+	for i=1,World_GetPlayerCount() do
+		if TeamIndex(World_GetPlayerAt(i)) == teamIndex and not AAI_Players[i] then
+			teamFullyAI = false
+			break
+		end
+	end
+	AAI_FullAITeams[teamIndex] = teamFullyAI
+	AAI_C.EnsureAISetup()
+	AAI_D.ResetUpdateStep()
+end
+
+---@param difficulty? integer 1..4 allowed, nil for default
+function AAI_ControlLocalPlayer(difficulty)
+	AAI_ControlPlayer(World_GetPlayerIndex(Game_GetLocalPlayer()), difficulty)
+end
+
+---True once any player is AI controlled, including a human that General Mode is steering.
+---@return boolean
+function AAI_HasAIPlayers()
+	return (AAI_PlayerCount or 0) > 0
+end
+
+---True while some player is played by an AI, whichever, with its AI switched on.
+---@return boolean
+function AAI_HasEnabledAIPlayers()
+	for i=1,World_GetPlayerCount() do
+		if AAI_EnabledPlayers[i] and AAI_Manager.IsAI(i) then return true end
+	end
+	return false
+end
+
+---@param applyModifiers? boolean
+---@return number cost Approximate performance cost
+function AAI_UpdateAIPlayers(applyModifiers)
+	local anyNewPlayers = false
+
+	AAI_Manager.NoteTakeovers()
+	for i=1,World_GetPlayerCount() do
+		if AAI_Manager.Drives(AAI_Kind.Current, i) then
+			if not AAI_Players[i] then
+				AAI_ControlPlayer(i, nil, applyModifiers)
+				anyNewPlayers = true
+			end
+		end
+	end
+	AAI_Manager.UpdateBaseGame(applyModifiers ~= false)
+	-- Also at a hold's commit, which runs this pass.
+	AAI_Manager.UpdateCheats()
+	-- A seat the AI takes over mid-match, a drop, has no battlegroup unless one is picked for it here.
+	AAI_Manager.PickUnpicked()
+
+	if anyNewPlayers then
+		print('[AI]: New AI player(s) detected')
+		return 0.75
+	end
+
+	return 0.05
+end
+
+-- The two terms of the update budget. A player's claim on that budget is its own slice of the
+-- same curve, so the priority queue reads them from here rather than restating them.
+---@return number
+function AAI_UpdateBudgetFixed()
+	return 1.0 + 0.4 * AAI_UpdateBudget
+end
+---@return number
+function AAI_UpdateBudgetPerUnit()
+	return 0.0135 + AAI_UpdateBudget * 0.0045
+end
+
+local function AAI_ResetUpdateCost()
+	AAI_UpdateCost = 0.0
+	-- Performance budget only; same curve as before under its own option. Entities are served at
+	-- a fixed rate rather than in proportion to their count, so counting them here would only
+	-- hand the budget they no longer spend to the squads.
+	local entityCount = AAI_C.GetPriorityQueueEntityCount()
+	AAI_UpdateThreshold = (AAI_UpdateBudgetFixed()
+		+ (AAI_C.GetPriorityQueueCount() - entityCount * (1.0 - AAI_C_Settings.PriorityQueue_EntityBudgetWeight))
+			* AAI_UpdateBudgetPerUnit()) * AAI_C_Settings.PriorityQueue_BudgetScale
+end
+---@param amount number
+---@return boolean
+local function AAI_IncUpdateCost(amount)
+	AAI_UpdateCost = AAI_UpdateCost + amount
+	return AAI_UpdateCost >= AAI_UpdateThreshold
+end
+
+--function AAI_CollectGarbage()
+--	collectgarbage()
+--end
+
+function AAI_GeneralModeUpdate()
+	local localPlayerIndex = World_GetPlayerIndex(Game_GetLocalPlayer())
+	if AAI_Manager.GeneralMode(localPlayerIndex) ~= AAI_GeneralMode_Enabled then return end
+	for i=0,9 do
+		Misc_ClearControlGroup(i)
+	end
+	local sg = SGroup_CreateIfNotFound("aai_generalmode")
+	Misc_GetSelectedSquads(sg, false)
+	for i=1,SGroup_CountSpawned(sg) do
+		local squad = SGroup_GetSpawnedSquadAt(sg, i)
+		if not World_OwnsSquad(squad) and World_GetPlayerIndex(Squad_GetPlayerOwner(squad)) == localPlayerIndex then
+			Misc_SelectSquad(squad, false)
+		end
+	end
+end
+
+---@class AAI_GlobalMessageType : integer
+
+---@type AAI_GlobalMessageType
+AAI_GlobalMessageType_Deselect = 10001
+---@type AAI_GlobalMessageType
+AAI_GlobalMessageType_Select = 10002
+
+function AAI_GeneralModeUnitSelection()
+	local lastSelectedUnits = SGroup_CreateIfNotFound("AAI_GeneralModeLastSelected")
+	for i=SGroup_CountDeSpawned(lastSelectedUnits),1,-1 do
+		SGroup_Remove(lastSelectedUnits, SGroup_GetDeSpawnedSquadAt(lastSelectedUnits, i))
+	end
+	local sg = SGroup_CreateIfNotFound("AAI_GeneralModeLocallySelected")
+	Misc_GetSelectedSquads(sg, false)
+	local localPlayerIndex = World_GetPlayerIndex(Game_GetLocalPlayer())
+	if AAI_Manager.GeneralMode(localPlayerIndex) ~= AAI_GeneralMode_EnabledWithControl then return end
+	for i=SGroup_CountSpawned(sg),1,-1 do
+		local squad = SGroup_GetSpawnedSquadAt(sg, i)
+		if World_GetPlayerIndex(Squad_GetPlayerOwner(squad)) ~= localPlayerIndex then
+			SGroup_Remove(sg, squad)
+		end
+	end
+	if not SGroup_Compare(lastSelectedUnits, sg) then
+		local deselectSquadIDs = {}
+		for i=1,SGroup_CountSpawned(lastSelectedUnits) do
+			deselectSquadIDs[i] = Squad_GetID(SGroup_GetSpawnedSquadAt(lastSelectedUnits, i))
+		end
+		for i=1,World_GetPlayerCount() do
+			Command_PlayerBroadcastMessage(Game_GetLocalPlayer(), World_GetPlayerAt(i), AAI_GlobalMessageType_Deselect, table.concat(deselectSquadIDs, ','))
+		end
+		SGroup_Clear(lastSelectedUnits)
+
+		local squadIDs = {}
+		for i=1,SGroup_CountSpawned(sg) do
+			squadIDs[i] = Squad_GetID(SGroup_GetSpawnedSquadAt(sg, i))
+		end
+		for i=1,World_GetPlayerCount() do
+			Command_PlayerBroadcastMessage(Game_GetLocalPlayer(), World_GetPlayerAt(i), AAI_GlobalMessageType_Select, table.concat(squadIDs, ','))
+		end
+		SGroup_AddGroup(lastSelectedUnits, sg)
+	end
+end
+
+---@param m GlobalMessage
+function AAI_GlobalPlayerMessage(m)
+	if m.type == AAI_GlobalMessageType_Deselect then
+		local sg = SGroup_CreateIfNotFound("AAI_GeneralModeSelected")
+		for squadID in string.gmatch(m.message, '([^,]+)') do
+			--print("squad deselected "..squadID.." ("..BP_GetName(Squad_GetBlueprint(Squad_FromID(tonumber(squadID)--[[@as number]])))..")")
+			SGroup_Remove(sg, Squad_FromID(tonumber(squadID)--[[@as number]]))
+		end
+	elseif m.type == AAI_GlobalMessageType_Select then
+		local sg = SGroup_CreateIfNotFound("AAI_GeneralModeSelected")
+		for squadID in string.gmatch(m.message, '([^,]+)') do
+			--print("squad selected "..squadID.." ("..BP_GetName(Squad_GetBlueprint(Squad_FromID(tonumber(squadID)--[[@as number]])))..")")
+			SGroup_Add(sg, Squad_FromID(tonumber(squadID)--[[@as number]]))
+		end
+	end
+end
+
+local updateFns
+local updateWait
+
+-- Scheduler ticks between adoption checks while no player is AI controlled
+local updateAIPlayersTicks = ticks(2.0)
+local updateAIPlayersWait = updateAIPlayersTicks
+
+--local aai_c_garbageCollect_wait = 1
+--local aai_c_garbageCollect_step = 0.0
+function AAI_Scheduler()
+	if AAI_Pause then return end
+	if not AAI_HasAIPlayers() then
+		-- Code here is the only thing that can lift AAI_HasAIPlayers returning false.
+		-- Nothing else in the scheduler has anything to work on until one AI player exists.
+		if updateAIPlayersWait > 0 then
+			updateAIPlayersWait = updateAIPlayersWait - 1
+		else
+			updateAIPlayersWait = updateAIPlayersTicks
+			AAI_UpdateAIPlayers()
+		end
+		return
+	end
+
+	--print("Scheduler :: Start --------------------------- >>")
+
+	AAI_ResetUpdateCost()
+
+	--aai_c_garbageCollect_wait = aai_c_garbageCollect_wait + 1
+	--if aai_c_garbageCollect_wait > 2 then
+	--	print("  Garbagecollect")
+	--	aai_c_garbageCollect_wait = 0
+	--	collectgarbage()
+	--	--if collectgarbage('step', 1 + math.floor(math.sqrt(aai_c_garbageCollect_step))) then
+	--	--	aai_c_garbageCollect_step = 0.0
+	--	--else
+	--	--	aai_c_garbageCollect_step = aai_c_garbageCollect_step + 0.1
+	--	--end
+	--	if AAI_IncUpdateCost(1.5) then
+	--		print("Scheduler :: End ----------------------------- <<")
+	--		return
+	--	end
+	--end
+
+	-- A dodge goes out on the tick its delay ends (AAI_C.AvoidanceDue); the Avoidance entry below revisits.
+	if AAI_IncUpdateCost(AAI_C.AvoidanceDue()) then return end
+
+	local fnChoices = {}
+	for i=1,#updateFns do
+		if updateWait[i] == 0 then
+			fnChoices[#fnChoices+1] = {i, updateFns[i]}
+		else
+			updateWait[i] = updateWait[i] - 1
+		end
+	end
+	local choicesMade = 0
+	while #fnChoices > 0 and choicesMade < 2 do
+		local fnChoice
+		if #fnChoices > 1 then
+			fnChoice = Rand(1, #fnChoices)
+		else
+			fnChoice = 1
+		end
+		local fnInfo = fnChoices[fnChoice][2]
+		--print("  "..fnInfo[1])
+		updateWait[fnChoices[fnChoice][1]] = fnInfo[3]
+		if AAI_IncUpdateCost(fnInfo[2]()) then
+			--print("Scheduler :: End ----------------------------- <<")
+			return
+		end
+		table.remove(fnChoices, fnChoice)
+		choicesMade = choicesMade + 1
+	end
+
+	-- What the rest of the scheduler already took. The priority queue sizes a pass from what is
+	-- left, so it needs the split rather than the total.
+	AAI_UpdateOverhead = AAI_UpdateCost
+	-- A heavy update ends the tick, so no tick holds two; what it left of the budget goes to the next tick, up to
+	-- PriorityQueue_CarryShare of one, so a pass still delivers what its credits bought.
+	local S = AAI_C_Settings
+	local limit = AAI_UpdateThreshold + (AAI_UpdateCarry or 0.0)
+	local carry = 0.0
+	while true do
+		local c = AAI_C.Update()
+		AAI_UpdateCost = AAI_UpdateCost + c
+		if AAI_UpdateCost >= limit then break end
+		if c >= S.PriorityQueue_HeavyUpdate then
+			carry = math.min(AAI_UpdateThreshold * S.PriorityQueue_CarryShare, limit - AAI_UpdateCost)
+			break
+		end
+	end
+	AAI_UpdateCarry = carry
+
+	--print("Scheduler :: End ----------------------------- <<")
+end
+
+function AAI_CustomEconomyInit()
+	AAI.customEconomyInitWaitDone = true
+	AAI_Manager.DisableEngineAI()
+	updateFns[#updateFns+1] = {"C_Economy", AAI_C.Update_Economy, ticks(0.625)}
+	updateFns[#updateFns+1] = {"C_AmmoPurchases", AAI_C.Update_AmmoPurchases, ticks(0.625)}
+
+	updateWait = TEUtils.PreallocateTable(#updateFns, 0)
+end
+
+---True when at most one person plays this match, so a single machine runs it and what is local to
+---that machine -- the data store, a UI click -- cannot part two simulations. World_IsMultiplayerGame
+---cannot answer this: it is true for any lobby-hosted match, a solo test against the AI included.
+---@return boolean
+function AAI_SingleMachine()
+	local humans = 0
+	for i = 1, World_GetPlayerCount() do
+		if Player_IsHuman(World_GetPlayerAt(i)) then humans = humans + 1 end
+	end
+	return humans <= 1
+end
+
+local dataStore
+
+---The data store, read from disk on first use: a console helper can be called in a match that never read it.
+---@return table
+local function loadDataStore()
+	if not dataStore then
+		Game_LoadDataStore(dataStoreID, '', true)
+		dataStore = Game_RetrieveTableData(dataStoreID, false) or {}
+	end
+	return dataStore
+end
+
+local function saveDataStore()
+	Game_StoreTableData(dataStoreID, dataStore)
+	Game_SaveDataStore(dataStoreID, '', true)
+end
+
+function AAI_ResetDataStore()
+	dataStore = {}
+	print("[ai] Data store reset")
+	saveDataStore()
+end
+
+function AAI_ResetDebug()
+	loadDataStore().AAI_Debug = nil
+	print("[ai] Force debug: nil")
+	saveDataStore()
+end
+function AAI_ForceDebug(value)
+	if scartype(value) ~= ST_BOOLEAN and scartype(value) ~= ST_NIL then
+		print("[ai] AAI_ForceDebug error: Wrong value type")
+		return
+	end
+	if value == nil then value = true end
+	loadDataStore().AAI_Debug = value
+	print("[ai] Force debug: "..tostring(dataStore.AAI_Debug))
+	saveDataStore()
+end
+
+---Plays the listed AI slots as people with no machine from the next match on (AAI_FakeHumans), to
+---test what several people do to the match setup from one machine. nil clears it.
+---@param value integer[]?
+function AAI_ForceFakeHumans(value)
+	if scartype(value) ~= ST_TABLE and scartype(value) ~= ST_NIL then
+		print("[ai] AAI_ForceFakeHumans error: Value not a list")
+		return
+	end
+	loadDataStore().AAI_FakeHumans = value
+	print("[ai] Fake humans: "..(value and table.concat(value, ", ") or "nil"))
+	saveDataStore()
+end
+
+function AAI_ResetForceKinds()
+	loadDataStore().AAI_ForcedKinds = nil
+	print("[ai] Forced AI kinds: nil")
+	saveDataStore()
+end
+---Which AI drives each player from the next match on, on this machine only: 'Current',
+---'Classic' or 'BaseGame' by player index, or under `team1` / `team2`.
+---@param value table?
+function AAI_ForceKinds(value)
+	if scartype(value) == ST_NIL then
+		AAI_ResetForceKinds()
+		return
+	end
+	if scartype(value) ~= ST_TABLE then
+		print("[ai] AAI_ForceKinds error: Value not table")
+		return
+	end
+	print("[ai] Forced AI kinds:")
+	TEUtils.DumpVar(value)
+	loadDataStore().AAI_ForcedKinds = value
+	saveDataStore()
+end
+
+function AAI_ResetForceBGs()
+	loadDataStore().AAI_ForcedBGs = nil
+	print("[ai] Forced BGs: nil")
+	saveDataStore()
+end
+function AAI_ForceBGs(value)
+	if scartype(value) == ST_NIL then
+		AAI_ResetForceBGs()
+		return
+	end
+	if scartype(value) ~= ST_TABLE then
+		print("[ai] AAI_ForceBGs error: Value not table")
+		return
+	end
+	for i=1,#value do
+		if scartype(value[i]) ~= ST_STRING then
+			print("[ai] AAI_ForceBGs error: Table values are not of string type")
+			return
+		end
+	end
+	print("[ai] Forced BGs:")
+	TEUtils.DumpVar(value)
+	loadDataStore().AAI_ForcedBGs = value
+	saveDataStore()
+end
+
+-- The collector's pacing, machine-local: when and how far the collector works never reaches the simulation (the
+-- only weak tables hold memos of pure functions). Not saved; a load starts it again.
+local gcLast, gcDebt, gcIdleUntil = nil, 0.0, nil
+
+---How heavy this tick already was for the AIs, 0..1, from what their schedulers charged (this rule runs after them).
+---@return number
+local function aai_gcTickLoad()
+	local load = 0.0
+	if AAI_UpdateThreshold and AAI_UpdateThreshold > 0.0 then
+		load = AAI_UpdateCost / AAI_UpdateThreshold
+	end
+	-- Classic's, by name: its globals are generated with the AAIL_ prefix (aai_legacy/).
+	local lThreshold, lCost = rawget(_G, "AAIL_UpdateThreshold"), rawget(_G, "AAIL_UpdateCost")
+	if lThreshold and lThreshold > 0.0 then
+		load = load + (lCost or 0.0) / lThreshold
+	end
+	return math.min(1.0, load / AAI_C_Settings.Gc_FullLoad)
+end
+
+---A slice of the collector's work a tick: what was allocated since the last, up to Gc_StepMaxKB, less on a tick
+---the AIs already made heavy, the rest carried; nothing in the pause after a cycle. Lua stopped keeps no debt of
+---its own, so this rule is all the collection there is.
+function AAI_GcPace()
+	local S = AAI_C_Settings
+	local now = collectgarbage("count")
+	if gcLast and now > gcLast then gcDebt = gcDebt + (now - gcLast) end
+	local over = now > S.Gc_CeilingMB * 1024.0
+	if gcIdleUntil then
+		if now < gcIdleUntil and not over then
+			gcLast = now
+			gcDebt = 0.0
+			return
+		end
+		gcIdleUntil = nil
+	end
+	local k = gcDebt
+	if not over then
+		local cap = S.Gc_StepMaxKB * (1.0 - (1.0 - S.Gc_HeavyShare) * aai_gcTickLoad())
+		if k > cap then k = cap end
+	end
+	if k >= 1.0 then
+		gcDebt = gcDebt - k
+		if collectgarbage("step", floor(k)) then
+			gcDebt = 0.0
+			gcIdleUntil = collectgarbage("count") * S.Gc_Pause
+		end
+	end
+	gcLast = collectgarbage("count")
+end
+
+---Hands the collector to AAI_GcPace, or back to Lua with Gc_Pace off.
+local function AAI_GcPaceStart()
+	if not collectgarbage then return end
+	gcLast, gcDebt, gcIdleUntil = nil, 0.0, nil
+	if Rule_Exists(AAI_GcPace) then Rule_Remove(AAI_GcPace) end
+	if AAI_C_Settings.Gc_Pace then
+		collectgarbage("stop")
+		Rule_Add(AAI_GcPace)
+	else
+		collectgarbage("restart")
+	end
+end
+
+local function AAI_Startup()
+	AAI_ReportCCMMissing()
+	AAI_GcPaceStart()
+
+	if AAI_Options.vps then
+		local vps = AAI_Options.vps.value
+		-- No ticket modules to tell on a map without the victory-point script: the stock answer reads
+		-- `_vp`. None also clears `_vp`, so the hide below cannot wait on it.
+		---@diagnostic disable-next-line: undefined-global
+		if _vp then Core_CallDelegateFunctions("OnMaxTicketsChanged", vps) end
+		if vps == 0 then
+			---@diagnostic disable-next-line: undefined-global
+			TicketUI_SetVisibility(false)
+			Core_CallDelegateFunctions("ShowUI", true)
+		end
+	end
+
+	updateFns = {
+		--{"CollectGarbage", AAI_CollectGarbage, ticks(0.625)},
+		{"DataUpdate", AAI_D_Update, ticks(0.125)},
+		{"Avoidance", AAI_C.Avoidance, ticks(0.375)},
+		{"UpdateSeen", AAI_Manager.UpdateSeen, ticks(0.625)},
+		{"UpdateAIPlayers", AAI_UpdateAIPlayers, ticks(7.5)},
+		{"C_Secondary", AAI_C.Update_Secondary, ticks(4.0)},
+		{"C_PriorityQueue", AAI_C.Update_PriorityQueue, ticks(AAI_C_Settings.PriorityQueue_PassInterval)},
+		{"C_Breakthrough", AAI_C.Breakthrough, ticks(1.0)},
+		{"C_Tasking", function() return AAI_Tasking.Update() end, ticks(1.0)},
+		-- Called through the table so the path can be wrapped after boot, which is what
+		-- lets its charge be measured against UpdateSquad rather than estimated.
+		{"C_Flank", function() return AAI_Flank.Update() end, ticks(1.0)},
+		{"C_BreakthroughMoveCommands", AAI_C.BreakthroughMoveCommands, ticks(0.375)},
+		{"C_Capture", function() return AAI_C.Update_Capture() end, ticks(1.5)},
+	}
+
+	if AAI_CustomEconomy then
+		if AAI.customEconomyInitWaitDone then
+			AAI_CustomEconomyInit()
+		else
+			Rule_AddOneShot(AAI_CustomEconomyInit, 2.0)
+		end
+		AAI_Manager.ResumeBattlegroupPick()
+	else
+		AAI_AI_EnableAll_Orig(true)
+	end
+
+	updateWait = TEUtils.PreallocateTable(#updateFns, 0)
+
+	if AAI_Manager.AnyGeneralMode(AAI_GeneralMode_Enabled) then
+		Rule_Add(AAI_GeneralModeUpdate)
+	end
+	if AAI_Manager.AnyGeneralMode(AAI_GeneralMode_EnabledWithControl) then
+		Rule_Add(AAI_GeneralModeUnitSelection)
+		Rule_AddGlobalEvent(AAI_GlobalPlayerMessage, GE_BroadcastMessage)
+	end
+	Rule_Add(AAI_Scheduler)
+	-- The cover map bakes on a rule of its own rather than in updateFns: the scheduler makes two
+	-- random picks a tick, and a step with nothing to do would spend one of them on every tick
+	-- between entity passes.
+	Rule_AddInterval(AAI_CoverMap_Step, AAI_C_Settings.CoverMap_Interval)
+	-- The fast stop runs every tick on its own short list, outside the scheduler's budget.
+	Rule_AddInterval(AAI_C_FastStep, AAI_C_Settings.Fast_Interval)
+	-- The last-ditch volley's records, on their own short list too.
+	Rule_AddInterval(AAI_Volley_Step, AAI_C_Settings.Volley_Interval)
+
+	AAI_SettingsUI_Rebuild()
+	Rule_AddInterval(AAI_SettingsUI_Refresh, 5.0)
+	AAI_CombatLog_Init()
+	Rule_AddInterval(AAI_CombatLog_Refresh, 1.0)
+end
+
+function AAI_OnGameSetup()
+	Game_UnLockRandom()
+	SeedRand()
+	Game_LockRandom()
+end
+
+---Every player's personality as the setup has it, Random drawn here.
+function AAI_AssignPersonalities()
+	---@type AAI_PersonalityIndex[]
+	AAI_PlayerPersonality = {}
+	for i=1,World_GetPlayerCount() do
+		local key = AAI_Setup.Effective(AAI_Setup.PersonalityId(i))
+		if key == 'Random' then
+			AAI_SetPlayerPersonality(i, Rand(1, AAI_PersonalityIndex.Count))
+		else
+			AAI_SetPlayerPersonality(i, AAI_PersonalityIndex[key] or AAI_PersonalityIndex.NoOverride)
+		end
+	end
+end
+
+---@param index integer Player index
+---@param personality integer Personality index
+function AAI_SetPlayerPersonality(index, personality)
+	print("[ai] Set personality for player "..index.." => "..tostring(TEUtils.IndexPairs(AAI_PersonalityIndex, personality)).."("..personality..")")
+	AAI_PlayerPersonality[index] = personality
+end
+
+---Manpower, munitions and fuel each starting resources choice gives every player. 'normal' is not
+---here: the game's own start stands.
+AAI_StartingResources = {
+	zero = { 0, 0, 0 },
+	high = { 1300, 50, 50 },
+	extrahigh = { 2600, 100, 100 },
+	veryhigh = { 3500, 200, 400 },
+	infinite = { 9999, 9999, 9999 },
+}
+
+---Multiplies what a player's fielded units cost to keep, in every resource: the lobby's upkeep, an
+---AI's bonus and the setup's handicap each put one on.
+---@param player Player
+---@param mult number
+function AAI_ScaleUpkeep(player, mult)
+	Modifier_ApplyToPlayer(Modifier_Create(MAT_Player, 'player_upkeep_manpower', MUT_Multiplication, false, mult, nil), player, 0)
+	Modifier_ApplyToPlayer(Modifier_Create(MAT_Player, 'player_upkeep_munition', MUT_Multiplication, false, mult, nil), player, 0)
+	Modifier_ApplyToPlayer(Modifier_Create(MAT_Player, 'player_upkeep_fuel',     MUT_Multiplication, false, mult, nil), player, 0)
+end
+
+---Multiplies how easily a player's infantry is hit, on every infantry type of its race: the lobby's
+---received accuracy, an AI's bonus and the setup's handicap each put one on.
+---@param player Player
+---@param mult number
+function AAI_ScaleInfantryReceivedAccuracy(player, mult)
+	local race = Player_GetRace(player)
+	local ebps = BP_GetEntityBlueprintsWithType_Internal({ "infantry" }, ANY)
+	for j=1,#ebps do
+		if EBP_IsOfRace(BP_GetName(ebps[j]), race) then
+			Modifier_ApplyToPlayer(Modifier_Create(MAT_EntityType, "received_accuracy_modifier", MUT_Multiplication, false, mult, ebps[j]), player, 0)
+		end
+	end
+end
+
+---The lobby's match settings put on the engine: tickets, starting resources, income, population
+---cap, upkeep, command points and received accuracy. Once, at OnInit or at a hold's commit.
+---@return boolean vpsDestroyed the victory points were destroyed
+local function AAI_ApplyMatchSettings()
+	local vpsDestroyed = false
+	---@diagnostic disable-next-line: undefined-global
+	if AAI_Options.vps and _vp then
+		local vps = AAI_Options.vps.value
+		if vps > 0 then
+			---@diagnostic disable-next-line: undefined-global
+			_options.max_tickets = vps
+		else
+			local eg_vps = EGroup_CreateUnique()
+			local eg = EGroup_CreateUnique()
+			World_GetStrategyPoints(eg, true)
+			EGroup_ForEach(eg, function(egroup, index, entity)
+				if Entity_IsVictoryPoint(entity) then
+					EGroup_Add(eg_vps, entity)
+				end
+			end)
+			EGroup_Destroy(eg)
+			EGroup_DestroyAllEntities(eg_vps)
+			EGroup_Destroy(eg_vps)
+			vpsDestroyed = true
+		end
+	end
+
+	if AAI_Options.g_resources then
+		local key = AAI_SetupDefs.EnumKey(AAI_Options.g_resources, AAI_SetupDefs.ByKey.g_resources.items)
+		local amounts = key and AAI_StartingResources[key]
+		if amounts then
+			print(sformat("StartingRes: %dmp %dmu %df", amounts[1], amounts[2], amounts[3]))
+			for i=1,World_GetPlayerCount() do
+				local player = World_GetPlayerAt(i)
+				Player_SetResource(player, RT_Manpower, amounts[1])
+				Player_SetResource(player, RT_Munition, amounts[2])
+				Player_SetResource(player, RT_Fuel, amounts[3])
+			end
+		end
+	end
+	local custom = AAI_Setup.StartingResources()
+	if custom then
+		print(sformat("StartingRes (setup): %dmp %dmu %df", custom[1], custom[2], custom[3]))
+		for i=1,World_GetPlayerCount() do
+			local player = World_GetPlayerAt(i)
+			Player_SetResource(player, RT_Manpower, custom[1])
+			Player_SetResource(player, RT_Munition, custom[2])
+			Player_SetResource(player, RT_Fuel, custom[3])
+		end
+	end
+
+	if AAI_Options.g_income_manpower then
+		local income_multiplier = AAI_Options.g_income_manpower.value * 0.01
+		if abs(income_multiplier - 1.0) > eps then
+			print(sformat("Manpower income: %.2f", income_multiplier))
+			for i=1,World_GetPlayerCount() do
+				local player = World_GetPlayerAt(i)
+				Modify_PlayerResourceRate(player, RT_Manpower, income_multiplier, MUT_Multiplication)
+			end
+		end
+	end
+	if AAI_Options.g_income_munitions then
+		local income_multiplier = AAI_Options.g_income_munitions.value * 0.01
+		if abs(income_multiplier - 1.0) > eps then
+			print(sformat("Munitions income: %.2f", income_multiplier))
+			for i=1,World_GetPlayerCount() do
+				local player = World_GetPlayerAt(i)
+				Modify_PlayerResourceRate(player, RT_Munition, income_multiplier, MUT_Multiplication)
+			end
+		end
+	end
+	if AAI_Options.g_income_fuel then
+		local income_multiplier = AAI_Options.g_income_fuel.value * 0.01
+		if abs(income_multiplier - 1.0) > eps then
+			print(sformat("Fuel income: %.2f", income_multiplier))
+			for i=1,World_GetPlayerCount() do
+				local player = World_GetPlayerAt(i)
+				Modify_PlayerResourceRate(player, RT_Fuel, income_multiplier, MUT_Multiplication)
+			end
+		end
+	end
+
+	if AAI_Options.g_custom_popcap then
+		local value = AAI_Options.g_custom_popcap.value
+		if value ~= 100 then
+			print(sformat("Popcap: %d", value))
+			for i=1,World_GetPlayerCount() do
+				Player_SetPopCapOverride(World_GetPlayerAt(i), value)
+			end
+		end
+	end
+
+	if AAI_Options.g_upkeep then
+		local value = AAI_Options.g_upkeep.value
+		if value ~= 100 then
+			print(sformat("Upkeep: %d", value))
+			value = value / 100.0
+			for i=1,World_GetPlayerCount() do
+				AAI_ScaleUpkeep(World_GetPlayerAt(i), value)
+			end
+		end
+	end
+
+	if AAI_Options.g_cps then
+		local value = AAI_Options.g_cps.value
+		if value > 0 then
+			print(sformat("Starting CPs: %d", value))
+			for i=1,World_GetPlayerCount() do
+				Player_SetResource(World_GetPlayerAt(i), RT_Command, value)
+			end
+		end
+	end
+
+	if AAI_Options.g_received_acc then
+		local value = AAI_Options.g_received_acc.value
+		if value ~= 100 then
+			value = value * 0.01
+			print(sformat("Received accuracy: %.2f", value))
+			for i=1,World_GetPlayerCount() do
+				AAI_ScaleInfantryReceivedAccuracy(World_GetPlayerAt(i), value)
+			end
+		end
+	end
+	return vpsDestroyed
+end
+
+---The lobby's AI behaviour settings, into the globals every AI reads.
+local function AAI_ApplyAIParams()
+	AAI_CustomEconomy = true
+	if AAI_Options.custom_economy then
+		local enum_value = AAI_Options.custom_economy.value.enum_value
+		local enum_items = AAI_Options.custom_economy.value.enum_items
+		AAI_CustomEconomy = enum_value == enum_items.enabled
+	end
+
+	if AAI_Options.update_budget then
+		print(sformat("AI update budget: %.2f%%", AAI_Options.update_budget.value))
+		AAI_UpdateBudget = AAI_Options.update_budget.value * 0.01
+	else
+		AAI_UpdateBudget = 1.0
+	end
+
+	-- 0..200, 100 neutral. Multiplier on the tuned neglect, so 200 disables it and 0 doubles it.
+	if AAI_Options.idle_attention then
+		print(sformat("AI idle unit attention: %d%%", AAI_Options.idle_attention.value))
+		AAI_IdleNeglect = (200 - AAI_Options.idle_attention.value) * 0.01
+	else
+		AAI_IdleNeglect = 1.0
+	end
+
+	if AAI_Options.attention_capacity then
+		print(sformat("AI attention capacity: %.2f%%", AAI_Options.attention_capacity.value))
+		AAI_AttentionCapacity = AAI_Options.attention_capacity.value * 0.01
+	else
+		AAI_AttentionCapacity = 1.0
+	end
+
+	-- 0..200, 100 the tuned defaults. How far the AI goes on knowing about what it cannot see:
+	-- lingering sight and the position prediction, each per difficulty (AAI_FogInsightValue).
+	if AAI_Options.fog_insight then
+		print(sformat("AI fog-of-war insight: %d%%", AAI_Options.fog_insight.value))
+		AAI_FogInsight = AAI_Options.fog_insight.value * 0.01
+	else
+		AAI_FogInsight = 1.0
+	end
+
+	-- 0..200 because the option slider cannot go negative. Inverted to the internal -1..1,
+	-- where positive means worse.
+	if AAI_Options.dodge_delay then
+		print(sformat("AI dodge speed: %d%%", AAI_Options.dodge_delay.value))
+		AAI_DodgeDelay = (100 - AAI_Options.dodge_delay.value) * 0.01
+	else
+		AAI_DodgeDelay = 0.0
+	end
+
+	if AAI_Options.dodge_miss then
+		print(sformat("AI dodge consistency: %d%%", AAI_Options.dodge_miss.value))
+		AAI_DodgeMiss = (100 - AAI_Options.dodge_miss.value) * 0.01
+	else
+		AAI_DodgeMiss = 0.0
+	end
+
+	if AAI_Options.hmg_mult then
+		print(sformat("AI HMG mult: %.2f%%", AAI_Options.hmg_mult.value))
+		AAI_HMGMult = AAI_Options.hmg_mult.value * 0.01
+	else
+		AAI_HMGMult = 1.0
+	end
+
+	if AAI_Options.atg_mult then
+		print(sformat("AI ATG mult: %.2f%%", AAI_Options.atg_mult.value))
+		AAI_ATGMult = AAI_Options.atg_mult.value * 0.01
+	else
+		AAI_ATGMult = 1.0
+	end
+
+	if AAI_Options.indirect_mult then
+		print(sformat("AI indirect mult: %.2f%%", AAI_Options.indirect_mult.value))
+		AAI_IndirectMult = AAI_Options.indirect_mult.value * 0.01
+	else
+		AAI_IndirectMult = 1.0
+	end
+end
+
+---The dev switches the data store holds.
+---@return table? forcedKinds
+local function AAI_ReadDevStore()
+	-- The data store is a file on this machine, and what it forces changes the simulation --
+	-- AAI_Debug has the AI take over human players. With two people playing, only the machine
+	-- launched with -dev would read it, the two simulations would part on the first tick, and
+	-- they did (2026-09-19): a two-player game desynced two seconds in.
+	---@type table?
+	local forcedKinds = nil
+	if Misc_IsDevMode() and AAI_SingleMachine() then
+		loadDataStore()
+		if dataStore.AAI_Debug ~= nil then
+			print("[ai] DataStore: Forcing AAI_Debug to "..tostring(dataStore.AAI_Debug))
+			AAI_Debug = dataStore.AAI_Debug
+		end
+		if dataStore.AAI_ForcedBGs then
+			print("[ai] DataStore: Forcing Battlegroups:")
+			TEUtils.DumpVar(dataStore.AAI_ForcedBGs)
+			AAI_ForcedBGs = dataStore.AAI_ForcedBGs
+		end
+		if dataStore.AAI_ForcedKinds then
+			print("[ai] DataStore: Forcing AI kinds:")
+			TEUtils.DumpVar(dataStore.AAI_ForcedKinds)
+			forcedKinds = dataStore.AAI_ForcedKinds
+		end
+		local fakes = dataStore.AAI_FakeHumans
+		if scartype(fakes) == ST_TABLE then
+			for k = 1, #fakes do
+				local n = tonumber(fakes[k])
+				local i = n and n == math.floor(n) and math.floor(n)
+				if i and i >= 1 and i <= World_GetPlayerCount()
+						and not Player_IsHuman(World_GetPlayerAt(i)) then
+					AAI_FakeHumans[i] = true
+					-- The game's own AI, past the manager's wrapper: a person's slot has none.
+					AAI_AI_Enable_Orig(World_GetPlayerAt(i), false)
+					print("[ai] DataStore: player "..i.." plays as a fake human")
+				end
+			end
+		end
+	end
+	return forcedKinds
+end
+
+-- Called on match initialization before handing control to the player
+function AAI_OnInit()
+
+	--collectgarbage('stop')
+
+	AAI = {
+		customEconomyInitWaitDone = false,
+	}
+
+	---@type boolean[]
+	AAI_Teams = {false, false}
+
+	---@type boolean[]
+	AAI_FullAITeams = {false, false}
+
+	--[[for i,v in pairs(AAI_Cheats) do
+		local bonusesStr = v[1]
+		for j=2,#v do
+			bonusesStr = bonusesStr..sformat(', %6.4f', v[j])
+		end
+		print(sformat('%s : %s', i, bonusesStr))
+	end]]
+
+	AAI_BuildPersonalities()
+
+	local forcedKinds = AAI_ReadDevStore()
+	AAI_DevForcedKinds = forcedKinds
+	local held = AAI_Setup.Begin()
+
+	if held then
+		AAI_PlayerPersonality = TEUtils.PreallocateTable(8, AAI_PersonalityIndex.NoOverride)
+		-- The stock ticket modules take their count once every OnInit is done and drop themselves for
+		-- good on none, which would end the ticket race before the setup decides it: they hold a
+		-- stand-in until the commit gives them the match's (AAI_CommitTickets).
+		---@diagnostic disable-next-line: undefined-global
+		if AAI_Options.vps and _vp then _options.max_tickets = math.max(1, AAI_Options.vps.value) end
+	else
+		AAI_Setup.WriteOptions()
+		AAI_AssignPersonalities()
+		AAI_ApplyMatchSettings()
+	end
+	AAI_ApplyAIParams()
+
+	AAI_UpdateCost = 0.0
+	AAI_UpdateThreshold = 0.0
+	AAI_UpdateOverhead = 0.0
+	-- What a heavy update's early end left of the last tick's budget (AAI_Scheduler).
+	AAI_UpdateCarry = 0.0
+
+	---@type boolean[]
+	AAI_Players = TEUtils.PreallocateTable(8)
+
+	---How many AI players total
+	AAI_PlayerCount = 0
+
+	---@type Player[]
+	AAI_FirstPlayers = {}
+
+	for i=1,World_GetPlayerCount() do
+		local player = World_GetPlayerAt(i)
+		local teamIndex = TeamIndex(player)
+		if not AAI_FirstPlayers[teamIndex] then AAI_FirstPlayers[teamIndex] = player end
+	end
+
+	AAI_Manager.Init(forcedKinds, held)
+	if not held then
+		AAI_UpdateAIPlayers(false)
+		AAI_Manager.OpenBattlegroupPick()
+	end
+end
+
+---A hold's ticket count put on the stock ticket modules, over the stand-in they took at load, before
+---their Start sets the opening tickets from it. None ends the race, as it does at load without a
+---hold. Last in the commit: Classic's init reads the victory points through the modules' table.
+local function AAI_CommitTickets()
+	---@diagnostic disable-next-line: undefined-global
+	if AAI_Options.vps and _vp then
+		Core_CallDelegateFunctions("OnMaxTicketsChanged", AAI_Options.vps.value)
+	end
+end
+
+---What AAI_OnInit left to a hold's commit, then the other AI versions' own init, and the priming
+---PostInit gives the AI players it found.
+function AAI_CommitSetup()
+	AAI_Setup.WriteOptions()
+	AAI_AssignPersonalities()
+	-- The hold read the victory points in as military points. Destroyed ones stay valid until the
+	-- tick ends, and the next tick's supply read would reach them before any prune could see it.
+	AAI_C.PruneMilitaryPoints(AAI_ApplyMatchSettings())
+	AAI_ApplyAIParams()
+	-- The dev store's forced kinds were the screen's defaults (AAI_Manager.ForcedKindKey); what
+	-- the humans left or chose stands.
+	AAI_Manager.Init()
+	-- Before Current adopts: its first adoption scans for unseen units, and every version that now
+	-- has a slot is told of each one.
+	AAI_Manager.LateInit()
+	AAI_UpdateAIPlayers(false)
+	-- After the hold's undo has switched the game's AI back on for the AI slots.
+	AAI_Manager.OpenBattlegroupPick()
+	AAI_C.PrimeAdopted()
+	AAI_CommitTickets()
+	-- The settings tag shows the decided match at once rather than at its next slow refresh.
+	AAI_SettingsUI_Rebuild()
+end
+
+function AAI_OnGameRestore()
+	AAI_BuildPersonalities()
+	AAI_POI_OnGameRestore()
+	AAI_Tasking_OnGameRestore()
+	AAI_Director_OnGameRestore()
+	AAI_Flank_OnGameRestore()
+	AAI_CoverMap_OnGameRestore()
+	AAI_DPS_OnGameRestore()
+	AAI_Startup()
+end
+
+-- Called after initialization is done when game is fading up from black
+function AAI_Start()
+	AAI_Startup()
+
+	for i=1,World_GetPlayerCount() do
+		if AAI_Players[i] then
+			AAI_C.ApplyModifiers(World_GetPlayerAt(i))
+		end
+	end
+	AAI_Manager.Start()
+	AAI_SetupCCM.Start()
+	AAI_Camera.Start()
+end

@@ -1,0 +1,443 @@
+
+---@alias AbilityMonitor_CallbackOnUsed fun(unit: Squad | Entity, bp: AbilityPBG, target: any)
+---@alias AbilityMonitor_Callback fun(type: ScarType, unit: Squad | Entity, bp: AbilityPBG, target: any)
+---@alias AbilityMonitor_ValidateFunc fun(type: ScarType, unit: Squad | Entity, bp: AbilityPBG): boolean
+
+---@class AbilityMonitor_Instance
+---@field blueprint AbilityPBG
+---@field target? Position | SGroup | EGroup | Squad | Entity
+---@field direction? Position
+---@field checkDestination boolean
+---@field initial_destination? Position
+---@field start_time number
+---@field executed_time? number
+---@field callback_on_executed? AbilityMonitor_CallbackOnUsed
+---@field callback_completed? AbilityMonitor_Callback
+---@field callback_on_cancelled? AbilityMonitor_Callback
+---@field validate? AbilityMonitor_ValidateFunc
+---@field timeout number | false
+
+-- Counted from the cast, and some abilities are cast well before they execute, so this is generous.
+local abilityMonitor_defaultTimeout = 100.0
+
+---@param squadID SquadID
+---@return boolean
+function AbilityMonitor_SquadUsingAny(squadID)
+	return AbilityMonitor_SquadInstances[squadID] ~= nil
+end
+---@param entityID EntityID
+---@return boolean
+function AbilityMonitor_EntityUsingAny(entityID)
+	return AbilityMonitor_EntityInstances[entityID] ~= nil
+end
+
+-- Executions and completions come from one global listener each, dispatched by the executer. An infantry squad's cast
+-- raises both events twice, once for the entity that acts and a tick later for the squad; an instance takes its own
+-- kind's. A vehicle's (the StuG's Point Blank Blast) raises them for its entity only, so an entity's event with no
+-- instance of its own goes to its squad's: unmatched, the instance held the squad's update for the whole timeout.
+-- Rule_AddEntityEvent on that entity never saw either. The poll in AbilityMonitor_Update stays as the fallback.
+
+---The per-unit events a save from before the global listeners still holds: removed on restore (removing one that was
+---never added is a no-op).
+---@param squadID SquadID
+function AbilityMonitor_SquadRemoveEvents(squadID)
+	if Squad_IsValid(squadID) then
+		local squad = Squad_FromID(squadID)
+		Rule_RemoveSquadEvent(AbilityMonitor_SquadExecutedListener, squad)
+		Rule_RemoveSquadEvent(AbilityMonitor_SquadCompleteListener, squad)
+	end
+end
+
+---@param entityID EntityID
+function AbilityMonitor_EntityRemoveEvents(entityID)
+	if Entity_IsValid(entityID) then
+		local entity = Entity_FromID(entityID)
+		Rule_RemoveEntityEvent(AbilityMonitor_EntityExecutedListener, entity)
+		Rule_RemoveEntityEvent(AbilityMonitor_EntityCompleteListener, entity)
+	end
+end
+
+---The monitored instance of this event's ability on its executer, and the executer's kind; nil when not monitored.
+---An entity's event with no instance of its own is its squad's: the squad's instance, kind and squad come back, and
+---the fourth value says so.
+---@param context table
+---@return AbilityMonitor_Instance?
+---@return ScarType?
+---@return Squad|Entity
+---@return boolean viaEntity
+local function abilityMonitor_Instance(context)
+	local unit = context.executer
+	local kind = scartype(unit)
+	local name = context.ability and BP_GetName(context.ability)
+	if not name then return nil, nil, unit, false end
+	local data
+	if kind == ST_SQUAD then
+		data = AbilityMonitor_SquadInstances[Squad_GetID(unit--[[@as Squad]])]
+	elseif kind == ST_ENTITY then
+		data = AbilityMonitor_EntityInstances[Entity_GetID(unit--[[@as Entity]])]
+		if not (data and data[name]) and Entity_IsPartOfSquad(unit--[[@as Entity]]) then
+			local squad = Entity_GetSquad(unit--[[@as Entity]])
+			local squadData = AbilityMonitor_SquadInstances[Squad_GetID(squad)]
+			if squadData and squadData[name] then
+				return squadData[name], ST_SQUAD, squad, true
+			end
+		end
+	end
+	local abilityData = data and data[name]
+	return abilityData, abilityData and kind or nil, unit, false
+end
+
+function AbilityMonitor_ExecutedListener(context)
+	local abilityData, _, unit = abilityMonitor_Instance(context)
+	if not abilityData then return end
+	abilityData.executed_time = World_GetGameTime()
+	if abilityData.callback_on_executed then
+		abilityData.callback_on_executed(unit, context.ability, context.target)
+	end
+end
+
+---The instance is removed before its callback runs, so a callback that casts the same ability again keeps the new one.
+---A cast cut short before the throw also completes here, refunded, with `earlyExit` false.
+---One member's completion does not end a squad of several: its own squad event or the poll does.
+function AbilityMonitor_CompleteListener(context)
+	local abilityData, kind, unit, viaEntity = abilityMonitor_Instance(context)
+	if not abilityData then return end
+	if viaEntity and Squad_Count(unit--[[@as Squad]]) > 1 then return end
+	local bpName = BP_GetName(context.ability)
+	if kind == ST_SQUAD then
+		AbilityMonitor_SquadRemoveAbility(Squad_GetID(unit--[[@as Squad]]), bpName)
+	else
+		AbilityMonitor_EntityRemoveAbility(Entity_GetID(unit--[[@as Entity]]), bpName)
+	end
+	if abilityData.callback_completed then
+		abilityData.callback_completed(kind --[[@as ScarType]], unit --[[@as Squad|Entity]], context.ability, context.target)
+	end
+end
+
+-- The per-unit listeners' names, which a restored save's rules still call: each forwards to the global one.
+function AbilityMonitor_SquadExecutedListener(context) AbilityMonitor_ExecutedListener(context) end
+function AbilityMonitor_SquadCompleteListener(context) AbilityMonitor_CompleteListener(context) end
+function AbilityMonitor_EntityExecutedListener(context) AbilityMonitor_ExecutedListener(context) end
+function AbilityMonitor_EntityCompleteListener(context) AbilityMonitor_CompleteListener(context) end
+
+---@param unit Squad | Entity
+---@param blueprint AbilityPBG
+---@param target? Position | SGroup | EGroup | Squad | Entity
+---@param direction? Position
+---@param skipCostPrereq? boolean
+---@param queued? boolean
+---@param callback_on_executed? AbilityMonitor_CallbackOnUsed
+---@param callback_on_cancelled? AbilityMonitor_Callback
+---@param callback_completed? AbilityMonitor_Callback
+---@param validate? AbilityMonitor_ValidateFunc
+---@param timeout? number | false
+function AbilityMonitor_DoAbility(unit, blueprint, target, direction, skipCostPrereq, queued, callback_on_executed, callback_on_cancelled, callback_completed, validate, timeout)
+	if skipCostPrereq == nil then skipCostPrereq = false end
+	if queued == nil then queued = false end
+	if timeout == nil then timeout = abilityMonitor_defaultTimeout end
+
+	local checkDestination = false
+
+	--print("["..BP_GetName(blueprint).."]: ability cast")
+
+	local targetType = scartype(target)
+	local type = scartype(unit)
+	local id
+	local t
+	if type == ST_ENTITY then
+		local entity = unit--[[@as Entity]]
+		id = Entity_GetID(entity)
+		t = AbilityMonitor_EntityInstances
+
+		local player
+		if World_OwnsEntity(entity) then
+			-- The engine call adds to the group: uncleared, slot 1 was the first squad any building ever held.
+			local squadsHeld = SGroup_CreateIfNotFound("abilitymonitor_squadsheld")
+			SGroup_Clear(squadsHeld)
+			Entity_GetSquadsHeld(entity, squadsHeld)
+			if SGroup_CountSpawned(squadsHeld) > 0 then
+				player = Squad_GetPlayerOwner(SGroup_GetSpawnedSquadAt(squadsHeld, 1))
+			end
+		else
+			player = Entity_GetPlayerOwner(entity)
+		end
+		if not player then
+			print("[abilitymonitor] Warning: could not determine player owner for casted ability "..BP_GetName(blueprint))
+			return
+		end
+
+		if not t[id] then t[id] = otable_new() end
+
+		local eg = EGroup_CreateIfNotFound("abilitymonitor_tmp")
+		EGroup_Single(eg, entity)
+		if targetType == ST_ENTITY then
+			---@cast target Entity
+			LocalCommand_EntityTargetEntityAbility(
+				player,
+				eg,
+				target,
+				blueprint,
+				skipCostPrereq,
+				queued)
+		elseif targetType == ST_SQUAD then
+			---@cast target Squad
+			LocalCommand_EntityTargetSquadAbility(
+				player,
+				eg,
+				target,
+				blueprint,
+				skipCostPrereq,
+				queued)
+		elseif targetType == ST_SCARPOS then
+			---@cast target Position
+			if direction then
+				LocalCommand_EntityPosDirAbility(
+					player,
+					eg,
+					target,
+					direction,
+					blueprint,
+					skipCostPrereq,
+					queued)
+			else
+				LocalCommand_EntityPosAbility(
+					player,
+					eg,
+					target,
+					blueprint,
+					skipCostPrereq,
+					queued)
+			end
+		else
+			LocalCommand_EntityAbility(
+				player,
+				eg,
+				blueprint,
+				skipCostPrereq,
+				queued)
+		end
+	else
+		local squad = unit--[[@as Squad]]
+		id = Squad_GetID(squad)
+		t = AbilityMonitor_SquadInstances
+		QueuedMovement_ClearForSquadID(id)
+
+		if not t[id] then t[id] = otable_new() end
+
+		local sg = SGroup_CreateIfNotFound("abilitymonitor_tmp")
+		SGroup_Single(sg, squad)
+		local player = Squad_GetPlayerOwner(squad)
+
+		--@type Position | SGroup | EGroup | nil
+		local finalTarget
+		if targetType == ST_ENTITY then
+			finalTarget = EGroup_CreateIfNotFound('abilitymonitor_eg')
+			EGroup_Single(finalTarget, target--[[@as Entity]])
+		elseif targetType == ST_SQUAD then
+			finalTarget = SGroup_CreateIfNotFound('abilitymonitor_sg')
+			SGroup_Single(finalTarget, target--[[@as Squad]])
+		elseif targetType == ST_SCARPOS then
+			finalTarget = target--[[@as Position ]]
+			checkDestination = true
+		else
+			finalTarget = target--[[@as SGroup | EGroup]]
+		end
+
+		local targetScarType = scartype(finalTarget)
+		if targetScarType == ST_EGROUP then
+			---@cast finalTarget EGroup
+			LocalCommand_SquadEntityAbility(
+				player,
+				sg,
+				finalTarget,
+				blueprint,
+				skipCostPrereq,
+				queued)
+		elseif targetScarType == ST_SGROUP then
+			---@cast finalTarget SGroup
+			LocalCommand_SquadSquadAbility(
+				player,
+				sg,
+				finalTarget,
+				blueprint,
+				skipCostPrereq,
+				queued)
+		elseif targetScarType == ST_SCARPOS then
+			---@cast finalTarget Position
+			LocalCommand_SquadPosAbility(
+				player,
+				sg,
+				finalTarget,
+				blueprint,
+				skipCostPrereq,
+				queued)
+		else
+			LocalCommand_SquadAbility(
+				player,
+				sg,
+				blueprint,
+				skipCostPrereq,
+				queued)
+		end
+	end
+
+	t[id][BP_GetName(blueprint)] = {
+		blueprint = blueprint,
+		type = type,
+
+		target = target,
+		direction = direction,
+
+		checkDestination = checkDestination,
+		initial_destination = nil,
+		start_time = World_GetGameTime(),
+		timeout = timeout,
+
+		callback_on_executed = callback_on_executed,
+		callback_on_cancelled = callback_on_cancelled,
+		callback_completed = callback_completed,
+		validate = validate,
+	}
+end
+
+---Remove entry from ability monitor by squad ID
+---@param squadID SquadID
+function AbilityMonitor_SquadRemoveByID(squadID)
+	AbilityMonitor_SquadInstances[squadID] = nil
+end
+
+---Remove entry from ability monitor by entity ID
+---@param entityID EntityID
+function AbilityMonitor_EntityRemoveByID(entityID)
+	AbilityMonitor_EntityInstances[entityID] = nil
+end
+
+---Remove a squad ability from ability monitor
+---@param squadID SquadID
+---@param abilityBlueprintName string
+function AbilityMonitor_SquadRemoveAbility(squadID, abilityBlueprintName)
+	local data = AbilityMonitor_SquadInstances[squadID]
+	if data then
+		data[abilityBlueprintName] = nil
+		if #data == 0 then
+			AbilityMonitor_SquadInstances[squadID] = nil
+		end
+	end
+end
+
+---Remove an entity ability from ability monitor
+---@param entityID EntityID
+---@param abilityBlueprintName string
+function AbilityMonitor_EntityRemoveAbility(entityID, abilityBlueprintName)
+	local data = AbilityMonitor_EntityInstances[entityID]
+	if data then
+		data[abilityBlueprintName] = nil
+		if #data == 0 then
+			AbilityMonitor_EntityInstances[entityID] = nil
+		end
+	end
+end
+
+function AbilityMonitor_Update()
+	local gameTime = World_GetGameTime()
+	-- Completion is polled as well as taken from GE_AbilityComplete (AbilityMonitor_CompleteListener): one the
+	-- event missed still ends. Each instance is removed before its callback runs, so a callback that casts the same
+	-- ability again keeps the new instance.
+	for squadID,squadData in otable_pairs(AbilityMonitor_SquadInstances) do
+		if Squad_IsValid(squadID) then
+			local squad = Squad_FromID(squadID)
+			for abilityBlueprintName,abilityData in otable_pairs(squadData) do
+				local executedTime = abilityData.executed_time
+				if executedTime and gameTime - executedTime > 1.0 and not Squad_IsDoingAbility(squad, abilityData.blueprint) then
+					--print("["..abilityBlueprintName.."]: stopped using")
+					AbilityMonitor_SquadRemoveAbility(squadID, abilityBlueprintName)
+					if abilityData.callback_completed then
+						abilityData.callback_completed(ST_SQUAD, squad, abilityData.blueprint)
+					end
+				elseif Squad_IsRetreating(squad)
+						or abilityData.timeout and gameTime - abilityData.start_time > abilityData.timeout
+						or abilityData.validate and not abilityData.validate(ST_SQUAD, squad, abilityData.blueprint) then
+					--print("["..abilityBlueprintName.."]: ability cancelled (retreat/timeout/validate)")
+					AbilityMonitor_SquadRemoveAbility(squadID, abilityBlueprintName)
+					if abilityData.callback_on_cancelled then
+						abilityData.callback_on_cancelled(ST_SQUAD, squad, abilityData.blueprint)
+					end
+				elseif abilityData.checkDestination and Squad_HasDestination(squad) then
+					if abilityData.initial_destination then
+						if World_DistanceSquaredPointToPoint(Squad_GetDestination(squad), abilityData.initial_destination) > 25.0 then
+							--print("["..abilityBlueprintName.."]: ability cancelled (destination)")
+							AbilityMonitor_SquadRemoveAbility(squadID, abilityBlueprintName)
+							if abilityData.callback_on_cancelled then
+								abilityData.callback_on_cancelled(ST_SQUAD, squad, abilityData.blueprint)
+							end
+						end
+					else
+						abilityData.initial_destination = Squad_GetDestination(squad)
+					end
+				end
+			end
+		else
+			AbilityMonitor_SquadRemoveByID(squadID)
+		end
+	end
+	for entityID,entityData in otable_pairs(AbilityMonitor_EntityInstances) do
+		if Entity_IsValid(entityID) then
+			local entity = Entity_FromID(entityID)
+			for abilityBlueprintName,abilityData in otable_pairs(entityData) do
+				local executedTime = abilityData.executed_time
+				if executedTime and gameTime - executedTime > 1.0 and not Entity_IsDoingAbility(entity, abilityData.blueprint) then
+					--print("["..abilityBlueprintName.."]: stopped using")
+					AbilityMonitor_EntityRemoveAbility(entityID, abilityBlueprintName)
+					if abilityData.callback_completed then
+						abilityData.callback_completed(ST_ENTITY, entity, abilityData.blueprint)
+					end
+				elseif abilityData.timeout and gameTime - abilityData.start_time > abilityData.timeout
+						or abilityData.validate and not abilityData.validate(ST_ENTITY, entity, abilityData.blueprint) then
+					--print("["..abilityBlueprintName.."]: ability cancelled (timeout/validate)")
+					AbilityMonitor_EntityRemoveAbility(entityID, abilityBlueprintName)
+					if abilityData.callback_on_cancelled then
+						abilityData.callback_on_cancelled(ST_ENTITY, entity, abilityData.blueprint)
+					end
+				end
+			end
+		else
+			AbilityMonitor_EntityRemoveByID(entityID)
+		end
+	end
+end
+
+local function AbilityMonitor_Startup()
+	---@type otable<SquadID, table<string, AbilityMonitor_Instance>>
+	AbilityMonitor_SquadInstances = otable_new()
+
+	---@type otable<EntityID, table<string, AbilityMonitor_Instance>>
+	AbilityMonitor_EntityInstances = otable_new()
+end
+
+local function AbilityMonitor_Listen()
+	if not Rule_Exists(AbilityMonitor_ExecutedListener) then
+		Rule_AddGlobalEvent(AbilityMonitor_ExecutedListener, GE_AbilityExecuted)
+	end
+	if not Rule_Exists(AbilityMonitor_CompleteListener) then
+		Rule_AddGlobalEvent(AbilityMonitor_CompleteListener, GE_AbilityComplete)
+	end
+end
+
+function AbilityMonitor_OnGameRestore()
+	for id,_ in otable_pairs(AbilityMonitor_SquadInstances) do
+		AbilityMonitor_SquadRemoveEvents(id)
+	end
+	for id,_ in otable_pairs(AbilityMonitor_EntityInstances) do
+		AbilityMonitor_EntityRemoveEvents(id)
+	end
+	AbilityMonitor_Startup()
+	AbilityMonitor_Listen()
+end
+
+function AbilityMonitor_OnInit()
+	AbilityMonitor_Startup()
+	Rule_Add(AbilityMonitor_Update)
+	AbilityMonitor_Listen()
+end
+
+Core_RegisterModule("AbilityMonitor")
