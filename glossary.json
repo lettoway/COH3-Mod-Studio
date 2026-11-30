@@ -1,11 +1,8 @@
 {
-    "Indirect":  "间接火力",
-    "Stationary":  "阵地固守",
     "Base":  "基地",
     "Armor":  "装甲",
     "Rushable":  "易于突袭",
     "Clump":  "兵力密集",
-    "Emplacement":  "固定火力点",
     "Snare":  "限制机动",
     "Standoff":  "远程对峙",
     "Annihilate":  "歼灭战",

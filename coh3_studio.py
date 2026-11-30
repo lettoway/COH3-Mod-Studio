@@ -40,7 +40,7 @@ PLACEHOLDER_RE = re.compile(r"%(?:\d+\$)?[-+ #0]*(?:\d+)?(?:\.\d+)?[diuoxXfFeEgG
 
 # 严禁替换的内部逻辑键值（防止破坏 SCAR 索引与导入路径）
 PROTECTED_CODE_VALUES = {
-    "Random", "Aggressive", "Defensive", "Passive", "ExtraMainlines", "TankRush", "Mobile",
+    "Random", "Aggressive", "Defensive", "Indirect", "Stationary", "Passive", "ExtraMainlines", "TankRush", "Mobile",
     "NoOverride", "Current", "Classic", "Vanilla", "Default", "Custom",
     "on", "off", "show", "skip", "vote", "self", "global", "team", "player", "any",
     "int", "percent", "signed", "vps", "enum", "bool",
@@ -455,7 +455,7 @@ class COH3ModStudio(ctk.CTk):
         defs_file = scar_root / "aai" / "aai_setup_defs.scar"
         if defs_file.exists():
             txt = defs_file.read_text(encoding="utf-8", errors="ignore")
-            required = ["Random", "Aggressive", "Defensive", "Passive", "ExtraMainlines", "TankRush", "Mobile"]
+            required = ["Random", "Aggressive", "Defensive", "Indirect", "Stationary", "Passive", "ExtraMainlines", "TankRush", "Mobile"]
             missing = [k for k in required if k not in txt]
             if missing:
                 msg = f"检测到内部性格逻辑键名缺失（可能被误译）：{', '.join(missing)}"
